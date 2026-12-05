@@ -19,7 +19,7 @@ use crate::backend::{self, BackendError, BoxStream};
 use crate::cancel;
 use crate::router::Router;
 use crate::scram::{self, Binding, ClientCredential, ClientSecret, ServerExchange};
-use crate::server::App;
+use crate::server::{App, Shutdown};
 use crate::tls::ALPN_POSTGRESQL;
 use crate::wire::{self, ErrorFields, MAX_SETUP_MESSAGE_LEN, Message, Startup, WireError};
 
@@ -240,6 +240,7 @@ async fn open(app: &Arc<App>, tcp: TcpStream) -> Result<Option<Opened>, WireErro
 	{
 		Ok(b) => b,
 		Err(BackendError::Refused(m)) => {
+			let m = missing_connect_hint(m, &user);
 			wire::write_all(&mut client, &m.encode()).await?;
 			return Ok(None);
 		}
@@ -268,13 +269,18 @@ async fn open(app: &Arc<App>, tcp: TcpStream) -> Result<Option<Opened>, WireErro
 
 async fn serve(app: Arc<App>, tcp: TcpStream, limit: Duration) -> Result<(), WireError> {
 	// Postgres's authentication_timeout: a client that never finishes logging in gives its slot
-	// back, and the connection is closed without a word, as Postgres closes it.
-	let opened = match tokio::time::timeout(limit, open(&app, tcp)).await {
-		Ok(opened) => opened?,
-		Err(_) => {
-			tracing::debug!("authentication timed out");
-			return Ok(());
-		}
+	// back, and the connection is closed without a word, as Postgres closes it. So is one still
+	// logging in when the router stops.
+	let mut shutdown = app.shutdown();
+	let opened = tokio::select! {
+		opened = tokio::time::timeout(limit, open(&app, tcp)) => match opened {
+			Ok(opened) => opened?,
+			Err(_) => {
+				tracing::debug!("authentication timed out");
+				return Ok(());
+			}
+		},
+		() = shutdown.wait() => return Ok(()),
 	};
 	let Some(Opened {
 		mut client,
@@ -339,7 +345,7 @@ async fn serve(app: Arc<App>, tcp: TcpStream, limit: Duration) -> Result<(), Wir
 				.run()
 				.await
 			}
-			None => relay(client, backend.stream).await,
+			None => relay(client, backend.stream, shutdown).await,
 		}
 	}
 	.await;
@@ -349,9 +355,13 @@ async fn serve(app: Arc<App>, tcp: TcpStream, limit: Duration) -> Result<(), Wir
 }
 
 /// The pass-through: the client's bytes to the node as they are, the node's to the client through
-/// `relay_from_node`. Whichever side closes first ends the session. Also the home pass-through's
-/// relay (`passthrough.rs`), from the startup packet on.
-pub(crate) async fn relay(client: BoxStream, node: BoxStream) -> Result<(), WireError> {
+/// `relay_from_node`. Whichever side closes first ends the session, and so does the router's stop.
+/// Also the home pass-through's relay (`passthrough.rs`), from the startup packet on.
+pub(crate) async fn relay(
+	client: BoxStream,
+	node: BoxStream,
+	mut shutdown: Shutdown,
+) -> Result<(), WireError> {
 	let (mut client_r, mut client_w) = tokio::io::split(client);
 	let (mut node_r, mut node_w) = tokio::io::split(node);
 	let up = async {
@@ -361,7 +371,7 @@ pub(crate) async fn relay(client: BoxStream, node: BoxStream) -> Result<(), Wire
 	};
 	tokio::select! {
 		r = up => r,
-		r = relay_from_node(&mut node_r, &mut client_w) => {
+		r = relay_from_node(&mut node_r, &mut client_w, &mut shutdown) => {
 			let _ = client_w.shutdown().await;
 			r
 		}
@@ -376,9 +386,14 @@ const MAX_HELD_NOTICE: usize = 64 * 1024;
 /// synchronous standby (`wire::unconfirmed_commit`), the `COMMIT` after it would tell the client
 /// yes for a commit a failover could lose, so the client is sent FATAL 08007 instead and the
 /// session ends. Everything before the notice reaches the client first.
+///
+/// When the router stops, the client is sent FATAL 57P01 (`wire::shutting_down_message`) and the
+/// session ends, at once if no frame is half relayed, or else as soon as the one in progress is
+/// whole: a message cut in the middle would leave the client reading the error as frame bytes.
 pub async fn relay_from_node<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 	node: &mut R,
 	client: &mut W,
+	shutdown: &mut Shutdown,
 ) -> Result<(), WireError> {
 	let mut buf = vec![0u8; 64 * 1024];
 	let mut out: Vec<u8> = Vec::with_capacity(buf.len());
@@ -387,8 +402,20 @@ pub async fn relay_from_node<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 	// Body bytes left of the frame in progress; `held` collects it when it is a notice.
 	let mut left = 0usize;
 	let mut held: Option<Vec<u8>> = None;
+	let mut stopping = false;
 	loop {
-		let n = node.read(&mut buf).await?;
+		let n = tokio::select! {
+			biased;
+			() = shutdown.wait(), if !stopping => None,
+			n = node.read(&mut buf) => Some(n?),
+		};
+		let Some(n) = n else {
+			if left == 0 && header_len == 0 {
+				return say_goodbye(client, &mut out).await;
+			}
+			stopping = true;
+			continue;
+		};
 		if n == 0 {
 			client.write_all(&out).await?;
 			client.flush().await?;
@@ -444,10 +471,52 @@ pub async fn relay_from_node<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 				}
 				out.extend_from_slice(&h);
 			}
+			// The rest of this read is not sent: the session ends here.
+			if stopping && left == 0 && header_len == 0 {
+				return say_goodbye(client, &mut out).await;
+			}
 		}
 		client.write_all(&out).await?;
 		client.flush().await?;
 		out.clear();
+	}
+}
+
+/// What is relayed so far, then FATAL 57P01, and the session ends.
+async fn say_goodbye<W: AsyncWrite + Unpin>(
+	client: &mut W,
+	out: &mut Vec<u8>,
+) -> Result<(), WireError> {
+	out.extend_from_slice(&wire::shutting_down_message().encode());
+	client.write_all(out).await?;
+	client.flush().await?;
+	Ok(())
+}
+
+/// A role that may log in but was never granted CONNECT on the database is refused by the node
+/// with 42501 "permission denied for database". Postgres says no more than that, and the fix is
+/// one statement its owner runs, so the client is told which. Any other refusal passes as it is.
+fn missing_connect_hint(m: Message, role: &str) -> Message {
+	let fields = wire::parse_error_fields(&m.body);
+	let field = |f: u8| {
+		fields
+			.iter()
+			.find(|(k, _)| *k == f)
+			.map(|(_, v)| v.as_str())
+	};
+	let database = field(b'M')
+		.and_then(|m| m.strip_prefix("permission denied for database \""))
+		.and_then(|d| d.strip_suffix('"'));
+	match (field(b'C'), database) {
+		(Some("42501"), Some(database)) => {
+			let hint = format!(
+				"Grant it as the database's owner: grant connect on database {} to {};",
+				crate::catalog::quote_ident(database),
+				crate::catalog::quote_ident(role)
+			);
+			wire::add_hint(m, &hint)
+		}
+		_ => m,
 	}
 }
 
@@ -598,8 +667,121 @@ mod tests {
 	async fn relayed(bytes: &[u8], step: usize) -> Vec<u8> {
 		let mut node = Trickle(bytes.to_vec(), step);
 		let mut client = Vec::new();
-		relay_from_node(&mut node, &mut client).await.unwrap();
+		relay_from_node(&mut node, &mut client, &mut Shutdown::never())
+			.await
+			.unwrap();
 		client
+	}
+
+	/// Reads exactly `n` bytes, or fails the test after a while.
+	async fn read_n<R: AsyncRead + Unpin>(r: &mut R, n: usize) -> Vec<u8> {
+		let mut got = vec![0u8; n];
+		tokio::time::timeout(Duration::from_secs(5), r.read_exact(&mut got))
+			.await
+			.expect("in time")
+			.unwrap();
+		got
+	}
+
+	#[tokio::test]
+	async fn a_stop_mid_frame_is_said_after_the_whole_frame_and_nothing_after_it() {
+		let (mut node_w, mut node_r) = tokio::io::duplex(1 << 20);
+		let (mut client_r, mut client_w) = tokio::io::duplex(1 << 20);
+		let (stop, mut shutdown) = Shutdown::pulled_by_hand();
+		let relay = tokio::spawn(async move {
+			relay_from_node(&mut node_r, &mut client_w, &mut shutdown).await
+		});
+		let first = Message::new(b'C', b"SELECT 1\0".to_vec()).encode();
+		let row = Message::new(b'D', vec![7; 1000]).encode();
+		let ready = Message::new(b'Z', vec![b'I']).encode();
+		// A whole message and the first part of the next one, read through by the relay...
+		let mut sent = first.clone();
+		sent.extend_from_slice(&row[..300]);
+		node_w.write_all(&sent).await.unwrap();
+		assert_eq!(read_n(&mut client_r, sent.len()).await, sent);
+		// ...then the stop, in the middle of that frame. Its rest arrives with one more message.
+		stop.send_replace(true);
+		tokio::task::yield_now().await;
+		let mut rest = row[300..].to_vec();
+		rest.extend_from_slice(&ready);
+		node_w.write_all(&rest).await.unwrap();
+		relay.await.unwrap().unwrap();
+		drop(node_w);
+		let mut after = Vec::new();
+		client_r.read_to_end(&mut after).await.unwrap();
+		let mut want = row[300..].to_vec();
+		want.extend_from_slice(&wire::shutting_down_message().encode());
+		assert_eq!(
+			after, want,
+			"the frame is finished, then 57P01, and the Z is not sent"
+		);
+		let fields = wire::parse_error_fields(&after[row.len() - 300 + 5..]);
+		assert!(fields.contains(&(b'S', "FATAL".to_string())), "{fields:?}");
+		assert!(fields.contains(&(b'C', "57P01".to_string())), "{fields:?}");
+	}
+
+	#[tokio::test]
+	async fn an_idle_relayed_session_is_told_57p01_when_the_router_stops() {
+		let (client, mut client_end) = tokio::io::duplex(1 << 16);
+		let (node, mut node_end) = tokio::io::duplex(1 << 16);
+		let (stop, shutdown) = Shutdown::pulled_by_hand();
+		let relay = tokio::spawn(relay(Box::new(client), Box::new(node), shutdown));
+		// Idle: a query answered whole, then nothing.
+		let answer = Message::new(b'Z', vec![b'I']).encode();
+		node_end.write_all(&answer).await.unwrap();
+		assert_eq!(read_n(&mut client_end, answer.len()).await, answer);
+		stop.send_replace(true);
+		tokio::time::timeout(Duration::from_secs(5), relay)
+			.await
+			.expect("the session ends at once")
+			.unwrap()
+			.unwrap();
+		let mut after = Vec::new();
+		client_end.read_to_end(&mut after).await.unwrap();
+		assert_eq!(after, wire::shutting_down_message().encode());
+	}
+
+	#[test]
+	fn a_missing_connect_grant_is_answered_with_the_statement_that_fixes_it() {
+		let refusal = |code: &str, message: &str| {
+			wire::Body::new()
+				.byte(b'S')
+				.cstr("FATAL")
+				.byte(b'C')
+				.cstr(code)
+				.byte(b'M')
+				.cstr(message)
+				.byte(b'D')
+				.cstr("User does not have CONNECT privilege.")
+				.byte(0)
+				.message(b'E')
+		};
+		let m = missing_connect_hint(
+			refusal("42501", "permission denied for database \"app\""),
+			"app_user",
+		);
+		let fields = wire::parse_error_fields(&m.body);
+		assert_eq!(
+			fields,
+			vec![
+				(b'S', "FATAL".to_string()),
+				(b'C', "42501".to_string()),
+				(b'M', "permission denied for database \"app\"".to_string()),
+				(b'D', "User does not have CONNECT privilege.".to_string()),
+				(
+					b'H',
+					"Grant it as the database's owner: grant connect on database \"app\" to \"app_user\";"
+						.to_string()
+				),
+			]
+		);
+		// Any other refusal, even with the same code, passes as it is.
+		for other in [
+			refusal("42501", "permission denied for table t"),
+			refusal("28P01", "permission denied for database \"app\""),
+		] {
+			assert_eq!(missing_connect_hint(other.clone(), "u"), other);
+		}
 	}
 
 	#[tokio::test]

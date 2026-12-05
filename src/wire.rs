@@ -312,6 +312,35 @@ pub fn unconfirmed_commit_message() -> Message {
 	.message()
 }
 
+/// What every open client is told when the router stops: Postgres's own words and code for a
+/// shutdown (FATAL 57P01, admin_shutdown), which drivers and poolers know to reconnect after.
+pub fn shutting_down_message() -> Message {
+	ErrorFields::fatal(
+		"57P01",
+		"terminating connection due to administrator command",
+	)
+	.with_detail("The database's router is restarting.")
+	.with_hint("Connect again in a moment.")
+	.message()
+}
+
+/// A node's `ErrorResponse` with a hint added after its own fields, whose bytes are kept as they
+/// were. One that already has a hint, or does not end as an ErrorResponse does, is left alone.
+pub fn add_hint(m: Message, hint: &str) -> Message {
+	if m.tag != b'E'
+		|| m.body.last() != Some(&0)
+		|| parse_error_fields(&m.body).iter().any(|(k, _)| *k == b'H')
+	{
+		return m;
+	}
+	let mut body = m.body;
+	body.pop();
+	body.push(b'H');
+	body.extend_from_slice(hint.as_bytes());
+	body.extend_from_slice(&[0, 0]);
+	Message::new(b'E', body)
+}
+
 /// The fields of an `ErrorResponse` or `NoticeResponse` a node sent.
 pub fn parse_error_fields(body: &[u8]) -> Vec<(u8, String)> {
 	let mut out = Vec::new();

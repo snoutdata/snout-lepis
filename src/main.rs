@@ -59,9 +59,17 @@ async fn router() -> Result<(), String> {
 		}
 	};
 	tracing::info!(%address, home = %app.config.home(), "snout-lepis listening");
-	tokio::select! {
-		result = server::serve_with(app, listener, passthrough) => result.map_err(|e| e.to_string()),
-		_ = stopped() => Ok(()),
+	// The listeners are dropped (closed) before the drain, so no client arrives during it.
+	let served = tokio::select! {
+		result = server::serve_with(app.clone(), listener, passthrough) => Some(result),
+		_ = stopped() => None,
+	};
+	match served {
+		Some(result) => result.map_err(|e| e.to_string()),
+		None => {
+			server::drain(&app, server::SHUTDOWN_GRACE).await;
+			Ok(())
+		}
 	}
 }
 

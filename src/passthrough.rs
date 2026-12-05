@@ -38,7 +38,13 @@ pub async fn run(app: Arc<App>, tcp: TcpStream) {
 	let peer = tcp.peer_addr().ok();
 	// As on the routing listener, a client has AUTHENTICATION_TIMEOUT to finish its preamble;
 	// from the startup packet on, the home's own authentication_timeout applies.
-	let opened = match tokio::time::timeout(AUTHENTICATION_TIMEOUT, open(&app, tcp)).await {
+	// One still in its preamble when the router stops is closed without a word.
+	let mut shutdown = app.shutdown();
+	let opened = tokio::select! {
+		opened = tokio::time::timeout(AUTHENTICATION_TIMEOUT, open(&app, tcp)) => opened,
+		() = shutdown.wait() => return,
+	};
+	let opened = match opened {
 		Ok(Ok(opened)) => opened,
 		Ok(Err(e)) => {
 			quiet_or_warn(&peer, &e);
@@ -52,7 +58,7 @@ pub async fn run(app: Arc<App>, tcp: TcpStream) {
 	let Some((client, node)) = opened else {
 		return;
 	};
-	if let Err(e) = session::relay(client, node).await {
+	if let Err(e) = session::relay(client, node, shutdown).await {
 		quiet_or_warn(&peer, &e);
 	}
 }

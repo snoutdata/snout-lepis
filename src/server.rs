@@ -5,7 +5,7 @@ use std::future::Future;
 use std::sync::{Arc, RwLock};
 
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use tokio_rustls::TlsAcceptor;
 
 use crate::auth::VerifierSource;
@@ -32,6 +32,34 @@ pub struct App {
 	catalog: RwLock<Option<Arc<Catalog>>>,
 	/// When the home node last answered, and whether the catalog may still be routed by.
 	pub freshness: live::Freshness,
+	/// Set once when the router is told to stop (`drain`); every session watches it.
+	stopping: watch::Sender<bool>,
+}
+
+/// A session's view of the router's stop. A client is told FATAL 57P01, as Postgres tells it on a
+/// shutdown, so a driver (a serverless one above all) reconnects instead of finding a dead socket.
+pub struct Shutdown(watch::Receiver<bool>);
+
+impl Shutdown {
+	/// Resolves once the router is stopping, at once if it already is; never when it cannot stop
+	/// (its App is gone, or a test's `never`).
+	pub async fn wait(&mut self) {
+		if self.0.wait_for(|s| *s).await.is_err() {
+			std::future::pending::<()>().await;
+		}
+	}
+
+	/// A stop that never comes, for a relay outside any App.
+	pub fn never() -> Shutdown {
+		Shutdown(watch::channel(false).1)
+	}
+
+	/// A stop a test pulls itself: `send_replace(true)` on the sender.
+	#[cfg(test)]
+	pub(crate) fn pulled_by_hand() -> (watch::Sender<bool>, Shutdown) {
+		let (tx, rx) = watch::channel(false);
+		(tx, Shutdown(rx))
+	}
 }
 
 impl App {
@@ -57,6 +85,7 @@ impl App {
 			cancels: cancel::Registry::default(),
 			catalog: RwLock::new(None),
 			freshness,
+			stopping: watch::channel(false).0,
 		}))
 	}
 
@@ -68,6 +97,39 @@ impl App {
 
 	pub fn set_catalog(&self, c: Option<Catalog>) {
 		*self.catalog.write().expect("catalog lock") = c.map(Arc::new);
+	}
+
+	/// What a session watches to learn the router is stopping.
+	pub fn shutdown(&self) -> Shutdown {
+		Shutdown(self.stopping.subscribe())
+	}
+}
+
+/// How long a stopping router gives its sessions to say goodbye: enough to write one message to
+/// each, short enough that a restart is not held up by a client that does not read.
+pub const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The router's stop, after its listeners are closed: every open session is told FATAL 57P01 at
+/// its next message boundary and ends; this returns once they all have, or after `grace`. A client
+/// still logging in is closed without a word, as Postgres closes one on a shutdown.
+pub async fn drain(app: &App, grace: std::time::Duration) {
+	app.stopping.send_replace(true);
+	// Every session holds a `max_clients` permit while it lasts: all of them back means all ended.
+	let all = u32::try_from(app.config.max_clients).unwrap_or(u32::MAX);
+	let open = app
+		.config
+		.max_clients
+		.saturating_sub(app.clients.available_permits());
+	match tokio::time::timeout(grace, app.clients.acquire_many(all)).await {
+		Ok(_) => tracing::info!(sessions = open, "stopping: every session told and closed"),
+		Err(_) => tracing::warn!(
+			sessions = open,
+			left = app
+				.config
+				.max_clients
+				.saturating_sub(app.clients.available_permits()),
+			"stopping: sessions still open after the grace are cut"
+		),
 	}
 }
 

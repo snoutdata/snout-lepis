@@ -149,6 +149,8 @@ pub struct Router {
 	client_gone: bool,
 	/// What the client is told when the session ends with an error, instead of "a node was lost".
 	end_with: Option<Message>,
+	/// The router's stop, watched wherever the session waits for its next event.
+	shutdown: crate::server::Shutdown,
 	out: Vec<u8>,
 	conns: HashMap<NodeId, Conn>,
 	/// The node the open transaction is on.
@@ -251,6 +253,7 @@ impl Router {
 			.find(|(k, _)| k == "user")
 			.map(|(_, v)| v.clone())
 			.unwrap_or_default();
+		let shutdown = app.shutdown();
 		let mut conns = HashMap::new();
 		conns.insert(
 			home_id,
@@ -273,6 +276,7 @@ impl Router {
 			client_r: FrameReader::new(client),
 			client_gone: false,
 			end_with: None,
+			shutdown,
 			out: Vec::new(),
 			conns,
 			pinned: None,
@@ -372,11 +376,16 @@ impl Router {
 			};
 			let parked_until = self.parked_until;
 			let Router {
-				client_r, conns, ..
+				client_r,
+				conns,
+				shutdown,
+				..
 			} = self;
 			let node_reader = listen_node
 				.and_then(|n| conns.get_mut(&n))
 				.map(|c| &mut c.reader);
+			// Here the client has been sent only whole messages (`out` holds nothing else), so the
+			// router's stop can end the session at this point without cutting one.
 			let event = match (node_reader, parked_until) {
 				(Some(r), _) => tokio::select! {
 					m = client_r.next() => Event::client(m),
@@ -384,12 +393,17 @@ impl Router {
 						Ok(m) => Event::Node(listen_node.expect("set"), m),
 						Err(e) => Event::NodeLost(listen_node.expect("set"), e),
 					},
+					() = shutdown.wait() => Event::Shutdown,
 				},
 				(None, Some(until)) => tokio::select! {
 					m = client_r.next() => Event::client(m),
 					() = tokio::time::sleep_until(until) => Event::Idle,
+					() = shutdown.wait() => Event::Shutdown,
 				},
-				(None, None) => Event::client(client_r.next().await),
+				(None, None) => tokio::select! {
+					m = client_r.next() => Event::client(m),
+					() = shutdown.wait() => Event::Shutdown,
+				},
 			};
 			let event = match event {
 				Event::ClientGone(e) => {
@@ -439,9 +453,26 @@ impl Router {
 					self.dispatch().await?;
 				}
 				Event::Idle => self.publish(),
+				Event::Shutdown => return self.shut_down().await,
 				Event::ClientGone(e) => return Err(e),
 			}
 		}
+	}
+
+	/// The router is stopping: the nodes' sessions are closed (an open transaction on them rolls
+	/// back, as Postgres rolls back one whose session is terminated) and the client is told FATAL
+	/// 57P01 after what it is owed so far, by `run`. Nothing goes back to the pool.
+	async fn shut_down(&mut self) -> Result<(), WireError> {
+		let parked = self.parked.iter_mut().map(|(_, c)| c);
+		for c in self.conns.values_mut().chain(parked) {
+			let _ = c
+				.reader
+				.get_mut()
+				.write_all(&wire::terminate().encode())
+				.await;
+		}
+		self.end_with = Some(wire::shutting_down_message());
+		Err(WireError::Protocol("the router is stopping".into()))
 	}
 
 	async fn on_client(&mut self, m: Message) -> Result<bool, WireError> {
@@ -7038,6 +7069,8 @@ enum Event {
 	NodeLost(NodeId, WireError),
 	/// The client stayed idle past `PARK`: its node sessions go to the pool.
 	Idle,
+	/// The router is stopping.
+	Shutdown,
 }
 
 impl Event {
@@ -7305,6 +7338,91 @@ mod tests {
 		assert_eq!(get(b'C'), "08006");
 		assert!(get(b'M').contains("node 2: early eof"));
 		assert!(get(b'H').contains("may have committed"));
+	}
+
+	/// An idle routed session is told FATAL 57P01 when the router stops, its node session is closed
+	/// with a Terminate, and the client's connection ends.
+	#[tokio::test]
+	async fn an_idle_routed_session_is_told_57p01_when_the_router_stops() {
+		use crate::catalog::{Node, NodeState};
+		use crate::config::{Config, SslMode};
+		use tokio::io::AsyncReadExt;
+
+		let config: HashMap<String, String> = [
+			("LEPIS_HOME", "127.0.0.1:1"),
+			("LEPIS_HOME_SSLMODE", "disable"),
+			("LEPIS_SERVICE_USER", "postgres"),
+			("LEPIS_SERVICE_PASSWORD", "x"),
+			// A role that keeps its node session, so the Terminate it is sent is seen here (a
+			// pooled one is parked within `PARK` and may be in the pool by then).
+			("LEPIS_SESSION_ROLES", "app"),
+		]
+		.into_iter()
+		.map(|(k, v)| (k.to_string(), v.to_string()))
+		.collect();
+		let app = App::new(Config::from_map(&config).unwrap()).unwrap();
+		let mut c = Catalog {
+			epoch: 1,
+			..Default::default()
+		};
+		c.nodes.insert(
+			NodeId(1),
+			Node {
+				id: NodeId(1),
+				name: "n1".into(),
+				host: "127.0.0.1".into(),
+				port: 1,
+				dbname: "app".into(),
+				sslmode: SslMode::Disable,
+				home: true,
+				state: NodeState::Active,
+				server_version_num: Some(180_000),
+			},
+		);
+		let (mut client, router_side) = tokio::io::duplex(1 << 16);
+		let (node_side, mut node) = tokio::io::duplex(1 << 16);
+		let home = Backend {
+			stream: Box::new(node_side),
+			pid: 7,
+			key: vec![0; 4],
+			minor: 0,
+			opening: Vec::new(),
+			ready: Body::new().byte(b'I').message(b'Z'),
+		};
+		let router = Router::new(
+			app.clone(),
+			Arc::new(c),
+			crate::scram::ClientSecret::from_password("x", b"salt", 4096),
+			vec![("user".into(), "app".into())],
+			Box::new(router_side),
+			home,
+			None,
+			NodeId(1),
+			1,
+			vec![0; 4],
+		);
+		let session = tokio::spawn(router.run());
+		// Idle: nothing asked. Then the stop.
+		tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+		crate::server::drain(&app, std::time::Duration::from_secs(1)).await;
+		let ended = tokio::time::timeout(std::time::Duration::from_secs(5), session)
+			.await
+			.expect("the session ends at once")
+			.unwrap();
+		assert!(ended.is_err());
+		let five = std::time::Duration::from_secs(5);
+		let mut told = Vec::new();
+		tokio::time::timeout(five, client.read_to_end(&mut told))
+			.await
+			.expect("the client's connection ends")
+			.unwrap();
+		assert_eq!(told, wire::shutting_down_message().encode());
+		let mut node_got = Vec::new();
+		tokio::time::timeout(five, node.read_to_end(&mut node_got))
+			.await
+			.expect("the node's session ends")
+			.unwrap();
+		assert_eq!(node_got, wire::terminate().encode());
 	}
 
 	/// The router's own cost per transaction, without a network: a client and a node made of
