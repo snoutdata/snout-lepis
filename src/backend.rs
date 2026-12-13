@@ -19,6 +19,11 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
 pub type BoxStream = Box<dyn AsyncStream>;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The whole of a login past the TCP connect: the TLS request and handshake, the startup, the
+/// authentication, up to the first `ReadyForQuery`. Unbounded, a node whose answers stopped arriving
+/// mid-login (a path that went away under it) held the caller for as long as TCP retried, minutes:
+/// a copy's router then refused every statement as out of date (the autoscale drill, 2026-12-10).
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
 pub enum BackendError {
@@ -131,6 +136,44 @@ pub async fn open(
 /// Connects and logs in as `params`' `user`, with `credential`, and reads up to the first
 /// `ReadyForQuery`. Protocol 3.2 is asked for; a node that only speaks 3.0 says so and is fine.
 pub async fn connect(
+	node: &NodeAddress,
+	tls_config: Option<&Arc<rustls::ClientConfig>>,
+	params: &[(String, String)],
+	credential: ClientCredential,
+) -> Result<Backend, BackendError> {
+	connect_within(
+		CONNECT_TIMEOUT + LOGIN_TIMEOUT,
+		node,
+		tls_config,
+		params,
+		credential,
+	)
+	.await
+}
+
+async fn connect_within(
+	limit: Duration,
+	node: &NodeAddress,
+	tls_config: Option<&Arc<rustls::ClientConfig>>,
+	params: &[(String, String)],
+	credential: ClientCredential,
+) -> Result<Backend, BackendError> {
+	tokio::time::timeout(
+		limit,
+		connect_unbounded(node, tls_config, params, credential),
+	)
+	.await
+	.map_err(|_| {
+		BackendError::Unreachable(format!(
+			"{}:{}: no login within {} ms",
+			node.host,
+			node.port,
+			limit.as_millis()
+		))
+	})?
+}
+
+async fn connect_unbounded(
 	node: &NodeAddress,
 	tls_config: Option<&Arc<rustls::ClientConfig>>,
 	params: &[(String, String)],
@@ -366,5 +409,42 @@ impl Backend {
 
 	pub async fn close(mut self) {
 		let _ = wire::write_all(&mut self.stream, &wire::terminate().encode()).await;
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[tokio::test]
+	async fn a_node_that_accepts_and_then_says_nothing_is_given_up_on() {
+		// The TCP connect succeeds; the startup is never answered, as on a path that went away.
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let port = listener.local_addr().unwrap().port();
+		let held = tokio::spawn(async move {
+			let (socket, _) = listener.accept().await.unwrap();
+			tokio::time::sleep(Duration::from_secs(5)).await;
+			drop(socket);
+		});
+		let node = NodeAddress {
+			host: "127.0.0.1".into(),
+			port,
+			sslmode: SslMode::Disable,
+			ca_file: None,
+		};
+		let started = std::time::Instant::now();
+		let outcome = connect_within(
+			Duration::from_millis(200),
+			&node,
+			None,
+			&[("user".to_string(), "lepis".to_string())],
+			ClientCredential::Password("x".into()),
+		)
+		.await;
+		assert!(
+			matches!(outcome, Err(BackendError::Unreachable(ref m)) if m.contains("no login within 200 ms"))
+		);
+		assert!(started.elapsed() < Duration::from_secs(2));
+		held.abort();
 	}
 }

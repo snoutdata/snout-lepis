@@ -89,6 +89,34 @@ async fn a_router_long_gone_leaves_the_list() {
 		.unwrap();
 }
 
+/// A heartbeat that cannot take its row keeps the router routing: the home still answers, and the
+/// epoch is read without the row. Live (the autoscale drill, 2026-12-10) a heartbeat whose commit
+/// waited on a standby held its row 35 s; every heartbeat after it queued, and the router refused
+/// statements as out of date while the home answered. Here a transaction holds the rows for longer
+/// than the catalog's maximum age, and a routed statement is answered every second throughout.
+#[tokio::test]
+async fn a_heartbeat_held_up_by_its_row_lock_does_not_make_the_catalog_stale() {
+	let b = need_bed!();
+	clear_settings(&b).await;
+	let lepis = start_lepis(&b).await;
+	let a = connect_as(&lepis, "held-heartbeat").await;
+	a.simple_query("select count(*) from oracle.orders")
+		.await
+		.unwrap();
+	let home = connect(&b.home, "postgres", "x").await;
+	home.batch_execute("begin; select 1 from lepis.router for update")
+		.await
+		.unwrap();
+	let held = std::time::Instant::now();
+	while held.elapsed() < std::time::Duration::from_secs(25) {
+		if let Err(e) = a.simple_query("select count(*) from oracle.orders").await {
+			panic!("refused {} s into the hold: {e}", held.elapsed().as_secs());
+		}
+		tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+	}
+	home.batch_execute("rollback").await.unwrap();
+}
+
 async fn clear_settings(b: &Bed) {
 	connect(&b.home, "postgres", "x")
 		.await

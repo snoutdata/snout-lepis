@@ -287,6 +287,17 @@ impl ErrorFields {
 	}
 }
 
+/// Lepis's own codes for what it refuses, sent as the error's whole detail (`D`) beside a standard
+/// SQLSTATE. The SQLSTATE is what drivers and pools act on, by exact code, so it is never one of ours;
+/// these name the case for our tools, watches and support, which match on them and never on the
+/// message. Stable: a code once sent is never renamed or reused; each one is listed below.
+pub mod lepis_code {
+	/// 57P03: the home node could not be reached to read the role (restarting, failing over or scaling).
+	pub const HOME_UNREACHABLE: &str = "LEPIS-HOME-UNREACHABLE";
+	/// 08006: the home node answered but refused the role lookup.
+	pub const ROLE_LOOKUP_REFUSED: &str = "LEPIS-ROLE-LOOKUP-REFUSED";
+}
+
 /// Postgres's WARNING when a commit stopped waiting for its synchronous standby because it was
 /// cancelled (`statement_timeout`, `pg_cancel_backend`, a client's cancel request): the commit is
 /// already durable on the primary, the client is about to be told `COMMIT`, and the standby may

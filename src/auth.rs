@@ -16,6 +16,25 @@ use crate::scram::{ClientCredential, Verifier};
 
 const CACHE_FOR: Duration = Duration::from_secs(30);
 
+/// Why a role's verifier could not be read. The client is told differently: a home node that cannot
+/// be reached is a moment (it is restarting, failing over or moving to another server) and the
+/// login may be tried again; a query the home node refused is a fault of ours and will not pass by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerifierError {
+	/// The service login failed, or its connection broke and could not be opened again.
+	Unreachable(String),
+	/// The home node answered the verifier query with an error.
+	Refused(String),
+}
+
+impl std::fmt::Display for VerifierError {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			VerifierError::Unreachable(e) | VerifierError::Refused(e) => f.write_str(e),
+		}
+	}
+}
+
 pub struct VerifierSource {
 	config: Arc<Config>,
 	tls: Option<Arc<rustls::ClientConfig>>,
@@ -39,7 +58,7 @@ impl VerifierSource {
 
 	/// The role's verifier, or a mock one that no proof can satisfy. The bool says which, for
 	/// the log only.
-	pub async fn verifier(&self, role: &str) -> Result<(Verifier, bool), String> {
+	pub async fn verifier(&self, role: &str) -> Result<(Verifier, bool), VerifierError> {
 		if let Some((at, v)) = self.cache.lock().expect("verifier cache").get(role)
 			&& at.elapsed() < CACHE_FOR
 		{
@@ -64,11 +83,11 @@ impl VerifierSource {
 		self.cache.lock().expect("verifier cache").remove(role);
 	}
 
-	async fn lookup(&self, role: &str) -> Result<Option<Verifier>, String> {
+	async fn lookup(&self, role: &str) -> Result<Option<Verifier>, VerifierError> {
 		let mut conn = self.conn.lock().await;
 		for attempt in 0..2 {
 			if conn.is_none() {
-				*conn = Some(self.connect().await?);
+				*conn = Some(self.connect().await.map_err(VerifierError::Unreachable)?);
 			}
 			let c = conn.as_mut().expect("just connected");
 			match c.query(&self.config.verifier_query, &[role]).await {
@@ -80,12 +99,16 @@ impl VerifierSource {
 					return Ok(value.and_then(|v| Verifier::parse(&v).ok()));
 				}
 				Err(e @ backend::BackendError::Refused(_)) => {
-					return Err(format!("the verifier query failed: {e}"));
+					return Err(VerifierError::Refused(format!(
+						"the verifier query failed: {e}"
+					)));
 				}
 				Err(e) => {
 					*conn = None;
 					if attempt == 1 {
-						return Err(format!("the home node's service connection broke: {e}"));
+						return Err(VerifierError::Unreachable(format!(
+							"the home node's service connection broke: {e}"
+						)));
 					}
 				}
 			}

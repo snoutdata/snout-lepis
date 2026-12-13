@@ -520,6 +520,28 @@ fn missing_connect_hint(m: Message, role: &str) -> Message {
 	}
 }
 
+/// What a client is told when its role's verifier cannot be read. A home node out of reach is
+/// almost always a moment: it is restarting, failing over, or moving to another size (a resize is a
+/// failover). The SQLSTATE stays Postgres's own, which drivers and pools act on by exact code: 57P03
+/// is what Postgres answers while it cannot serve yet, and HikariCP, Npgsql and poolers take it as
+/// "connect again". A query the home node refused is ours to fix, so it stays a plain 08006. Each
+/// carries its Lepis code as the detail (`wire::lepis_code`), which tools match on instead of the
+/// message.
+fn verifier_refusal(e: &crate::auth::VerifierError) -> ErrorFields {
+	match e {
+		crate::auth::VerifierError::Unreachable(_) => ErrorFields::fatal(
+			"57P03",
+			"the database cannot be reached right now: it may be restarting or scaling",
+		)
+		.with_detail(wire::lepis_code::HOME_UNREACHABLE)
+		.with_hint("Try again in a minute."),
+		crate::auth::VerifierError::Refused(_) => {
+			ErrorFields::fatal("08006", "Lepis cannot read roles from the home node")
+				.with_detail(wire::lepis_code::ROLE_LOOKUP_REFUSED)
+		}
+	}
+}
+
 async fn accept(
 	acceptor: &TlsAcceptor,
 	stream: BoxStream,
@@ -550,10 +572,7 @@ async fn authenticate(
 		Ok(v) => v,
 		Err(e) => {
 			tracing::error!("{e}");
-			return Ok(Err(ErrorFields::fatal(
-				"08006",
-				"Lepis cannot read roles from the home node",
-			)));
+			return Ok(Err(verifier_refusal(&e)));
 		}
 	};
 	// PLUS first, as Postgres lists them: libpq takes the first it can use.
@@ -782,6 +801,28 @@ mod tests {
 		] {
 			assert_eq!(missing_connect_hint(other.clone(), "u"), other);
 		}
+	}
+
+	#[test]
+	fn a_home_out_of_reach_is_a_moment_and_a_refused_query_is_not() {
+		use crate::auth::VerifierError;
+		// bamboo's resize, 2026-12-09: logins in the failover's minute read "cannot read roles".
+		let away = verifier_refusal(&VerifierError::Unreachable(
+			"service login: lookup failed".into(),
+		));
+		assert_eq!(away.code, "57P03");
+		assert_eq!(
+			away.message,
+			"the database cannot be reached right now: it may be restarting or scaling"
+		);
+		assert_eq!(away.detail.as_deref(), Some("LEPIS-HOME-UNREACHABLE"));
+		assert_eq!(away.hint.as_deref(), Some("Try again in a minute."));
+		// The internal reason stays in the router's log, never in the client's message.
+		assert!(!away.message.contains("lookup"));
+		let refused = verifier_refusal(&VerifierError::Refused("the verifier query failed".into()));
+		assert_eq!(refused.code, "08006");
+		assert_eq!(refused.detail.as_deref(), Some("LEPIS-ROLE-LOOKUP-REFUSED"));
+		assert_eq!(refused.hint, None);
 	}
 
 	#[tokio::test]

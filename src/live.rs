@@ -33,6 +33,33 @@ const POLL: Duration = Duration::from_secs(30);
 /// maximum age, so a router that can reach the home node never comes near it.
 const HEARTBEAT: Duration = Duration::from_secs(5);
 const RETRY: Duration = Duration::from_secs(2);
+/// How long the home node may take to answer one statement on the catalog connection before the
+/// connection is taken for dead and made again. Without it a connection whose path went away kept
+/// the watch waiting for as long as TCP retried, minutes, and the router refused every statement as
+/// out of date while the home answered new connections (the autoscale drill, 2026-12-10). Well under
+/// the catalog's maximum age plus one retry, so a router recovers before a client notices twice.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(8);
+/// The catalog session's `lock_timeout`: a heartbeat that waits longer on its row gives up and the
+/// epoch is read without it (`heartbeat`).
+const HEARTBEAT_LOCK_TIMEOUT: &str = "2s";
+
+/// `fut`, or an error once `ANSWER_TIMEOUT` passed: the caller drops the connection.
+async fn answered<T>(what: &str, fut: impl std::future::Future<Output = T>) -> Result<T, String> {
+	answered_within(ANSWER_TIMEOUT, what, fut).await
+}
+
+async fn answered_within<T>(
+	limit: Duration,
+	what: &str,
+	fut: impl std::future::Future<Output = T>,
+) -> Result<T, String> {
+	tokio::time::timeout(limit, fut).await.map_err(|_| {
+		format!(
+			"{what}: no answer from the home node within {} ms",
+			limit.as_millis()
+		)
+	})
+}
 
 /// How old a router's heartbeat may be, by the home node's clock, and still count as a live
 /// router: a cutover waits for the routers under it to ack its epoch and for no other
@@ -112,6 +139,16 @@ async fn service_conn_to(app: &App, node: &crate::config::NodeAddress) -> Result
 		(
 			"application_name".to_string(),
 			"snout-lepis catalog".to_string(),
+		),
+		// The heartbeat is the router's own bookkeeping: it need not wait for a synchronous standby,
+		// and no row lock may hold it longer than a heartbeat. Live (the autoscale drill,
+		// 2026-12-10), a heartbeat whose commit waited on a standby that had just begun to stream
+		// held its row for 35 s, every heartbeat after it queued behind it, and the router refused
+		// statements as out of date while the home answered everything else.
+		("synchronous_commit".to_string(), "local".to_string()),
+		(
+			"lock_timeout".to_string(),
+			HEARTBEAT_LOCK_TIMEOUT.to_string(),
 		),
 	];
 	backend::connect(
@@ -230,7 +267,7 @@ pub async fn read(b: &mut Conn) -> Result<Option<Catalog>, String> {
 pub async fn load(app: &Arc<App>) -> Result<(), String> {
 	let mut b = service_conn(app).await?;
 	let sent = Instant::now();
-	let c = read(&mut b).await?;
+	let c = answered("reading the catalog", read(&mut b)).await??;
 	let _ = b.get_mut().write_all(&wire::terminate().encode()).await;
 	app.set_catalog(c);
 	app.freshness.heard(sent);
@@ -250,19 +287,20 @@ pub async fn watch(app: Arc<App>) {
 
 async fn watch_once(app: &Arc<App>, id: &str) -> Result<(), String> {
 	let mut b = service_conn(app).await?;
-	one(&mut b, "listen lepis_epoch").await?;
+	answered("listening", one(&mut b, "listen lepis_epoch")).await??;
 	let mut last_read = tokio::time::Instant::now();
 	let mut notified = true;
 	loop {
 		if !notified && last_read.elapsed() < POLL {
 			let epoch = app.catalog().map_or(0, |c| c.epoch);
-			notified = heartbeat(app, &mut b, id, epoch).await || wait(&mut b).await?;
+			notified = answered("the heartbeat", heartbeat(app, &mut b, id, epoch)).await?
+				|| wait(&mut b).await?;
 			continue;
 		}
 		last_read = tokio::time::Instant::now();
 		let current = app.catalog().map_or(0, |c| c.epoch);
 		let sent = Instant::now();
-		let fresh = read(&mut b).await?;
+		let fresh = answered("reading the catalog", read(&mut b)).await??;
 		let moved = fresh.as_ref().map_or(0, |c| c.epoch) != current
 			|| fresh.is_some() != app.catalog().is_some();
 		if moved {
@@ -273,9 +311,13 @@ async fn watch_once(app: &Arc<App>, id: &str) -> Result<(), String> {
 			app.set_catalog(fresh);
 		}
 		app.freshness.heard(sent);
-		let mut moved = forget_gone_routers(&mut b).await;
+		let mut moved = answered("forgetting gone routers", forget_gone_routers(&mut b)).await?;
 		// The ack: this router now routes with this epoch.
-		moved |= heartbeat(app, &mut b, id, app.catalog().map_or(0, |c| c.epoch)).await;
+		moved |= answered(
+			"the heartbeat",
+			heartbeat(app, &mut b, id, app.catalog().map_or(0, |c| c.epoch)),
+		)
+		.await?;
 		if moved {
 			notified = true;
 			continue;
@@ -332,28 +374,50 @@ async fn heartbeat(app: &App, b: &mut Conn, id: &str, epoch: i64) -> bool {
 		catalog::quote_literal(id)
 	);
 	let mut notified = false;
-	match exchange(b, &sql, &mut notified).await {
-		Ok(rows) => {
-			let now = rows
-				.first()
-				.and_then(|r| r.first().cloned().flatten())
-				.and_then(|v| v.parse::<i64>().ok());
-			let moved = notified || now.is_some_and(|e| e != epoch);
-			if !moved && now.is_some() {
-				app.freshness.heard(sent);
-			}
-			moved
-		}
+	let rows = match exchange(b, &sql, &mut notified).await {
+		Ok(rows) => rows,
 		Err(e) => {
+			// The home answered, but not with the epoch: a heartbeat that could not write its row
+			// (its lock timed out, or the role may not write) reads the epoch without it, so a home
+			// that answers keeps the catalog routed by.
 			tracing::debug!("router heartbeat: {e}");
-			notified
+			match exchange(b, catalog::LOAD_EPOCH, &mut notified).await {
+				Ok(rows) => rows,
+				Err(e) => {
+					tracing::debug!("router heartbeat, the epoch: {e}");
+					return notified;
+				}
+			}
 		}
+	};
+	let now = rows
+		.first()
+		.and_then(|r| r.first().cloned().flatten())
+		.and_then(|v| v.parse::<i64>().ok());
+	let moved = notified || now.is_some_and(|e| e != epoch);
+	if !moved && now.is_some() {
+		app.freshness.heard(sent);
 	}
+	moved
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[tokio::test]
+	async fn a_home_that_stops_answering_is_given_up_on_so_the_connection_is_made_again() {
+		let gone = answered_within(
+			Duration::from_millis(50),
+			"the heartbeat",
+			std::future::pending::<()>(),
+		)
+		.await;
+		assert!(gone.is_err_and(|e| e.contains("the heartbeat: no answer")));
+		let answered =
+			answered_within(Duration::from_millis(50), "the heartbeat", async { 7 }).await;
+		assert_eq!(answered, Ok(7));
+	}
 
 	#[test]
 	fn a_catalog_is_routed_by_until_it_is_older_than_the_maximum_age() {
