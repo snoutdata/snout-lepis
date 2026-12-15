@@ -280,10 +280,11 @@ pub enum Kind {
 	KeyspaceInUse,
 	NotSingleNode,
 	InDoubt,
+	NoRoom,
 }
 
 impl Kind {
-	pub const ALL: [Kind; 38] = [
+	pub const ALL: [Kind; 39] = [
 		Kind::NoSuchJob,
 		Kind::NoSuchKeyspace,
 		Kind::NoSuchNode,
@@ -322,6 +323,7 @@ impl Kind {
 		Kind::KeyspaceInUse,
 		Kind::NotSingleNode,
 		Kind::InDoubt,
+		Kind::NoRoom,
 	];
 
 	pub fn name(self) -> &'static str {
@@ -364,6 +366,7 @@ impl Kind {
 			Kind::KeyspaceInUse => "keyspace_in_use",
 			Kind::NotSingleNode => "not_single_node",
 			Kind::InDoubt => "in_doubt",
+			Kind::NoRoom => "no_room",
 		}
 	}
 

@@ -59,6 +59,9 @@ pub fn server_config(
 	Ok((Arc::new(config), binding))
 }
 
+/// A TLS client configuration that is made again while the router runs (`App::node_tls`).
+pub type SharedTls = Arc<std::sync::RwLock<Option<Arc<ClientConfig>>>>;
+
 /// The client configuration for one node, or None for `sslmode=disable`.
 pub fn client_config(node: &NodeAddress) -> Result<Option<Arc<ClientConfig>>, String> {
 	let builder = ClientConfig::builder_with_provider(provider())

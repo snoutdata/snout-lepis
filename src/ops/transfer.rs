@@ -223,6 +223,10 @@ async fn prepare(cx: &mut StepCtx, h: &mut Pg, t: &TransferSpec) -> Result<(), O
 				if p.managed {
 					// Rows of the slice on a node that does not own them are old copies.
 					stale.push((rel.clone(), p.slice_target.clone()));
+				} else if super::steps::distributing(&before, rel) && super::steps::cloned(h, n, &mut src, pg).await? {
+					// A node cloned from another: its copy of a table distributed now from global is the
+					// home's as of the clone, never its own (Joel, 2026-12-14).
+					stale.push((rel.clone(), "true".to_string()));
 				} else if schema::has_rows(pg, rel).await? {
 					return Err(OpError::refused(
 						Kind::TableHasRows,
@@ -517,7 +521,7 @@ async fn try_cutover(
 
 	let t0 = Instant::now();
 	let mut aborted = 0u64;
-	let lock_sql = format!("lock table {} in access exclusive mode", tables.join(", "));
+	let lock_sql = lock_tables_sql(&tables, "access exclusive");
 	// The ceiling (L10) is checked at every point the attempt can still be given up: until the
 	// catalog changes, letting go of the lock undoes everything. The lock itself is waited for
 	// only as long as the pause allows; a transaction in flight that holds it past
@@ -692,6 +696,17 @@ async fn source_fences(
 
 /// Cancels (or, idle in a transaction, terminates) what holds locks the cutover is waiting for
 /// and has been running longer than `drain` (L10's drain_timeout).
+/// The statement a cutover takes its lock with, inside its transaction. A move of a keyspace that has no
+/// table (every one dropped since, or none distributed yet) has nothing to lock: a statement that does
+/// nothing, so the cutover changes the catalog alone. `LOCK TABLE` naming none is a syntax error, and
+/// the step retried it forever.
+pub(super) fn lock_tables_sql(tables: &[String], mode: &str) -> String {
+	if tables.is_empty() {
+		return "select 1".to_string();
+	}
+	format!("lock table {} in {mode} mode", tables.join(", "))
+}
+
 pub(super) async fn abort_blockers(
 	side: &mut Pg,
 	pid: i32,
@@ -759,9 +774,9 @@ async fn seal(cx: &mut StepCtx, h: &mut Pg, t: &TransferSpec) -> Result<(), OpEr
 	// The catalog already says `after`; the fences come from it as it is.
 	let v = version(&mut lock).await?;
 	let mut seal = format!(
-		"set lock_timeout = '{}ms'; begin; lock table {} in access exclusive mode;\n",
+		"set lock_timeout = '{}ms'; begin; {};\n",
 		cx.settings.drain_timeout.as_millis(),
-		tables.join(", ")
+		lock_tables_sql(&tables, "access exclusive")
 	);
 	for rel in &t.tables {
 		if let Some(f) = super::steps::fence_for(&c, rel, t.source, v)? {
@@ -1030,4 +1045,18 @@ pub async fn node_labels(h: &mut Pg) -> Result<BTreeMap<NodeId, Value>, OpError>
 		}
 	}
 	Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::lock_tables_sql;
+
+	#[test]
+	fn a_cutover_with_no_table_locks_nothing() {
+		assert_eq!(lock_tables_sql(&[], "access exclusive"), "select 1");
+		assert_eq!(
+			lock_tables_sql(&["app.a".into(), "app.b".into()], "exclusive"),
+			"lock table app.a, app.b in exclusive mode"
+		);
+	}
 }

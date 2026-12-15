@@ -3,9 +3,9 @@
 //! The only node named here is the HOME node (L6): the catalog on it says where everything else
 //! is. Phase 0 routes every connection to it.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -62,7 +62,7 @@ pub struct NodeAddress {
  */
 #[derive(Clone)]
 pub struct Homes {
-	list: Vec<NodeAddress>,
+	list: Arc<RwLock<Vec<NodeAddress>>>,
 	current: Arc<RwLock<usize>>,
 }
 
@@ -70,26 +70,41 @@ impl Homes {
 	pub fn new(list: Vec<NodeAddress>) -> Homes {
 		assert!(!list.is_empty(), "a home is required");
 		Homes {
-			list,
+			list: Arc::new(RwLock::new(list)),
 			current: Arc::new(RwLock::new(0)),
 		}
 	}
 
 	/// The home in use now.
 	pub fn current(&self) -> NodeAddress {
+		let list = self.list.read().unwrap_or_else(|e| e.into_inner());
 		let i = *self.current.read().unwrap_or_else(|e| e.into_inner());
-		self.list[i].clone()
+		list[i.min(list.len() - 1)].clone()
 	}
 
-	pub fn all(&self) -> &[NodeAddress] {
-		&self.list
+	pub fn all(&self) -> Vec<NodeAddress> {
+		self.list.read().unwrap_or_else(|e| e.into_inner()).clone()
 	}
 
 	/// Uses `list[i]` from now on.
 	pub fn set(&self, i: usize) {
-		if i < self.list.len() {
+		if i < self.list.read().unwrap_or_else(|e| e.into_inner()).len() {
 			*self.current.write().unwrap_or_else(|e| e.into_inner()) = i;
 		}
+	}
+
+	/// A copy's router told other homes (`LEPIS_TARGETS_FILE`): the one in use stays in use when it is
+	/// still among them (the follower moves on from it once another takes writes), else the first.
+	pub fn replace(&self, list: Vec<NodeAddress>) {
+		assert!(!list.is_empty(), "a home is required");
+		let now = self.current();
+		let mut held = self.list.write().unwrap_or_else(|e| e.into_inner());
+		let at = list
+			.iter()
+			.position(|h| h.host == now.host && h.port == now.port)
+			.unwrap_or(0);
+		*held = list;
+		*self.current.write().unwrap_or_else(|e| e.into_inner()) = at;
 	}
 
 	pub fn index(&self) -> usize {
@@ -100,10 +115,131 @@ impl Homes {
 impl fmt::Debug for Homes {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		f.debug_struct("Homes")
-			.field("list", &self.list)
+			.field("list", &self.all())
 			.field("current", &self.index())
 			.finish()
 	}
+}
+
+/// A routing copy's nodes by name (`Config::nodes`), replaced when its targets file changes.
+#[derive(Clone, Debug, Default)]
+pub struct Nodes(Arc<RwLock<BTreeMap<String, NodeAddress>>>);
+
+impl Nodes {
+	pub fn new(nodes: BTreeMap<String, NodeAddress>) -> Nodes {
+		Nodes(Arc::new(RwLock::new(nodes)))
+	}
+
+	pub fn get(&self, name: &str) -> Option<NodeAddress> {
+		self.0.read().unwrap_or_else(|e| e.into_inner()).get(name).cloned()
+	}
+
+	pub fn all(&self) -> BTreeMap<String, NodeAddress> {
+		self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
+	}
+
+	pub fn len(&self) -> usize {
+		self.0.read().unwrap_or_else(|e| e.into_inner()).len()
+	}
+
+	pub fn is_empty(&self) -> bool {
+		self.len() == 0
+	}
+
+	pub fn replace(&self, nodes: BTreeMap<String, NodeAddress>) {
+		*self.0.write().unwrap_or_else(|e| e.into_inner()) = nodes;
+	}
+}
+
+/**
+ * A copy's router's homes and nodes from a file of its host's (`LEPIS_TARGETS_FILE`), read again
+ * whenever it changes (`targets.rs`), so a home that moves or a node added or gone is followed with
+ * no restart: a restart closes every client's session, and a router made again for each change cut
+ * the copy's writes for as long as it took (the copy-routing drill, 2026-12-14). One line each:
+ *
+ * ```text
+ * home <host>:<port>
+ * node <name> <host>:<port>
+ * ```
+ *
+ * Several homes are the copies of one database, the one taking writes used (`follow.rs`): the home
+ * and, while it moves, where it is moving to. Each home trusts `LEPIS_HOME_CA` as `LEPIS_HOME` does,
+ * each node `LEPIS_NODE_CA_DIR/<name>.pem` as `LEPIS_NODES` does; both are read again with the file,
+ * which its host writes last. A line from `#` is a comment (the host's digest of the certificates, so
+ * a new one changes the file).
+ */
+#[derive(Clone, Debug)]
+pub struct Targets {
+	pub file: PathBuf,
+	sslmode: SslMode,
+	home_ca: Option<PathBuf>,
+	node_ca_dir: Option<PathBuf>,
+}
+
+/// A targets file as read: its text, its homes in order, and its nodes by name.
+pub type TargetsRead = (String, Vec<NodeAddress>, BTreeMap<String, NodeAddress>);
+
+impl Targets {
+	pub fn read(&self) -> Result<TargetsRead, ConfigError> {
+		let text = std::fs::read_to_string(&self.file)
+			.map_err(|e| ConfigError(format!("LEPIS_TARGETS_FILE {}: {e}", self.file.display())))?;
+		let (homes, nodes) = self.parse(&text)?;
+		Ok((text, homes, nodes))
+	}
+
+	pub fn parse(&self, text: &str) -> Result<(Vec<NodeAddress>, BTreeMap<String, NodeAddress>), ConfigError> {
+		let mut homes: Vec<NodeAddress> = Vec::new();
+		let mut nodes = BTreeMap::new();
+		for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+			let bad = || ConfigError(format!("LEPIS_TARGETS_FILE: not `home <host>:<port>` or `node <name> <host>:<port>`: {line}"));
+			let words: Vec<&str> = line.split_whitespace().collect();
+			match words.as_slice() {
+				["home", at] => {
+					let (host, port) = host_port(at).ok_or_else(bad)?;
+					if homes.iter().any(|h| h.host == host && h.port == port) {
+						return Err(ConfigError(format!("LEPIS_TARGETS_FILE: home {at} is named twice")));
+					}
+					homes.push(NodeAddress {
+						host,
+						port,
+						sslmode: self.sslmode,
+						ca_file: self.home_ca.clone(),
+					});
+				}
+				["node", name, at] => {
+					let dir = self.node_ca_dir.as_ref().ok_or_else(|| {
+						ConfigError("LEPIS_TARGETS_FILE names a node, and only a router with LEPIS_CATALOG=route reaches one".into())
+					})?;
+					if !node_name_ok(name) {
+						return Err(ConfigError(format!("LEPIS_TARGETS_FILE: {name:?} is not a node name")));
+					}
+					let (host, port) = host_port(at).ok_or_else(bad)?;
+					let address = NodeAddress {
+						host,
+						port,
+						sslmode: SslMode::VerifyCa,
+						ca_file: Some(dir.join(format!("{name}.pem"))),
+					};
+					if nodes.insert(name.to_string(), address).is_some() {
+						return Err(ConfigError(format!("LEPIS_TARGETS_FILE: node {name} is named twice")));
+					}
+				}
+				_ => return Err(bad()),
+			}
+		}
+		if homes.is_empty() {
+			return Err(ConfigError("LEPIS_TARGETS_FILE names no home".into()));
+		}
+		Ok((homes, nodes))
+	}
+}
+
+/// `<host>:<port>`, an IPv6 host in brackets or not; None for anything else.
+fn host_port(at: &str) -> Option<(String, u16)> {
+	let (host, port) = at.rsplit_once(':')?;
+	let host = host.trim_start_matches('[').trim_end_matches(']');
+	let port: u16 = port.parse().ok()?;
+	(!host.is_empty() && port != 0).then(|| (host.to_string(), port))
 }
 
 impl fmt::Display for NodeAddress {
@@ -156,11 +292,33 @@ pub struct Config {
 	/// comma separated; the data API's `authenticator` by default): PostgREST pools for itself and
 	/// LISTENs for its schema reloads.
 	pub session_roles: Vec<String>,
-	/// Whether the router reads the home's catalog and does what goes with it: routing by it,
-	/// in-doubt recovery and the job runner (`LEPIS_CATALOG`, `on` by default). `off` is a copy's
-	/// router (Metis Phase 10): every session relayed to the home as it is, nothing of `lepis` read,
-	/// and no advisory lock taken from the home's own router.
-	pub catalog: bool,
+	/// What the router does with the home's catalog (`LEPIS_CATALOG`, `on` by default).
+	pub catalog: CatalogMode,
+	/// A routing copy's nodes by name (`LEPIS_NODES`, each pinned to `LEPIS_NODE_CA_DIR/<name>.pem`);
+	/// empty unless `catalog` is `Route`.
+	pub nodes: Nodes,
+	/// Where a copy's router reads its homes and nodes, again whenever it changes (`Targets`); None
+	/// for `LEPIS_HOME(S)` and `LEPIS_NODES`, read once.
+	pub targets: Option<Targets>,
+	/// The file's text as it was read at start (`targets.rs` reads it again only when it differs).
+	pub targets_text: Option<String>,
+}
+
+/// What a router does with the home's catalog (`LEPIS_CATALOG`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CatalogMode {
+	/// The home's own router: it routes by the catalog and runs in-doubt recovery, the job runner
+	/// and the admin API. The default.
+	On,
+	/// A copy's router (Metis Phase 10): every session relayed to the home as it is, nothing of
+	/// `lepis` read, and no advisory lock taken from the home's own router.
+	Off,
+	/// A sharded project's copy's router: it routes by the catalog and acks each
+	/// epoch as `On` does, but reaches every node but the home by the address and pinned certificate
+	/// it was given (`LEPIS_NODES`, `LEPIS_NODE_CA_DIR`), never the catalog's, which are the home
+	/// router's view. No in-doubt recovery, job runner or admin API, no other router's old row
+	/// removed, and no schema or role change: those belong to the home's router.
+	Route,
 }
 
 impl Config {
@@ -168,6 +326,76 @@ impl Config {
 	pub fn home(&self) -> NodeAddress {
 		self.homes.current()
 	}
+
+	/// How this router reaches `node` of the catalog. On the home's own router, at the catalog's
+	/// address. On a routing copy's, the home is `LEPIS_HOME` and every other node the address it
+	/// was given for that name; a node it was not given is never dialled, and the sentence why is
+	/// the error.
+	pub fn address_of(&self, node: &crate::catalog::Node) -> Result<NodeAddress, String> {
+		if self.catalog != CatalogMode::Route {
+			return Ok(NodeAddress {
+				host: node.host.clone(),
+				port: node.port,
+				sslmode: node.sslmode,
+				ca_file: self.home().ca_file,
+			});
+		}
+		if node.home {
+			return Ok(self.home());
+		}
+		self.nodes.get(&node.name).ok_or_else(|| {
+			format!(
+				"this copy's router was not given an address for node {}, so it sends nothing there",
+				node.name
+			)
+		})
+	}
+}
+
+/// Whether `name` may name a node in `LEPIS_NODES`: it also names a file in `LEPIS_NODE_CA_DIR`.
+fn node_name_ok(name: &str) -> bool {
+	let mut chars = name.chars();
+	name.len() <= 63
+		&& chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+		&& chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// `LEPIS_NODES`: `<node name>=<host>:<port>`, comma separated, each node once, each reached over
+/// TLS trusting only `<ca_dir>/<node name>.pem` (`verify-ca`).
+fn parse_nodes(list: &str, ca_dir: &Path) -> Result<BTreeMap<String, NodeAddress>, ConfigError> {
+	let mut nodes = BTreeMap::new();
+	for one in list.split(',').map(str::trim).filter(|one| !one.is_empty()) {
+		let bad = || ConfigError(format!("LEPIS_NODES: not <node name>=<host>:<port>: {one}"));
+		let (name, at) = one.split_once('=').ok_or_else(bad)?;
+		let (name, at) = (name.trim(), at.trim());
+		if !node_name_ok(name) {
+			return Err(ConfigError(format!(
+				"LEPIS_NODES: {name:?} is not a node name (letters, digits, _ and -, from a letter or digit)"
+			)));
+		}
+		let (host, port) = at.rsplit_once(':').ok_or_else(bad)?;
+		let host = host.trim_start_matches('[').trim_end_matches(']');
+		let port: u16 = port.parse().map_err(|_| bad())?;
+		if host.is_empty() || port == 0 {
+			return Err(bad());
+		}
+		let address = NodeAddress {
+			host: host.to_string(),
+			port,
+			sslmode: SslMode::VerifyCa,
+			ca_file: Some(ca_dir.join(format!("{name}.pem"))),
+		};
+		if nodes.insert(name.to_string(), address).is_some() {
+			return Err(ConfigError(format!(
+				"LEPIS_NODES: node {name} is named twice"
+			)));
+		}
+	}
+	// Set, it names one at least: the home alone is LEPIS_NODES absent.
+	if nodes.is_empty() {
+		return Err(ConfigError("LEPIS_NODES names no node (leave it out for the home alone)".into()));
+	}
+	Ok(nodes)
 }
 
 pub const DEFAULT_VERIFIER_QUERY: &str = "select rolpassword from pg_catalog.pg_authid \
@@ -201,7 +429,14 @@ impl Config {
 			}
 		};
 
+		let targets_file = get("LEPIS_TARGETS_FILE");
 		let addresses = match (get("LEPIS_HOME"), get("LEPIS_HOMES")) {
+			(Some(_), _) | (_, Some(_)) if targets_file.is_some() => {
+				return Err(ConfigError(
+					"LEPIS_TARGETS_FILE names the homes: not LEPIS_HOME or LEPIS_HOMES too".into(),
+				));
+			}
+			(None, None) if targets_file.is_some() => Vec::new(),
 			(Some(_), Some(_)) => {
 				return Err(ConfigError(
 					"LEPIS_HOME and LEPIS_HOMES: one home, or the copies of one, not both".into(),
@@ -219,7 +454,7 @@ impl Config {
 				));
 			}
 		};
-		if addresses.is_empty() {
+		if addresses.is_empty() && targets_file.is_none() {
 			return Err(ConfigError("LEPIS_HOMES names no home".into()));
 		}
 		let mut homes_at = Vec::new();
@@ -297,17 +532,88 @@ impl Config {
 			}
 		};
 		let catalog = match get("LEPIS_CATALOG").as_deref() {
-			None | Some("on") => true,
-			Some("off") => false,
-			Some(v) => return Err(ConfigError(format!("LEPIS_CATALOG: {v} (on or off)"))),
+			None | Some("on") => CatalogMode::On,
+			Some("off") => CatalogMode::Off,
+			Some("route") => CatalogMode::Route,
+			Some(v) => {
+				return Err(ConfigError(format!(
+					"LEPIS_CATALOG: {v} (on, off or route)"
+				)));
+			}
 		};
-		// The admin API's jobs act on the catalog, which a router without one never reads.
-		if !catalog && get("LEPIS_ADMIN_ADDR").is_some() {
-			return Err(ConfigError(
-				"LEPIS_CATALOG=off and LEPIS_ADMIN_ADDR: a router without the catalog runs no jobs"
-					.into(),
-			));
+		// The admin API's jobs act on the catalog, which a router without one never reads and a
+		// copy's router does not change.
+		if catalog != CatalogMode::On && get("LEPIS_ADMIN_ADDR").is_some() {
+			return Err(ConfigError(format!(
+				"LEPIS_CATALOG={} and LEPIS_ADMIN_ADDR: only the home's own router runs jobs",
+				if catalog == CatalogMode::Off {
+					"off"
+				} else {
+					"route"
+				}
+			)));
 		}
+		// A routing copy's nodes: the address and the certificate of each, from its host. None: the
+		// home alone (a cluster drained back to it keeps its tables in chunks, which only a router
+		// that reads the catalog writes), and a node the catalog names is then refused, never dialled.
+		// A copy's router's homes and nodes from its host's file, read again when it changes.
+		let mut targets = None;
+		let mut targets_text = None;
+		let mut from_file = None;
+		if let Some(file) = targets_file {
+			if catalog == CatalogMode::On {
+				return Err(ConfigError(
+					"LEPIS_TARGETS_FILE is a copy's router's (LEPIS_CATALOG=off or route)".into(),
+				));
+			}
+			if get("LEPIS_NODES").is_some() {
+				return Err(ConfigError(
+					"LEPIS_TARGETS_FILE names the nodes: not LEPIS_NODES too".into(),
+				));
+			}
+			let node_ca_dir = get("LEPIS_NODE_CA_DIR").map(PathBuf::from);
+			match (catalog, &node_ca_dir) {
+				(CatalogMode::Route, None) => {
+					return Err(ConfigError(
+						"LEPIS_CATALOG=route needs LEPIS_NODE_CA_DIR, where each node's certificate is"
+							.into(),
+					));
+				}
+				(CatalogMode::Off, Some(_)) => {
+					return Err(ConfigError(
+						"LEPIS_NODE_CA_DIR is for LEPIS_CATALOG=route alone".into(),
+					));
+				}
+				_ => {}
+			}
+			let t = Targets {
+				file: PathBuf::from(file),
+				sslmode,
+				home_ca: get("LEPIS_HOME_CA").map(PathBuf::from),
+				node_ca_dir,
+			};
+			let (text, homes, nodes) = t.read()?;
+			targets = Some(t);
+			targets_text = Some(text);
+			from_file = Some((homes, nodes));
+		}
+		let nodes = match (catalog, get("LEPIS_NODES"), get("LEPIS_NODE_CA_DIR")) {
+			_ if from_file.is_some() => from_file.as_ref().map(|(_, n)| n.clone()).unwrap_or_default(),
+			(CatalogMode::Route, Some(list), Some(dir)) => parse_nodes(&list, Path::new(&dir))?,
+			(CatalogMode::Route, None, _) => BTreeMap::new(),
+			(CatalogMode::Route, Some(_), None) => {
+				return Err(ConfigError(
+					"LEPIS_CATALOG=route needs LEPIS_NODE_CA_DIR, where each node's certificate is"
+						.into(),
+				));
+			}
+			(_, None, None) => BTreeMap::new(),
+			(_, _, _) => {
+				return Err(ConfigError(
+					"LEPIS_NODES and LEPIS_NODE_CA_DIR are for LEPIS_CATALOG=route alone".into(),
+				));
+			}
+		};
 		let listen_port = port("LEPIS_PORT", 5432)?;
 		let passthrough_port = match get("LEPIS_PASSTHROUGH_PORT") {
 			None => None,
@@ -327,8 +633,9 @@ impl Config {
 			passthrough_port,
 			tls_cert,
 			tls_key,
-			homes: Homes::new(
-				homes_at
+			homes: Homes::new(match from_file {
+				Some((homes, _)) => homes,
+				None => homes_at
 					.into_iter()
 					.map(|(host, port)| NodeAddress {
 						host,
@@ -337,7 +644,7 @@ impl Config {
 						ca_file: get("LEPIS_HOME_CA").map(PathBuf::from),
 					})
 					.collect(),
-			),
+			}),
 			service: ServiceLogin {
 				user: need("LEPIS_SERVICE_USER")?,
 				password: need("LEPIS_SERVICE_PASSWORD")?,
@@ -351,6 +658,9 @@ impl Config {
 			catalog_max_age,
 			session_roles,
 			catalog,
+			nodes: Nodes::new(nodes),
+			targets,
+			targets_text,
 		})
 	}
 }
@@ -412,14 +722,17 @@ mod tests {
 			("LEPIS_SERVICE_USER", "snoutpod_router"),
 			("LEPIS_SERVICE_PASSWORD", "pw"),
 		];
-		assert!(Config::from_map(&env(&base)).unwrap().catalog);
+		assert_eq!(
+			Config::from_map(&env(&base)).unwrap().catalog,
+			CatalogMode::On
+		);
 		let with = |v: &str| {
 			let mut e = base.to_vec();
 			e.push(("LEPIS_CATALOG", v));
 			Config::from_map(&env(&e))
 		};
-		assert!(with("on").unwrap().catalog);
-		assert!(!with("off").unwrap().catalog);
+		assert_eq!(with("on").unwrap().catalog, CatalogMode::On);
+		assert_eq!(with("off").unwrap().catalog, CatalogMode::Off);
 		assert!(with("no").is_err());
 		let mut admin = base.to_vec();
 		admin.extend([
@@ -427,6 +740,119 @@ mod tests {
 			("LEPIS_ADMIN_ADDR", "127.0.0.1:7444"),
 		]);
 		assert!(Config::from_map(&env(&admin)).is_err());
+	}
+
+	#[test]
+	fn a_sharded_projects_copy_routes_by_the_addresses_it_was_given() {
+		let base = [
+			("LEPIS_HOME", "10.0.1.20:15432"),
+			("LEPIS_SERVICE_USER", "snoutpod_router"),
+			("LEPIS_SERVICE_PASSWORD", "pw"),
+			("LEPIS_HOME_SSLMODE", "verify-ca"),
+			("LEPIS_HOME_CA", "/tls/home-ca.pem"),
+		];
+		let with = |pairs: &[(&str, &str)]| {
+			let mut e = env(&base);
+			for (k, v) in pairs {
+				e.insert(k.to_string(), v.to_string());
+			}
+			Config::from_map(&e)
+		};
+		let route = [
+			("LEPIS_CATALOG", "route"),
+			("LEPIS_NODES", "n2=10.0.1.21:15433, n3=[fd00::3]:15434"),
+			("LEPIS_NODE_CA_DIR", "/tls/nodes"),
+		];
+		let c = with(&route).unwrap();
+		assert_eq!(c.catalog, CatalogMode::Route);
+		assert_eq!(c.nodes.len(), 2);
+		let n2 = &c.nodes.get("n2").unwrap();
+		assert_eq!((n2.host.as_str(), n2.port), ("10.0.1.21", 15433));
+		assert_eq!(n2.sslmode, SslMode::VerifyCa);
+		assert_eq!(n2.ca_file.as_deref(), Some(Path::new("/tls/nodes/n2.pem")));
+		assert_eq!(c.nodes.get("n3").unwrap().to_string(), "fd00::3:15434");
+
+		// Each node by the address it was given, the home by LEPIS_HOME, never the catalog's.
+		let node = |name: &str, home: bool| crate::catalog::Node {
+			id: crate::catalog::NodeId(if home { 1 } else { 9 }),
+			name: name.into(),
+			host: "snoutpod-ref".into(),
+			port: 5432,
+			dbname: "postgres".into(),
+			sslmode: SslMode::Disable,
+			home,
+			state: crate::catalog::NodeState::Active,
+			server_version_num: None,
+		};
+		let at = c.address_of(&node("n2", false)).unwrap();
+		assert_eq!(at.to_string(), "10.0.1.21:15433");
+		assert_eq!(at.sslmode, SslMode::VerifyCa);
+		let home = c.address_of(&node("home", true)).unwrap();
+		assert_eq!(home.to_string(), "10.0.1.20:15432");
+		assert_eq!(home.ca_file.as_deref(), Some(Path::new("/tls/home-ca.pem")));
+		let e = c.address_of(&node("n4", false)).unwrap_err();
+		assert!(e.contains("not given an address for node n4"), "{e}");
+		// The home's own router: the catalog's address, as always.
+		let on = with(&[]).unwrap();
+		assert_eq!(
+			on.address_of(&node("n4", false)).unwrap().to_string(),
+			"snoutpod-ref:5432"
+		);
+
+		// Route needs both, and refuses the admin API.
+		let without = |key: &str| {
+			let pairs: Vec<_> = route.iter().copied().filter(|(k, _)| *k != key).collect();
+			with(&pairs).unwrap_err().0
+		};
+		assert!(without("LEPIS_NODE_CA_DIR").contains("needs LEPIS_NODE_CA_DIR"));
+		// No nodes: the home alone, every other node refused by name.
+		let alone = with(&[("LEPIS_CATALOG", "route")]).unwrap();
+		assert_eq!(alone.catalog, CatalogMode::Route);
+		assert!(alone.nodes.is_empty());
+		assert_eq!(alone.address_of(&node("home", true)).unwrap().to_string(), "10.0.1.20:15432");
+		assert!(alone.address_of(&node("n2", false)).unwrap_err().contains("not given an address for node n2"));
+		let mut admin = route.to_vec();
+		admin.push(("LEPIS_ADMIN_ADDR", "127.0.0.1:7444"));
+		assert!(with(&admin).unwrap_err().0.contains("LEPIS_CATALOG=route"));
+
+		// Nodes are for route alone.
+		for catalog in ["on", "off"] {
+			assert!(
+				with(&[
+					("LEPIS_CATALOG", catalog),
+					("LEPIS_NODES", "n2=10.0.1.21:15433")
+				])
+				.unwrap_err()
+				.0
+				.contains("alone")
+			);
+			assert!(
+				with(&[
+					("LEPIS_CATALOG", catalog),
+					("LEPIS_NODE_CA_DIR", "/tls/nodes")
+				])
+				.is_err()
+			);
+		}
+
+		// What LEPIS_NODES refuses.
+		for bad in [
+			"n2",
+			"n2=10.0.1.21",
+			"n2=10.0.1.21:port",
+			"n2=10.0.1.21:0",
+			"n2=:15433",
+			"=10.0.1.21:15433",
+			"../n2=10.0.1.21:15433",
+			"n2/x=10.0.1.21:15433",
+			"-n2=10.0.1.21:15433",
+			"n2=10.0.1.21:15433,n2=10.0.1.22:15433",
+			" , ",
+		] {
+			let mut pairs = route.to_vec();
+			pairs[1] = ("LEPIS_NODES", bad);
+			assert!(with(&pairs).is_err(), "{bad:?} was taken");
+		}
 	}
 
 	#[test]
@@ -551,4 +977,69 @@ mod tests {
 		assert!(Config::from_map(&none).is_err());
 		assert!(Config::from_map(&env(&base)).is_err());
 	}
+
+	#[test]
+	fn a_copys_homes_and_nodes_from_its_targets_file() {
+		let dir = std::env::temp_dir().join(format!("lepis-targets-{}", std::process::id()));
+		std::fs::create_dir_all(&dir).unwrap();
+		let file = dir.join("targets");
+		std::fs::write(&file, "# pins abc\nhome 10.0.1.20:15432\nhome 10.0.1.30:15434\nnode n2 10.0.1.21:15433\n").unwrap();
+		let base = [
+			("LEPIS_SERVICE_USER", "snoutpod_router"),
+			("LEPIS_SERVICE_PASSWORD", "pw"),
+			("LEPIS_HOME_SSLMODE", "verify-ca"),
+			("LEPIS_HOME_CA", "/tls/home-ca.pem"),
+			("LEPIS_CATALOG", "route"),
+			("LEPIS_NODE_CA_DIR", "/tls/nodes"),
+		];
+		let f = file.to_str().unwrap().to_string();
+		let with = |pairs: &[(&str, &str)]| {
+			let mut e = env(&base);
+			e.insert("LEPIS_TARGETS_FILE".into(), f.clone());
+			for (k, v) in pairs {
+				e.insert(k.to_string(), v.to_string());
+			}
+			Config::from_map(&e)
+		};
+		let c = with(&[]).unwrap();
+		let homes: Vec<String> = c.homes.all().iter().map(|h| h.to_string()).collect();
+		assert_eq!(homes, ["10.0.1.20:15432", "10.0.1.30:15434"]);
+		assert_eq!(c.homes.all()[1].ca_file.as_deref(), Some(Path::new("/tls/home-ca.pem")));
+		assert_eq!(c.nodes.get("n2").unwrap().ca_file.as_deref(), Some(Path::new("/tls/nodes/n2.pem")));
+		assert!(c.targets_text.as_deref().unwrap().contains("pins abc"));
+
+		// The file names them, never the variables too.
+		for (k, v) in [("LEPIS_HOME", "h:1"), ("LEPIS_HOMES", "h:1,i:2"), ("LEPIS_NODES", "n2=h:1")] {
+			assert!(with(&[(k, v)]).is_err(), "{k} with LEPIS_TARGETS_FILE");
+		}
+		assert!(with(&[("LEPIS_CATALOG", "on")]).is_err(), "the home's own router");
+		// A relaying copy names no node and has no certificate directory for one.
+		let mut off = env(&base);
+		off.insert("LEPIS_TARGETS_FILE".into(), f.clone());
+		off.insert("LEPIS_CATALOG".into(), "off".into());
+		assert!(Config::from_map(&off).is_err(), "LEPIS_NODE_CA_DIR on a relaying copy");
+		off.remove("LEPIS_NODE_CA_DIR");
+		let refused = Config::from_map(&off).err().unwrap().0;
+		assert!(refused.contains("names a node"), "{refused}");
+
+		// What a file may say.
+		let t = c.targets.as_ref().unwrap();
+		assert!(t.parse("node n2 h:1\n").is_err(), "no home");
+		assert!(t.parse("home h:1\nhome h:1\n").is_err(), "a home twice");
+		assert!(t.parse("home h:1\nnode n2 h:2\nnode n2 h:3\n").is_err(), "a node twice");
+		assert!(t.parse("home h:1\nnode ../x h:2\n").is_err(), "a node name that is no file name");
+		assert!(t.parse("home h\n").is_err(), "no port");
+		assert!(t.parse("relay h:1\n").is_err());
+		let (homes, nodes) = t.parse("home [fd00::1]:5432\n\n# x\n").unwrap();
+		assert_eq!((homes[0].host.as_str(), homes[0].port, nodes.len()), ("fd00::1", 5432, 0));
+
+		// Replaced: the home in use stays in use while it is still named, else the first.
+		c.homes.set(1);
+		c.homes.replace(t.parse("home 10.0.1.40:1\nhome 10.0.1.30:15434\n").unwrap().0);
+		assert_eq!(c.home().to_string(), "10.0.1.30:15434");
+		c.homes.replace(t.parse("home 10.0.1.40:1\n").unwrap().0);
+		assert_eq!(c.home().to_string(), "10.0.1.40:1");
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
 }

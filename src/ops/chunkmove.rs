@@ -579,6 +579,23 @@ async fn prepare(cx: &mut StepCtx, h: &mut Pg, t: &TransferSpec) -> Result<(), O
 				.await?;
 			for (i, rel) in w.tables.iter().enumerate() {
 				schema::ensure_table(&mut src, &mut pg, rel).await?;
+				// Distributed now from global, onto a node cloned from another: its copy holds the home's
+				// rows as of the clone, emptied before it is the shell (not again once it is one).
+				if super::steps::distributing(&before, rel)
+					&& super::steps::cloned(h, n, &mut src, &mut pg).await?
+					&& pg
+						.value(
+							&format!(
+								"select (not exists (select from pg_constraint where conrelid = $1::regclass and conname = '{}'))::text",
+								chunk::SHELL_CONSTRAINT
+							),
+							&[&qualified(rel)],
+						)
+						.await?
+						.as_deref() == Some("true")
+				{
+					super::steps::delete_ordered(&mut pg, vec![(rel.clone(), "true".to_string())]).await?;
+				}
 				pg.simple(&chunk::ensure_shell_sql(rel)).await?;
 				copy_extras(&mut src, &mut pg, rel).await?;
 				for &num in &w.moves[&n] {
@@ -1116,7 +1133,7 @@ async fn try_cutover(
 		.await?;
 	let t0 = Instant::now();
 	let mut aborted = 0u64;
-	let lock_sql = format!("lock table {} in {mode} mode", locked.join(", "));
+	let lock_sql = super::transfer::lock_tables_sql(&locked, mode);
 	let budget = s.max_write_pause.mul_f32(0.6);
 	let granted = {
 		let fut = lock.simple(&lock_sql);

@@ -294,14 +294,10 @@ pub async fn is_standby(b: &mut Backend) -> Result<bool, BackendError> {
 // ---------------------------------------------------------------------------------------------
 // Lepis's own connections.
 
-/// How Lepis reaches a node in the catalog.
-pub fn node_address(app: &App, node: &Node) -> NodeAddress {
-	NodeAddress {
-		host: node.host.clone(),
-		port: node.port,
-		sslmode: node.sslmode,
-		ca_file: app.config.home().ca_file.clone(),
-	}
+/// How Lepis reaches a node in the catalog (`Config::address_of`); an error on a routing copy's
+/// router for a node it was not given.
+pub fn node_address(app: &App, node: &Node) -> Result<NodeAddress, String> {
+	app.config.address_of(node)
 }
 
 async fn service_connect(
@@ -334,7 +330,7 @@ async fn service_connect(
 pub async fn home_service(app: &App, purpose: &str) -> Result<Backend, BackendError> {
 	service_connect(
 		&app.config.home(),
-		app.node_tls.as_ref(),
+		app.node_tls().as_ref(),
 		&app.config.service,
 		&app.config.service.database,
 		purpose,
@@ -346,7 +342,7 @@ pub async fn home_service(app: &App, purpose: &str) -> Result<Backend, BackendEr
 /// must exist with the same password on every node (it is a superuser, so it can finish any
 /// role's prepared transaction and sync roles).
 pub async fn node_service(app: &App, node: &Node, purpose: &str) -> Result<Backend, BackendError> {
-	let address = node_address(app, node);
+	let address = node_address(app, node).map_err(BackendError::Unsupported)?;
 	let tls = crate::tls::client_config(&address).map_err(BackendError::Unsupported)?;
 	service_connect(
 		&address,
@@ -440,7 +436,7 @@ impl Coordinator {
 	pub fn new(app: &App, settings: Settings) -> Coordinator {
 		Coordinator {
 			home: app.config.home(),
-			tls: app.node_tls.clone(),
+			tls: app.node_tls(),
 			service: app.config.service.clone(),
 			settings,
 			uid: tokio::sync::OnceCell::new(),

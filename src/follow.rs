@@ -83,16 +83,30 @@ pub async fn settle(app: &App, wait: Duration) {
 	}
 }
 
-/// The follower, for as long as the router runs. Nothing for a single home.
+/// The follower, for as long as the router runs. Nothing for a single home, unless its homes come
+/// from a targets file (`targets.rs`), which it reads again first each time: a home told while it
+/// moves is followed within the second it takes writes.
 pub async fn run(app: Arc<App>) {
-	if app.config.homes.all().len() < 2 {
+	if app.config.homes.all().len() < 2 && app.config.targets.is_none() {
 		return;
 	}
 	let mut every = tokio::time::interval(FOLLOW_EVERY);
 	every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+	let mut refused: Option<String> = None;
 	loop {
 		every.tick().await;
-		follow_once(&app).await;
+		match crate::targets::reload(&app) {
+			Ok(_) => refused = None,
+			Err(why) => {
+				if refused.as_deref() != Some(why.as_str()) {
+					tracing::warn!(%why, "the targets file changed and could not be taken; the router keeps what it has");
+					refused = Some(why);
+				}
+			}
+		}
+		if app.config.homes.all().len() >= 2 {
+			follow_once(&app).await;
+		}
 	}
 }
 

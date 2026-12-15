@@ -13,6 +13,7 @@
 //! | `POST /v1/plan` | `{"op": "range.split", ...}` → the plan: steps, what moves, rows, bytes, copy time, expected pause |
 //! | `POST /v1/jobs` | the same body → plans it and writes it as a job: `{"job": id, "plan": {...}}` |
 //! | `GET /v1/jobs` | the latest jobs |
+//! | `GET /v1/refusals` | the latest operations refused, as a plan or a job, and why (`lepis.refusal`): e.g. a drain the other nodes have no room for |
 //! | `GET /v1/jobs/<id>` | one job with its steps and their progress |
 //! | `POST /v1/jobs/<id>/cancel` | stop it (a move before its cutover rolls back) |
 //! | `POST /v1/jobs/<id>/resume` | run a failed job again from the step that failed |
@@ -345,7 +346,16 @@ async fn handle(req: Request, app: &Arc<App>, token: &str, kick: &Arc<Notify>) -
 				"refusals": Kind::ALL.iter().map(|k| json!({"kind": k.name(), "status": k.http_status()})).collect::<Vec<_>>(),
 			}),
 		)),
-		("POST", ["v1", "plan"]) => plan_op(app, &mut h, &body).await.map(|v| (200, v)),
+		("POST", ["v1", "plan"]) => match plan_op(app, &mut h, &body).await {
+			Ok(v) => Ok((200, v)),
+			Err(e) => {
+				let op = body.get("op").and_then(Value::as_str).unwrap_or("?").to_string();
+				if engine::ensure_jobs_schema(&mut h).await.unwrap_or(false) {
+					engine::record_refusal(&mut h, &op, &body, &e).await;
+				}
+				Err(e)
+			}
+		},
 		("POST", ["v1", "jobs"]) => match Op::from_json(&body) {
 			Ok(op) => engine::submit(app, &mut h, &op, &body)
 				.await
@@ -376,6 +386,9 @@ async fn handle(req: Request, app: &Arc<App>, token: &str, kick: &Arc<Notify>) -
 			Some(why) => Err(OpError::refused(Kind::BadSetting, why)),
 		},
 		("GET", ["v1", "autopilot"]) => crate::ops::autopilot::show(&mut h).await.map(|v| (200, v)),
+		("GET", ["v1", "refusals"]) => engine::refusals(&mut h, 50)
+			.await
+			.map(|v| (200, json!({"refusals": v}))),
 		("GET", ["v1", "jobs"]) => engine::list(&mut h, 50)
 			.await
 			.map(|v| (200, json!({"jobs": v}))),

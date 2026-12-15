@@ -67,6 +67,12 @@ pub fn analyze(
 			insert_keys: None,
 			ctes: Vec::new(),
 			levels: Vec::new(),
+			next_rows: false,
+			sharded_reads: 0,
+			last_rows: None,
+			spread_ctes: Vec::new(),
+			sharded_ctes: Vec::new(),
+			rows_everywhere: false,
 		};
 		let (kind, tx, session) = a.statement(node)?;
 		let text = text_of(sql, raw.stmt_location, raw.stmt_len);
@@ -142,6 +148,19 @@ struct Level {
 	/// Key equalities with a table of an enclosing level: (the table here or deeper, the table
 	/// there, that level). They become key joins only if every level they cross is positive.
 	pending: Vec<(usize, usize, usize)>,
+	/// A level whose rows are rows of the statement's result or of a relation it reads: the
+	/// outermost, a subquery in a FROM, a CTE's body, an arm of a set operation. Not a sublink's.
+	rows: bool,
+	/// `Analyzer::sharded_reads` when the level opened: what is above it was read inside it.
+	reads_at: usize,
+	/// A sharded relation (a table, or a FROM subquery or CTE whose own rows are spread by one) is
+	/// in this level's FROM where no outer join null-extends it.
+	spread: bool,
+	/// Such a relation is in the FROM on an outer join's nullable side.
+	spread_nullable: bool,
+	/// Something in the FROM whose rows are the same on every node: a function, VALUES, a
+	/// subquery or CTE reading no sharded table.
+	everywhere: bool,
 }
 
 impl Level {
@@ -154,6 +173,11 @@ impl Level {
 			has_agg: false,
 			grouped: false,
 			pending: Vec::new(),
+			rows: false,
+			reads_at: 0,
+			spread: false,
+			spread_nullable: false,
+			everywhere: false,
 		}
 	}
 }
@@ -224,6 +248,20 @@ struct Analyzer<'c> {
 	ctes: Vec<String>,
 	/// The levels being read, outermost first.
 	levels: Vec<Level>,
+	/// The next level opened is a `Level::rows` level (set for a FROM subquery, a CTE's body and a
+	/// set operation's arms; the outermost is one by being first).
+	next_rows: bool,
+	/// Sharded tables read so far (each use), and CTEs of them named in a FROM.
+	sharded_reads: usize,
+	/// What the last `rows` level closed said: (it read a sharded table, its rows are spread by one).
+	last_rows: Option<(bool, bool)>,
+	/// CTEs in scope whose rows are spread by a sharded table, as a FROM sees them.
+	spread_ctes: Vec<String>,
+	/// CTEs in scope that read a sharded table (spread or not).
+	sharded_ctes: Vec<String>,
+	/// A `rows` level read a sharded table and its rows are NOT spread by one: run on every node it
+	/// would produce them once per node (`Facts::rows_everywhere`).
+	rows_everywhere: bool,
 }
 
 impl Analyzer<'_> {
@@ -383,6 +421,7 @@ impl Analyzer<'_> {
 			assigns_key: self.assigns_key,
 			insert_keys: self.insert_keys,
 			needs_merge: self.needs_merge,
+			rows_everywhere: self.rows_everywhere,
 		})
 	}
 
@@ -401,10 +440,14 @@ impl Analyzer<'_> {
 		self.merge_marks(s);
 		let mark = self.with(s.with_clause.as_ref())?;
 		let summary = if is_set_operation(s) {
-			// Each arm is a level of its own, and neither filters anything around them alone.
+			// Each arm is a level of its own, and neither filters anything around them alone. Each
+			// is a rows level if the set operation is one.
+			let rows = self.levels.is_empty() || std::mem::take(&mut self.next_rows);
 			for arm in [&s.larg, &s.rarg].into_iter().flatten() {
+				self.next_rows = rows;
 				self.select(arm, false)?;
 			}
+			self.next_rows = false;
 			self.levels.push(Level::new(false));
 			for n in s
 				.sort_clause
@@ -417,7 +460,10 @@ impl Analyzer<'_> {
 			self.pop_level();
 			Summary::default()
 		} else {
+			let rows = self.levels.is_empty() || std::mem::take(&mut self.next_rows);
 			self.levels.push(Level::new(positive));
+			self.cur().rows = rows;
+			self.cur().reads_at = self.sharded_reads;
 			let mut quals = Vec::new();
 			let mut merged = Vec::new();
 			for f in &s.from_clause {
@@ -684,7 +730,21 @@ impl Analyzer<'_> {
 		}
 		for c in ctes {
 			if let Some(q) = opt(&c.ctequery) {
+				let saved = std::mem::take(&mut self.next_rows);
+				self.next_rows = true;
+				self.last_rows = None;
 				self.query(q, false)?;
+				self.next_rows = saved;
+				// A CTE read in a FROM is as spread as its body's rows (a writing CTE's RETURNING is
+				// not a rows level: none, as a function's rows would be).
+				if let Some((read, spread)) = self.last_rows.take() {
+					if read {
+						self.sharded_ctes.push(c.ctename.clone());
+					}
+					if read && spread {
+						self.spread_ctes.push(c.ctename.clone());
+					}
+				}
 			}
 			if !w.recursive {
 				self.ctes.push(c.ctename.clone());
@@ -701,6 +761,18 @@ impl Analyzer<'_> {
 		let Some(level) = self.levels.pop() else {
 			return false;
 		};
+		if level.rows {
+			let read = self.sharded_reads > level.reads_at;
+			// Spread: a sharded relation in the FROM gives each node only its rows. On an outer
+			// join's nullable side it does so only when nothing the same on every node is beside it
+			// (`unnest(…) LEFT JOIN t` keeps every element on every node; `t FULL JOIN u` on the key
+			// does not).
+			let spread = level.spread || (level.spread_nullable && !level.everywhere);
+			if read && !spread {
+				self.rows_everywhere = true;
+			}
+			self.last_rows = Some((read, spread));
+		}
 		let positive = level.positive && !level.has_agg && !level.grouped;
 		if positive && let Some(parent) = self.levels.len().checked_sub(1) {
 			for (inner, outer, at) in level.pending {
@@ -736,9 +808,18 @@ impl Analyzer<'_> {
 		match &n.node {
 			Some(NodeEnum::RangeVar(rv)) => {
 				let item = if rv.schemaname.is_empty() && self.ctes.contains(&rv.relname) {
+					// The innermost CTE of the name is the one read; `sharded_ctes` and `spread_ctes`
+					// keep every CTE of it in scope, so a name reused by an inner WITH reads as spread if
+					// either is: only a spread one keeps the statement scattered, never a wrong one.
+					if self.sharded_ctes.contains(&rv.relname) {
+						self.sharded_reads += 1;
+					}
+					self.source(self.spread_ctes.contains(&rv.relname), nullable);
 					pseudo(refname(rv), nullable)
 				} else {
 					let t = self.add_table(rv, false);
+					let sharded = self.is_sharded(&self.tables[t].name);
+					self.source(sharded, nullable);
 					self.item(rv, Some(t), nullable)
 				};
 				self.cur().items.push(item);
@@ -812,12 +893,17 @@ impl Analyzer<'_> {
 				if !rs.lateral {
 					self.cur().visible = false;
 				}
+				self.next_rows = true;
+				self.last_rows = None;
 				let read = match opt(&rs.subquery) {
 					Some(q) => self.query(q, !nullable).map(|_| ()),
 					None => Ok(()),
 				};
+				self.next_rows = false;
 				self.cur().visible = true;
 				read?;
+				let spread = matches!(self.last_rows.take(), Some((true, true)));
+				self.source(spread, nullable);
 				let name = rs
 					.alias
 					.as_ref()
@@ -847,6 +933,7 @@ impl Analyzer<'_> {
 				if let Some(a) = &rf.alias {
 					name = a.aliasname.clone();
 				}
+				self.source(false, nullable);
 				self.cur().items.push(pseudo(name, nullable));
 			}
 			Some(NodeEnum::RangeTableSample(ts)) => {
@@ -885,6 +972,7 @@ impl Analyzer<'_> {
 					.as_ref()
 					.map(|a| a.aliasname.clone())
 					.unwrap_or_default();
+				self.source(false, nullable);
 				self.cur().items.push(pseudo(name, nullable));
 			}
 			_ => return self.unknown_tree(n, start),
@@ -1617,8 +1705,22 @@ impl Analyzer<'_> {
 		resolve_name(self.catalog, self.search_path, schema, table)
 	}
 
+	/// One relation of the current level's FROM, for `Level::spread`: spread by a sharded table or
+	/// the same on every node.
+	fn source(&mut self, spread: bool, nullable: bool) {
+		let level = self.cur();
+		match (spread, nullable) {
+			(true, false) => level.spread = true,
+			(true, true) => level.spread_nullable = true,
+			(false, _) => level.everywhere = true,
+		}
+	}
+
 	fn add_table(&mut self, rv: &RangeVar, written: bool) -> usize {
 		let name = self.resolve(&rv.schemaname, &rv.relname);
+		if self.is_sharded(&name) {
+			self.sharded_reads += 1;
+		}
 		self.tables.push(TableUse {
 			name,
 			key_values: None,
@@ -3114,5 +3216,39 @@ mod tests {
 		);
 		let f = one("update visits set seq = 3 where tenant_id = 1");
 		assert!(f.assigns_key);
+	}
+	#[test]
+	fn rows_no_sharded_table_spreads() {
+		// Rows that would come once from every node, each judged by its own part of the table.
+		for sql in [
+			"select exists (select 1 from orders where id = 5)",
+			"select (select count(*) from orders)",
+			"select count(*) from unnest(array[1, 2]) w(id) where not exists (select 1 from orders o where o.id = w.id)",
+			"select * from unnest(array[1, 2]) w(id) where w.id in (select id from orders)",
+			"select * from (values (1), (2)) v(id) where exists (select 1 from orders o where o.id = v.id)",
+			"select * from unnest(array[1, 2]) w(id) left join orders o on o.id = w.id",
+			"select * from (select exists (select 1 from orders)) s, orders o",
+			"with x as (select exists (select 1 from orders) as e) select * from x",
+			"select 1 union all select count(*) from unnest(array[1]) w where exists (select 1 from orders)",
+		] {
+			assert!(one(sql).rows_everywhere, "{sql}");
+		}
+		// Rows a sharded table spreads, or no sharded table at all.
+		for sql in [
+			"select 1",
+			"select count(*) from orders",
+			"select * from orders o where exists (select 1 from items i where i.tenant_id = o.tenant_id)",
+			"select * from orders o join unnest(array[1, 2]) w(id) on o.id = w.id",
+			"select * from orders o left join unnest(array[1, 2]) w(id) on o.id = w.id",
+			"select * from orders o full join items i on i.tenant_id = o.tenant_id",
+			"select * from (select * from orders) s",
+			"with x as (select * from orders) select * from x",
+			"with x as (select * from orders) select count(*) from x where exists (select 1 from items)",
+			"select * from orders where tenant_id = 1 union all select * from items",
+			"select exists (select 1 from plans)",
+			"insert into orders (tenant_id, id) select 1, g from generate_series(1, 3) g",
+		] {
+			assert!(!one(sql).rows_everywhere, "{sql}");
+		}
 	}
 }

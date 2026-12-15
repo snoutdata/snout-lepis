@@ -133,10 +133,13 @@ fn decide(q: &Query, cat: &Catalog) -> Result<String, String> {
 	Ok(String::from(match route(&s.facts, cat, &[]) {
 		Route::Node(_) => "single",
 		Route::Home => "home",
+		// A refusal a join or a gather answers (join.rs) is the corpus's `join`.
 		Route::Scatter(_) => match scatter::check(&s.sql, cat, &["public".to_string()]) {
 			Ok(()) => "scatter",
+			Err(r) if lepis::join::answerable(&r) => "join",
 			Err(_) => "refuse",
 		},
+		Route::Refuse(r) if lepis::join::answerable(&r) => "join",
 		Route::Refuse(_) => "refuse",
 		Route::SplitInsert(_) => "split",
 		Route::Fanout { .. } => "all",
@@ -156,6 +159,13 @@ fn the_corpus_routes_as_annotated() {
 	let mut wrong = Vec::new();
 	for q in &corpus {
 		let got = decide(q, &cat).unwrap_or_else(|e| panic!("{}: {e}", q.name));
+		// The router refuses a `refuse` case either way; whether join.rs then answers it is the
+		// oracle's to check (Phase 4 answers several the corpus wrote before it as `refuse`).
+		let got = if got == "join" && q.route == "refuse" {
+			"refuse".to_string()
+		} else {
+			got
+		};
 		let known = KNOWN.iter().find(|(n, _)| *n == q.name);
 		match known {
 			None if got != q.route => {

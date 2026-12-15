@@ -190,6 +190,15 @@ async fn load(
 	}
 }
 
+async fn later_rows(c: &Client) -> Vec<(i64, i64)> {
+	c.query("select acct, id from physx.later", &[])
+		.await
+		.unwrap()
+		.iter()
+		.map(|r| (r.get::<_, i64>(0), r.get::<_, i64>(1)))
+		.collect()
+}
+
 async fn rows(c: &Client) -> Vec<(i64, i64)> {
 	c.query("select acct, id from physx.ledger", &[])
 		.await
@@ -220,6 +229,8 @@ async fn a_standby_takes_half_a_keyspace_by_promotion() {
 		create table physx.plans (id int primary key, name text not null);
 		create table physx.notes (acct bigint not null, id bigint not null, body text, primary key (acct, id));
 		insert into physx.notes select (g % 500) + 1, g, 'n' from generate_series(1, 2000) g;
+		create table physx.later (acct bigint not null, id bigint not null, primary key (acct, id));
+		insert into physx.later select (g % 500) + 1, g from generate_series(1, 1500) g;
 		insert into physx.plans values (1, 'free'), (2, 'pro');
 		grant usage on schema physx to phys_app;
 		grant select, insert, update, delete on all tables in schema physx to phys_app;
@@ -467,6 +478,27 @@ async fn a_standby_takes_half_a_keyspace_by_promotion() {
 	let retired = "select count(*) from pg_class where relname like 'lepis_retired_%'";
 	assert_eq!(one(&home, retired).await, "0");
 	assert_eq!(one(&sb, retired).await, "0");
+
+	// It was a clone of node 1, and says so once promoted; a table global until now, which the clone
+	// brought here whole, is distributed onto it from the home's rows alone: the clone's copy emptied,
+	// every row once, each on its owner (failed with 23514 or TableHasRows until 2026-12-14).
+	assert_eq!(
+		one(&home, "select coalesce(labels->>'cloned_from', 'none') from lepis.node where id = 2").await,
+		"1"
+	);
+	assert_eq!(one(&sb, "select count(*) from physx.later").await, "1500", "the clone's copy");
+	// A node promoted before the label was kept is known by its system identifier: the label goes, so
+	// that is what this distribute finds it by.
+	home.batch_execute("update lepis.node set labels = labels - 'cloned_from' where id = 2; select lepis.bump()")
+		.await
+		.unwrap();
+	admin
+		.op(json!({"op": "table.distribute", "table": "physx.later", "column": "acct", "keyspace": "acct", "heap": heap}))
+		.await;
+	let (l1, l2) = (later_rows(&home).await, later_rows(&sb).await);
+	assert!(l1.iter().all(|(a, _)| owner(*a) == 1), "node 1 holds rows of physx.later it does not own");
+	assert!(l2.iter().all(|(a, _)| owner(*a) == 2), "node 2 holds rows of physx.later it does not own");
+	assert_eq!(l1.len() + l2.len(), 1500, "physx.later: {} + {}", l1.len(), l2.len());
 
 	// The promoted node: its copy of the global table and of Lepis's catalog are gone, its
 	// fence refuses a key it does not own, and the old owner's fence refuses the moved keys.

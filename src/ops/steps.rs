@@ -843,6 +843,44 @@ pub fn node_json(c: &Catalog) -> Vec<Value> {
 
 /// Deletes from several tables, retrying a table whose delete a foreign key refused (`23503`)
 /// after the others: tables colocated by a key reference each other (L9), and children go first.
+/// Was `dst` (node `n`) made as a physical copy of `src` (`node.attach` with `standby_of`, `CLONED_LABEL`
+/// once promoted), or of the same database as `src` (one system identifier: a clone keeps it, and so does
+/// a node promoted before the label was kept)? Then its copy of a table the catalog calls global came with
+/// the clone: the home's rows as of then, never its own, which Lepis empties when the table is distributed
+/// (the copy-routing drill, 2026-12-14: a table distributed after a node's first spread failed on them).
+pub async fn cloned(h: &mut Pg, n: NodeId, src: &mut Pg, dst: &mut Pg) -> Result<bool, OpError> {
+	let labelled = h
+		.value(
+			&format!(
+				"select (labels ? '{}' or labels ? '{}')::text from lepis.node where id = $1::int",
+				super::physical::CLONED_LABEL,
+				super::physical::STANDBY_LABEL
+			),
+			&[&n.0.to_string()],
+		)
+		.await?
+		.as_deref()
+		== Some("true");
+	if labelled {
+		return Ok(true);
+	}
+	// pg_control_system() needs a superuser or pg_monitor; without it, the label alone decides.
+	let sql = "select system_identifier::text from pg_control_system()";
+	match (src.value(sql, &[]).await, dst.value(sql, &[]).await) {
+		(Ok(Some(a)), Ok(Some(b))) => Ok(a == b),
+		_ => Ok(false),
+	}
+}
+
+/// A table being distributed from global (`before` does not distribute it): on a cloned node, every row
+/// of its copy there is stale.
+pub fn distributing(before: &Catalog, rel: &RelationName) -> bool {
+	!matches!(
+		before.relations.get(rel),
+		Some(RelationKind::Sharded { .. } | RelationKind::Reference)
+	)
+}
+
 pub async fn delete_ordered(
 	pg: &mut Pg,
 	items: Vec<(RelationName, String)>,

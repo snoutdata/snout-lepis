@@ -68,6 +68,12 @@ pub struct Facts {
 	/// Constructs that are correct on one node and need merging across nodes: window functions,
 	/// ORDER BY, LIMIT, aggregates, DISTINCT, … (scatter.rs plans the merge from the tree).
 	pub needs_merge: Vec<&'static str>,
+	/// Rows of the statement, or of a relation it reads, that no sharded table spreads although it
+	/// reads one: a sharded table only in a sublink under a FROM of none (`SELECT EXISTS (…)`,
+	/// `FROM unnest(…) WHERE NOT EXISTS (…)`), or only on an outer join's nullable side beside a
+	/// function. Run on every node, each would produce those rows again from its own part of the
+	/// table, so across nodes it is refused (and a join answers it, gathered on the home).
+	pub rows_everywhere: bool,
 }
 
 /// Transaction control, which the router handles itself (a BEGIN binds to a node lazily).
@@ -412,6 +418,15 @@ pub fn route(facts: &Facts, catalog: &Catalog, params: Params) -> Route {
 					NOT_ACROSS_NODES,
 					"a write whose rows belong to several nodes is supported for INSERT … VALUES, COPY … FROM STDIN, UPDATE and DELETE",
 					"Pin the write to one distribution key value, or write the rows with INSERT … VALUES.",
+				);
+			}
+			// Rows that no sharded table spreads would come once from every node, each judged by
+			// its own part of the table: a wrong answer, so refused here, for join.rs to gather.
+			if facts.rows_everywhere {
+				return refuse(
+					NOT_ACROSS_NODES,
+					"a subquery with a distributed table, under rows no distributed table spreads, would be answered once per node",
+					"Join the distributed table in the FROM, or pin the subquery to one distribution key value.",
 				);
 			}
 			// A read: what its ORDER BY, aggregates and the rest need from a merge, and whether
@@ -1646,6 +1661,7 @@ mod tests {
 			assigns_key: false,
 			insert_keys: None,
 			needs_merge: vec![],
+			rows_everywhere: false,
 		}
 	}
 
@@ -1923,5 +1939,24 @@ mod tests {
 			route(&select(vec![t("orders", None)]), &cat, &[]),
 			Route::Node(NodeId(1))
 		);
+	}
+	#[test]
+	fn rows_no_sharded_table_spreads_are_refused_across_nodes_for_a_join() {
+		let cat = cat(4);
+		let f = Facts {
+			rows_everywhere: true,
+			..select(vec![t("orders", None)])
+		};
+		let Route::Refuse(r) = route(&f, &cat, &[]) else {
+			panic!("scattered rows no sharded table spreads");
+		};
+		assert_eq!(r.code, NOT_ACROSS_NODES);
+		assert!(crate::join::answerable(&r), "{}", r.message);
+		// Pinned to one node it runs once: answered there.
+		let pinned = Facts {
+			rows_everywhere: true,
+			..select(vec![t("orders", Some(vec![c("1")]))])
+		};
+		assert!(matches!(route(&pinned, &cat, &[]), Route::Node(_)));
 	}
 }

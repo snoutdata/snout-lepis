@@ -232,7 +232,7 @@ async fn open(app: &Arc<App>, tcp: TcpStream) -> Result<Option<Opened>, WireErro
 	let node = &app.config.home();
 	let backend = match backend::connect(
 		node,
-		app.node_tls.as_ref(),
+		app.node_tls().as_ref(),
 		&params,
 		ClientCredential::Key(client_key.clone()),
 	)
@@ -300,7 +300,7 @@ async fn serve(app: Arc<App>, tcp: TcpStream, limit: Duration) -> Result<(), Wir
 		key_len,
 		cancel::Target {
 			node: node.clone(),
-			tls: app.node_tls.clone(),
+			tls: app.node_tls(),
 			pid: backend.pid,
 			key: backend.key.clone(),
 		},

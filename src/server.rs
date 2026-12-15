@@ -11,7 +11,7 @@ use tokio_rustls::TlsAcceptor;
 use crate::auth::VerifierSource;
 use crate::cancel;
 use crate::catalog::Catalog;
-use crate::config::Config;
+use crate::config::{CatalogMode, Config};
 use crate::live;
 use crate::session;
 use crate::tls;
@@ -22,7 +22,10 @@ pub struct App {
 	/// The `tls-server-end-point` binding data of the certificate `tls_acceptor` serves, when
 	/// its signature names a hash; SCRAM-SHA-256-PLUS is offered only when this is Some.
 	pub channel_binding: Option<Vec<u8>>,
-	pub node_tls: Option<Arc<rustls::ClientConfig>>,
+	/// The homes' TLS client configuration, made again when a copy's targets change (`targets.rs`).
+	pub node_tls: crate::tls::SharedTls,
+	/// The targets file's text last taken (`targets.rs`).
+	pub targets_text: std::sync::Mutex<Option<String>>,
 	pub verifiers: VerifierSource,
 	pub cancels: cancel::Registry,
 	pub clients: Arc<Semaphore>,
@@ -72,7 +75,13 @@ impl App {
 			}
 			_ => (None, None),
 		};
-		let node_tls = tls::client_config(&config.home())?;
+		let node_tls: crate::tls::SharedTls = Arc::new(std::sync::RwLock::new(tls::client_config(&config.home())?));
+		// A routing copy's node certificates, read now: one that is missing stops the router at
+		// start, not a client's statement later.
+		for (name, node) in &config.nodes.all() {
+			tls::client_config(node).map_err(|e| format!("node {name}: {e}"))?;
+		}
+		let targets_text = std::sync::Mutex::new(config.targets_text.clone());
 		let freshness = live::Freshness::new(config.catalog_max_age, std::time::Instant::now());
 		Ok(Arc::new(App {
 			verifiers: VerifierSource::new(config.clone(), node_tls.clone()),
@@ -82,11 +91,17 @@ impl App {
 			tls_acceptor,
 			channel_binding,
 			node_tls,
+			targets_text,
 			cancels: cancel::Registry::default(),
 			catalog: RwLock::new(None),
 			freshness,
 			stopping: watch::channel(false).0,
 		}))
+	}
+
+	/// The homes' TLS client configuration now.
+	pub fn node_tls(&self) -> Option<Arc<rustls::ClientConfig>> {
+		self.node_tls.read().unwrap_or_else(|e| e.into_inner()).clone()
 	}
 
 	/// The catalog a new statement is routed with. A session takes one snapshot per batch, so a
@@ -166,14 +181,25 @@ pub async fn serve_with(
 	};
 	let routing = async {
 		// A copy's router: no catalog, no recovery, no job runner, every session relayed.
-		if !app.config.catalog {
+		if app.config.catalog == CatalogMode::Off {
 			tracing::info!("LEPIS_CATALOG=off: every session is relayed to the home as it is");
 			return accept(&app, listener, session::run).await;
 		}
 		live::load(&app)
 			.await
 			.map_err(|e| std::io::Error::other(format!("the catalog: {e}")))?;
+		// The catalog kept current, and this router's ack of each epoch, on a copy's router too:
+		// a cutover waits for it (L10).
 		tokio::spawn(live::watch(app.clone()));
+		if app.config.catalog == CatalogMode::Route {
+			// A sharded project's copy: recovery and the jobs take advisory locks and rights that
+			// belong to the home's router, whose recovery also finishes what this one leaves.
+			tracing::info!(
+				nodes = app.config.nodes.len(),
+				"LEPIS_CATALOG=route: routing by the catalog, each node at the address it was given"
+			);
+			return accept(&app, listener, session::run).await;
+		}
 		// Phase 3: resolves prepared transactions a crashed coordinator left in doubt.
 		tokio::spawn(crate::twopc::recovery(app.clone()));
 		// Phase 4: the job runner, and the admin API when LEPIS_ADMIN_ADDR is set.

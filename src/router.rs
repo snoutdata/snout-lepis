@@ -40,7 +40,7 @@ use crate::analyze;
 use crate::backend::{self, Backend, BackendError, BoxStream};
 use crate::catalog::{Catalog, Node, NodeId};
 use crate::chunk;
-use crate::config::NodeAddress;
+use crate::config::{CatalogMode, NodeAddress};
 use crate::ddl::{self, DdlPlan};
 use crate::frame::FrameReader;
 use crate::merge::{self, Gathered, MergeError, RankRequest, Ranks, Row};
@@ -66,6 +66,10 @@ fn qualified_name(r: &crate::catalog::RelationName) -> String {
 
 /// SQLSTATE `cannot_connect_now`: the router's catalog is too old to route by (`plan_once`).
 const CATALOG_STALE: &str = "57P03";
+
+/// SQLSTATE `object_not_in_prerequisite_state`: a copy's router was not given the node a
+/// statement needs (`unreachable`).
+const NOT_GIVEN: &str = "55000";
 
 /// A connection, read through its frame buffer and written through `get_mut`. Not split: the
 /// router reads and writes each one from its own task, never both at once, so the lock a split
@@ -121,9 +125,33 @@ struct InFlight {
 	/// A read sent to a replica: its answers are held back until its ReadyForQuery, so one the
 	/// replica refuses as a write (25006) is run again on the primary unseen (replica.rs).
 	retry: Option<Retry>,
+	/// A statement in a transaction of its own: its answers are held back until its
+	/// ReadyForQuery, so one a chunk or range move refused (the 40001 of `moved_refusal`) runs
+	/// again where the rows are now, unseen, instead of the client being told to retry.
+	replan: Option<Replan>,
 	/// When it was sent, for the node's timings (timing.rs).
 	sent: std::time::Instant,
 }
+
+/// A statement that may run again after a move refused it (`InFlight::replan`).
+struct Replan {
+	batch: Vec<Message>,
+	/// The answers so far, for the client once the node has answered the whole batch.
+	held: Vec<u8>,
+	/// A move refused it.
+	moved: bool,
+	/// How often it has run again already.
+	tries: u8,
+}
+
+/// How often a statement a move refused runs again before the client is told to retry: a move's
+/// cutover refuses a statement once; a second refusal is a second move (or a router behind).
+const REPLAN_TRIES: u8 = 3;
+
+/// How long a statement a move refused waits for the router to load the catalog the move wrote
+/// before it runs again: a cutover waits for every router's ack for at most `ack_timeout_ms`
+/// (2 s by default).
+const REPLAN_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// A replica read's way back to its node.
 struct Retry {
@@ -195,6 +223,8 @@ pub struct Router {
 	collatable: HashMap<u32, bool>,
 	/// The catalog moved while the open transaction ran.
 	moved_in_tx: bool,
+	/// How often the statement on its way has run again after a move refused it (`Replan`).
+	replan_tries: u8,
 	/// The nodes the open transaction runs on, in the order it reached them.
 	participants: Vec<NodeId>,
 	/// The open transaction's BEGIN, as the client wrote it (replayed on each node it joins).
@@ -305,6 +335,7 @@ impl Router {
 			array_types: HashMap::new(),
 			collatable: HashMap::new(),
 			moved_in_tx: false,
+			replan_tries: 0,
 			participants: Vec::new(),
 			tx_begin: None,
 			tx_replay: Vec::new(),
@@ -537,8 +568,7 @@ impl Router {
 	}
 
 	async fn on_node(&mut self, n: NodeId, m: Message) -> Result<(), WireError> {
-		let m = fence_refusal_as_retry(m);
-		let m = self.shell_refusal_as_retry(m);
+		let (m, moved) = self.moved_refusal(m);
 		// The COMMIT that follows this notice would tell the client yes for a commit its standby
 		// may not have: the session ends before it is read (L21).
 		if wire::unconfirmed_commit(&m) {
@@ -559,6 +589,16 @@ impl Router {
 		if front.retry.is_some() {
 			return self.on_replica_answer(m).await;
 		}
+		if front.replan.is_some() {
+			if !matches!(m.tag, b'G' | b'H' | b'W') {
+				return self.on_replan_answer(m, moved).await;
+			}
+			// A COPY: its rows come from (or go to) the client as they flow, so it cannot run
+			// again unseen. What was held goes first, and the COPY goes on as any statement.
+			let held = front.replan.take().map(|r| r.held).unwrap_or_default();
+			self.out.extend_from_slice(&held);
+		}
+		let front = self.inflight.front_mut().expect("front exists");
 		let mut forward = match front.owner {
 			Owner::Client => true,
 			Owner::ErrorOnly => matches!(m.tag, b'E' | b'N' | b'Z'),
@@ -677,6 +717,111 @@ impl Router {
 		Ok(())
 	}
 
+	/// One answer to a statement in a transaction of its own (`Replan`): held back, and at its
+	/// ReadyForQuery either given to the client or, if a move refused it and its transaction is
+	/// over (nothing of it stands), dropped while the statement is planned again against the
+	/// catalog the move wrote and sent where its rows are now.
+	async fn on_replan_answer(&mut self, m: Message, moved: bool) -> Result<(), WireError> {
+		let front = self.inflight.front_mut().expect("front exists");
+		let mut forward = true;
+		match m.tag {
+			b'1' | b'3' => {
+				if front.swallow.pop_front() == Some(true) {
+					forward = false;
+				}
+			}
+			b'E' if moved => front.replan.as_mut().expect("a replan").moved = true,
+			b'Z' => {
+				let done = self.inflight.pop_front().expect("front exists");
+				let replan = done.replan.expect("a replan");
+				self.flush_due = true;
+				crate::timing::record(done.node, done.sent.elapsed());
+				let status = m.body.first().copied().unwrap_or(b'I');
+				self.after_ready(done.node, status, done.rolls_back);
+				if replan.moved && status == b'I' && replan.tries < REPLAN_TRIES {
+					tracing::info!(
+						node = %done.node,
+						tries = replan.tries + 1,
+						"a statement a move refused runs again where its rows are now"
+					);
+					self.replan_tries = replan.tries + 1;
+					newer_catalog(self.app.clone(), self.catalog.epoch).await;
+					self.queued.push_front(replan.batch);
+					return self.dispatch().await;
+				}
+				self.replan_tries = 0;
+				self.out.extend_from_slice(&replan.held);
+				put_message(&mut self.out, &m);
+				return Ok(());
+			}
+			_ => {}
+		}
+		let front = self.inflight.front_mut().expect("front exists");
+		let replan = front.replan.as_mut().expect("a replan");
+		if forward {
+			put_message(&mut replan.held, &m);
+		}
+		if replan.held.len() >= HOLD_AT && !replan.moved {
+			// Too long to hold: it goes to the client as it comes, and can no longer run again.
+			let held = std::mem::take(&mut replan.held);
+			front.replan = None;
+			self.replan_tries = 0;
+			self.out.extend_from_slice(&held);
+		}
+		Ok(())
+	}
+
+	/// Whether a batch about to go to `plan`'s node may run again, unseen, if a move refuses it
+	/// (`Replan`): one statement (or one simple query's statements) in a transaction of its own,
+	/// so a refusal leaves nothing of it standing; nothing else of the session's on its way, so
+	/// running it again cannot reorder it after what the client sent next; and nothing that
+	/// changes the session (BEGIN, SET, a named prepared statement, a Close), which a second run
+	/// would repeat.
+	fn replannable(&self, plan: &Plan, batch: &[Message]) -> bool {
+		let Plan::Node {
+			sessions,
+			begin: None,
+			join: false,
+			..
+		} = plan
+		else {
+			return false;
+		};
+		if !sessions.is_empty()
+			|| !self.inflight.is_empty()
+			|| !self.queued.is_empty()
+			|| self.in_tx()
+			|| !self.participants.is_empty()
+			|| self.copy_in.is_some()
+			|| self.copy_split.is_some()
+		{
+			return false;
+		}
+		let one_sync = batch
+			.iter()
+			.filter(|m| matches!(m.tag, b'S' | b'Q'))
+			.count() == 1
+			&& !batch.iter().any(|m| m.tag == b'F' || m.tag == b'C');
+		let named_parse = batch.iter().any(|m| {
+			m.tag == b'P' && parse_parse(&m.body).map_or(true, |(name, _)| !name.is_empty())
+		});
+		if !one_sync || named_parse {
+			return false;
+		}
+		self.batch_statements(batch).is_some_and(|s| {
+			!s.is_empty()
+				&& s.iter().all(|sql| match &*self.analyze(sql) {
+					Ok(stmts) => {
+						!stmts.is_empty()
+							&& stmts.iter().all(|st| {
+								st.tx.is_none() && st.session.is_none() && st.session_bound.is_none()
+							})
+					}
+					Err(_) => false,
+				})
+		})
+	}
+
 	fn after_ready(&mut self, node: NodeId, status: u8, rolled_back: bool) {
 		let failed = self.tx_status == b'E';
 		self.tx_status = status;
@@ -776,6 +921,10 @@ impl Router {
 				return Ok(());
 			}
 			let kept = retry_on.map(|primary| (primary, batch.clone()));
+			let again = (kept.is_none() && self.replannable(&plan, &batch)).then(|| batch.clone());
+			if again.is_none() {
+				self.replan_tries = 0;
+			}
 			match (self.execute(plan, batch).await, kept, target) {
 				(Ok(()), Some((primary, batch)), _) => {
 					if let Some(f) = self.inflight.back_mut() {
@@ -787,7 +936,18 @@ impl Router {
 						});
 					}
 				}
-				(Ok(()), None, _) => {}
+				(Ok(()), None, _) => {
+					if let Some(batch) = again
+						&& let Some(f) = self.inflight.back_mut()
+					{
+						f.replan = Some(Replan {
+							batch,
+							held: Vec::new(),
+							moved: false,
+							tries: self.replan_tries,
+						});
+					}
+				}
 				// The replica's connection broke as the read went out: the read runs on the node.
 				(Err(e), Some((primary, batch)), Some(at)) => {
 					tracing::warn!(node = %primary, "a read replica's connection broke ({e}); the read runs on its node");
@@ -804,8 +964,13 @@ impl Router {
 	}
 
 	fn busy_elsewhere(&self, target: Option<NodeId>) -> bool {
-		// A replica read may yet run again on its primary: nothing goes out behind it.
-		if self.inflight.iter().any(|f| f.retry.is_some()) {
+		// A replica read may yet run again on its primary, and a statement a move refused where
+		// its rows are now: nothing goes out behind either.
+		if self
+			.inflight
+			.iter()
+			.any(|f| f.retry.is_some() || f.replan.is_some())
+		{
 			return true;
 		}
 		match target {
@@ -863,6 +1028,10 @@ impl Router {
 
 	/// The replica a node's reads may go to now, connected: configured, keeping up, reachable.
 	async fn replica_for(&mut self, node: NodeId) -> Option<NodeId> {
+		// A copy's router reaches only the nodes it was given, and no replica among them.
+		if self.app.config.catalog == CatalogMode::Route {
+			return None;
+		}
 		let n = self.catalog.nodes.get(&node)?.clone();
 		let r = self.settings.read_replicas.get(&n.name)?.clone();
 		let rn = r.node(&n);
@@ -1015,6 +1184,12 @@ impl Router {
 				// chunk tables, on every node, also with one node.
 				if let Some(chunked) = self.chunked_ddl(&names) {
 					match ddl::plan_uncollapsed(&s.sql, &names, &self.catalog, &self.index_owners) {
+						DdlPlan::Transactional(ddl::Target::Everywhere)
+						| DdlPlan::PerNode(ddl::Target::Everywhere)
+							if let Some(r) = self.copy_refusal() =>
+						{
+							return Some(r);
+						}
 						DdlPlan::Transactional(ddl::Target::Everywhere) => {
 							acc.data = true;
 							acc.fanouts.push(self.chunked_ddl_fanout(&s.sql, &chunked));
@@ -1037,6 +1212,13 @@ impl Router {
 					DdlPlan::NotDdl
 					| DdlPlan::Transactional(ddl::Target::Home)
 					| DdlPlan::PerNode(ddl::Target::Home) => {}
+					DdlPlan::Transactional(ddl::Target::Everywhere)
+					| DdlPlan::PerNode(ddl::Target::Everywhere)
+					| DdlPlan::Role(_)
+						if let Some(r) = self.copy_refusal() =>
+					{
+						return Some(r);
+					}
 					DdlPlan::Transactional(ddl::Target::Everywhere) => {
 						acc.data = true;
 						acc.fanouts.push(Fanout {
@@ -1410,6 +1592,55 @@ impl Router {
 	/// batches still on their way back first: their ReadyForQuery is what says whether a
 	/// transaction is open, and on which nodes.
 	async fn plan(&mut self, batch: &[Message]) -> Result<Plan, WireError> {
+		let p = self.plan_settled(batch).await?;
+		Ok(match self.unreachable(&p) {
+			Some(r) => Plan::Refuse(r),
+			None => p,
+		})
+	}
+
+	/// A schema change that reaches every node, or a role change, on a copy's router: refused,
+	/// since only the home's router makes them. None on the home's own router.
+	fn copy_refusal(&self) -> Option<route::Refusal> {
+		(self.app.config.catalog == CatalogMode::Route).then(|| route::Refusal {
+			code: route::NOT_ACROSS_NODES,
+			message: "schema and role changes go through the home's router, not a copy's".into(),
+			hint: "Run it through the project's home router.".into(),
+		})
+	}
+
+	/// A plan that needs a node this copy's router was not given an address for: refused before
+	/// anything is sent, since the node is never dialled at the catalog's address.
+	fn unreachable(&self, p: &Plan) -> Option<route::Refusal> {
+		if self.app.config.catalog != CatalogMode::Route {
+			return None;
+		}
+		let nodes: Vec<NodeId> = match p {
+			Plan::Node { node, .. } => vec![*node],
+			Plan::Fanout(f) => f.nodes.clone(),
+			Plan::Copy { nodes, .. } => nodes.clone(),
+			Plan::Gather { nodes, on, .. } => nodes.iter().chain(on).copied().collect(),
+			// A join may read from, and copy rows to, any node that holds rows.
+			Plan::Join { .. } => crate::twopc::writable_nodes(&self.catalog),
+			Plan::EndTx { .. }
+			| Plan::Job(_)
+			| Plan::NeedIndexOwners(_)
+			| Plan::Local { .. }
+			| Plan::Refuse(_) => Vec::new(),
+		};
+		nodes.into_iter().find_map(|id| {
+			let n = self.node_of(id)?;
+			let e = self.app.config.address_of(&n).err()?;
+			Some(route::Refusal {
+				code: NOT_GIVEN,
+				message: e,
+				hint: "The copy reaches the node once it is made again with it; until then, run this through the project's home router.".into(),
+			})
+		})
+	}
+
+	/// The batches still on their way back settled first when the plan depends on them.
+	async fn plan_settled(&mut self, batch: &[Message]) -> Result<Plan, WireError> {
 		let mut p = self.plan_once(batch).await?;
 		if let Plan::NeedIndexOwners(names) = &p {
 			self.learn_index_owners(names.clone()).await?;
@@ -2169,10 +2400,36 @@ impl Router {
 				},
 				rolls_back,
 				retry: None,
+				replan: None,
 				sent: std::time::Instant::now(),
 			});
 		}
 		Ok(())
+	}
+
+	/// A refusal a move caused, as the 40001 the client is told (`fence_refusal_as_retry`,
+	/// `shell_refusal_as_retry`), and whether it was one: such a statement in a transaction of
+	/// its own runs again where its rows are now (`Replan`) instead.
+	fn moved_refusal(&self, m: Message) -> (Message, bool) {
+		if m.tag != b'E' {
+			return (m, false);
+		}
+		let field = |m: &Message, f: u8| {
+			wire::parse_error_fields(&m.body)
+				.into_iter()
+				.find(|(k, _)| *k == f)
+				.map(|(_, v)| v)
+		};
+		let was = field(&m, b'C');
+		// A statement its own statement_timeout cancelled while the catalog moved is still told
+		// 40001 (as before), but is not run again: a second run would time out the same way.
+		let timed_out = was.as_deref() == Some("57014")
+			&& field(&m, b'M').is_some_and(|t| t.contains("statement timeout"));
+		let m = self.shell_refusal_as_retry(fence_refusal_as_retry(m));
+		let moved = !timed_out
+			&& was.as_deref() != Some("40001")
+			&& field(&m, b'C').as_deref() == Some("40001");
+		(m, moved)
 	}
 
 	/// An INSERT a shell refused (`lepis_shell_insert`) that this session sent under an older
@@ -2300,12 +2557,13 @@ impl Router {
 		let Some(n) = n else {
 			return Err(WireError::Protocol(format!("{node} is not in the catalog")));
 		};
-		let address = NodeAddress {
-			host: n.host.clone(),
-			port: n.port,
-			sslmode: n.sslmode,
-			ca_file: self.app.config.home().ca_file.clone(),
-		};
+		// Planning refused a statement for a node a copy's router was not given (`unreachable`);
+		// this keeps it from ever being dialled.
+		let address = self
+			.app
+			.config
+			.address_of(&n)
+			.map_err(WireError::Protocol)?;
 		let tls = crate::tls::client_config(&address).map_err(WireError::Protocol)?;
 		let mut params: Vec<(String, String)> = self
 			.startup
@@ -2346,11 +2604,8 @@ impl Router {
 		let (Some(conn), Some(n)) = (self.conns.get(&node), self.node_of(node)) else {
 			return;
 		};
-		let address = NodeAddress {
-			host: n.host.clone(),
-			port: n.port,
-			sslmode: n.sslmode,
-			ca_file: self.app.config.home().ca_file.clone(),
+		let Ok(address) = self.app.config.address_of(&n) else {
+			return;
 		};
 		let tls = self.tls_of(&address);
 		self.app.cancels.retarget(
@@ -2495,6 +2750,7 @@ impl Router {
 					swallow: VecDeque::new(),
 					rolls_back: false,
 					retry: None,
+					replan: None,
 					sent: std::time::Instant::now(),
 				});
 			}
@@ -5013,12 +5269,7 @@ impl Router {
 	/// Where a cancel for this session's connection to `node` goes.
 	fn cancel_target(&self, node: NodeId) -> Option<crate::cancel::Target> {
 		let (conn, n) = (self.conns.get(&node)?, self.node_of(node)?);
-		let address = NodeAddress {
-			host: n.host.clone(),
-			port: n.port,
-			sslmode: n.sslmode,
-			ca_file: self.app.config.home().ca_file.clone(),
-		};
+		let address = self.app.config.address_of(&n).ok()?;
 		let tls = self.tls_of(&address);
 		Some(crate::cancel::Target {
 			node: address,
@@ -5894,13 +6145,9 @@ impl Router {
 			}
 		}
 		// A cancel now reaches no backend (pid 0 is nobody's).
-		if let Some(home) = self.catalog.home() {
-			let address = NodeAddress {
-				host: home.host.clone(),
-				port: home.port,
-				sslmode: home.sslmode,
-				ca_file: self.app.config.home().ca_file.clone(),
-			};
+		if let Some(home) = self.catalog.home()
+			&& let Ok(address) = self.app.config.address_of(home)
+		{
 			let tls = self.tls_of(&address);
 			self.app.cancels.retarget(
 				self.cancel_pid,
@@ -7079,6 +7326,16 @@ impl Event {
 			Ok(m) => Event::Client(m),
 			Err(e) => Event::ClientGone(e),
 		}
+	}
+}
+
+/// Waits, up to `REPLAN_WAIT`, until the router has a catalog newer than `epoch` (the session's):
+/// the one the move that refused a statement wrote. A statement planned again before then would
+/// go back where it was refused.
+async fn newer_catalog(app: Arc<App>, epoch: i64) {
+	let until = std::time::Instant::now() + REPLAN_WAIT;
+	while std::time::Instant::now() < until && app.catalog().is_none_or(|c| c.epoch <= epoch) {
+		tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 	}
 }
 

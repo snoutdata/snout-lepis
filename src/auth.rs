@@ -37,14 +37,14 @@ impl std::fmt::Display for VerifierError {
 
 pub struct VerifierSource {
 	config: Arc<Config>,
-	tls: Option<Arc<rustls::ClientConfig>>,
+	tls: crate::tls::SharedTls,
 	conn: Mutex<Option<Backend>>,
 	cache: std::sync::Mutex<HashMap<String, (Instant, Option<Verifier>)>>,
 	mock_secret: [u8; 32],
 }
 
 impl VerifierSource {
-	pub fn new(config: Arc<Config>, tls: Option<Arc<rustls::ClientConfig>>) -> Self {
+	pub fn new(config: Arc<Config>, tls: crate::tls::SharedTls) -> Self {
 		let mut mock_secret = [0u8; 32];
 		getrandom::fill(&mut mock_secret).expect("the operating system has randomness");
 		VerifierSource {
@@ -123,9 +123,10 @@ impl VerifierSource {
 			("database".to_string(), s.database.clone()),
 			("application_name".to_string(), "snout-lepis".to_string()),
 		];
+		let tls = self.tls.read().unwrap_or_else(|e| e.into_inner()).clone();
 		backend::connect(
 			&self.config.home(),
-			self.tls.as_ref(),
+			tls.as_ref(),
 			&params,
 			ClientCredential::Password(s.password.clone()),
 		)

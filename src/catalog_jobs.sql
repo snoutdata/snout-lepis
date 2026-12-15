@@ -44,6 +44,20 @@ create table if not exists lepis.job_step (
 alter table lepis.router add column if not exists started_at timestamptz not null default now();
 alter table lepis.router add column if not exists fenced_epoch bigint;
 
+-- Every operation Lepis refused, as a plan or a job, and why: a node the others have no room for
+-- is not drained, it stays, and this says so. The same refusal as the latest moves that row's
+-- last_at and times instead of adding one; rows are kept 30 days.
+create table if not exists lepis.refusal (
+	id bigint generated always as identity primary key,
+	op text not null,
+	args jsonb not null,
+	kind text not null,
+	reason text not null,
+	first_at timestamptz not null default now(),
+	last_at timestamptz not null default now(),
+	times int not null default 1
+);
+
 create or replace function lepis.notify_job() returns trigger language plpgsql as $$
 begin
 	perform pg_notify('lepis_job', new.id::text);

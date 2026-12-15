@@ -250,3 +250,21 @@ select tenant_id from oracle.orders where tenant_id < 50 union select tenant_id 
 
 -- name: subquery_avg route=join
 select count(*) from oracle.orders where total_cents > (select avg(total_cents) from oracle.orders);
+
+-- name: exists_without_from route=join
+select exists (select 1 from oracle.orders where order_id = 7 and status = 'paid');
+
+-- name: scalar_count_without_from route=join
+select (select count(*) from oracle.orders) as n;
+
+-- name: not_exists_over_unnest route=join
+select count(*) from unnest(array[1, 2, 3, 4, 5, 999999]::bigint[]) w(id)
+where not exists (select 1 from oracle.orders o where o.order_id = w.id);
+
+-- name: values_semi_join ordered route=join
+select v.id from (values (1::bigint), (2), (999999)) v(id)
+where exists (select 1 from oracle.orders o where o.order_id = v.id) order by v.id;
+
+-- name: function_left_join_distributed ordered route=join
+select g, count(o.order_id) from generate_series(1, 5) g left join oracle.orders o on o.order_id = g
+group by g order by g;

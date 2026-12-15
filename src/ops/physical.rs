@@ -54,6 +54,9 @@ use crate::catalog::{Catalog, NodeId, NodeState, RelationKind, RelationName, quo
 
 /// The label `node.attach` writes: the id of the node this one is a physical standby of.
 pub const STANDBY_LABEL: &str = "standby_of";
+/// What `STANDBY_LABEL` becomes at the promotion: the node it was a physical copy of, kept, so a table
+/// distributed later finds its stale copy here (`steps::cloned`).
+pub const CLONED_LABEL: &str = "cloned_from";
 
 /// Which path a transfer takes. Decided once, written into the step's detail, and read back on
 /// every resume so a job never changes strategy half way (except by `fallback`).
@@ -426,7 +429,7 @@ async fn try_cutover(
 	let t0 = Instant::now();
 	let budget = s.max_write_pause.mul_f32(0.6);
 	let mut aborted = 0u64;
-	let lock_sql = format!("lock table {} in access exclusive mode", tables.join(", "));
+	let lock_sql = super::transfer::lock_tables_sql(&tables, "access exclusive");
 	let granted = {
 		let fut = lock.simple(&lock_sql);
 		tokio::pin!(fut);
@@ -544,7 +547,8 @@ async fn try_cutover(
 	])
 	.apply(&mut next)?;
 	let extra = format!(
-		"update lepis.node set labels = labels - '{STANDBY_LABEL}' where id = {};\n{}",
+		"update lepis.node set labels = (labels - '{STANDBY_LABEL}') || case when labels ? '{STANDBY_LABEL}' \
+		then jsonb_build_object('{CLONED_LABEL}', labels -> '{STANDBY_LABEL}') else '{{}}'::jsonb end where id = {};\n{}",
 		target.0,
 		cx.save_sql(&json!({"phase": "cut"}))
 	);
@@ -632,7 +636,8 @@ async fn resume_promoting(
 async fn fallback(cx: &mut StepCtx, h: &mut Pg, t: &TransferSpec) -> Result<(), OpError> {
 	let target = t.targets[0];
 	h.simple(&format!(
-		"begin; update lepis.node set labels = labels - '{STANDBY_LABEL}' where id = {}; select lepis.bump(); commit",
+		"begin; update lepis.node set labels = (labels - '{STANDBY_LABEL}') || case when labels ? '{STANDBY_LABEL}' \
+		then jsonb_build_object('{CLONED_LABEL}', labels -> '{STANDBY_LABEL}') else '{{}}'::jsonb end where id = {}; select lepis.bump(); commit",
 		target.0
 	))
 	.await?;
@@ -686,9 +691,9 @@ async fn seal_source(cx: &mut StepCtx, h: &mut Pg, t: &TransferSpec) -> Result<(
 	let v = version(&mut lock).await?;
 	let tables: Vec<String> = t.tables.iter().map(qualified).collect();
 	let mut seal = format!(
-		"set lock_timeout = '{}ms'; begin; lock table {} in access exclusive mode;\n",
+		"set lock_timeout = '{}ms'; begin; {};\n",
 		cx.settings.drain_timeout.as_millis(),
-		tables.join(", ")
+		super::transfer::lock_tables_sql(&tables, "access exclusive")
 	);
 	for rel in &t.tables {
 		if let Some(f) = fence_for(&c, rel, t.source, v)? {

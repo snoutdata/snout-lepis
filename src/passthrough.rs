@@ -88,7 +88,7 @@ async fn open(app: &App, tcp: TcpStream) -> Result<Option<(BoxStream, BoxStream)
 		} => (client, version, params),
 	};
 	let node = app.config.home();
-	let mut stream = match backend::open(&node, app.node_tls.as_ref()).await {
+	let mut stream = match backend::open(&node, app.node_tls().as_ref()).await {
 		Ok(s) => s,
 		Err(e) => {
 			tracing::warn!(%node, "pass-through: could not reach the home: {e}");
@@ -110,7 +110,7 @@ async fn open(app: &App, tcp: TcpStream) -> Result<Option<(BoxStream, BoxStream)
 /// Forwards a cancel request to the current home as it is. Like Postgres, nothing is answered.
 async fn cancel(app: &App, pid: i32, key: &[u8]) {
 	let node = app.config.home();
-	match backend::open(&node, app.node_tls.as_ref()).await {
+	match backend::open(&node, app.node_tls().as_ref()).await {
 		Ok(mut s) => {
 			let _ = wire::write_all(&mut s, &wire::cancel_request(pid, key)).await;
 		}

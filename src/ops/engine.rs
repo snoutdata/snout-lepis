@@ -48,7 +48,8 @@ pub async fn run(app: Arc<App>, kick: Arc<Notify>) {
 pub async fn ensure_jobs_schema(h: &mut Pg) -> Result<bool, OpError> {
 	let rows = h
 		.simple(
-			"select to_regclass('lepis.cluster') is not null, to_regclass('lepis.job') is not null",
+			"select to_regclass('lepis.cluster') is not null, \
+			to_regclass('lepis.job') is not null and to_regclass('lepis.refusal') is not null",
 		)
 		.await?;
 	let r = rows.first().cloned().unwrap_or_default();
@@ -281,8 +282,65 @@ async fn fail(h: &mut Pg, id: i64, n: i32, e: &OpError) -> Result<(), OpError> {
 	Ok(())
 }
 
-/// Plans `op` and writes it as a job. Returns the job id and the plan.
+/// Plans `op` and writes it as a job. Returns the job id and the plan. A refusal is written to
+/// the refusal log (`record_refusal`) before it is returned.
 pub async fn submit(
+	app: &Arc<App>,
+	h: &mut Pg,
+	op: &Op,
+	args: &Value,
+) -> Result<(i64, Value), OpError> {
+	let out = submit_job(app, h, op, args).await;
+	if let Err(e) = &out {
+		record_refusal(h, op.name(), args, e).await;
+	}
+	out
+}
+
+/// A refused operation on the refusal log (`lepis.refusal`): what was asked, the kind of refusal
+/// and its sentence. The same refusal as the latest row only moves that row's `last_at` and
+/// `times`, so an operation asked again every minute (the Cloud's queue) is one row that says how
+/// long it has been refused. Errors that are not refusals are not written; a log that cannot be
+/// written loses the line, never the answer.
+pub async fn record_refusal(h: &mut Pg, op: &str, args: &Value, e: &OpError) {
+	let Some(kind) = e.kind else {
+		return;
+	};
+	if matches!(kind, Kind::NoCatalog | Kind::NothingToDo) {
+		return;
+	}
+	let sql = "with latest as (select * from lepis.refusal order by id desc limit 1), \
+		bumped as (update lepis.refusal r set last_at = now(), times = r.times + 1 from latest l \
+		where r.id = l.id and l.op = $1 and l.args = $2::jsonb and l.kind = $3 and l.reason = $4 returning r.id), \
+		pruned as (delete from lepis.refusal where last_at < now() - interval '30 days') \
+		insert into lepis.refusal (op, args, kind, reason) select $1, $2::jsonb, $3, $4 \
+		where not exists (select from bumped)";
+	let args = args.to_string();
+	if let Err(err) = h.query(sql, &[op, args.as_str(), kind.name(), e.message.as_str()]).await {
+		tracing::warn!("a refusal could not be written to lepis.refusal: {err}");
+	}
+}
+
+/// The latest refusals, newest first.
+pub async fn refusals(h: &mut Pg, limit: i64) -> Result<Value, OpError> {
+	if !ensure_jobs_schema(h).await? {
+		return Ok(json!([]));
+	}
+	let rows = h
+		.query(
+			"select coalesce(json_agg(r order by id desc), '[]')::text from (select id, op, args, kind, reason, \
+			first_at, last_at, times from lepis.refusal order by id desc limit $1) r",
+			&[&limit.to_string()],
+		)
+		.await?;
+	Ok(rows
+		.first()
+		.and_then(|r| r.first().cloned().flatten())
+		.and_then(|t| serde_json::from_str(&t).ok())
+		.unwrap_or(json!([])))
+}
+
+async fn submit_job(
 	app: &Arc<App>,
 	h: &mut Pg,
 	op: &Op,

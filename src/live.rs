@@ -21,6 +21,7 @@ use tokio::io::AsyncWriteExt;
 
 use crate::backend::{self, BoxStream};
 use crate::catalog::{self, Catalog};
+use crate::config::CatalogMode;
 use crate::frame::FrameReader;
 use crate::scram::ClientCredential;
 use crate::server::App;
@@ -153,7 +154,7 @@ async fn service_conn_to(app: &App, node: &crate::config::NodeAddress) -> Result
 	];
 	backend::connect(
 		node,
-		app.node_tls.as_ref(),
+		app.node_tls().as_ref(),
 		&params,
 		ClientCredential::Password(s.password.clone()),
 	)
@@ -311,7 +312,9 @@ async fn watch_once(app: &Arc<App>, id: &str) -> Result<(), String> {
 			app.set_catalog(fresh);
 		}
 		app.freshness.heard(sent);
-		let mut moved = answered("forgetting gone routers", forget_gone_routers(&mut b)).await?;
+		// Other routers' rows are the home's router's to remove; a copy's acks its own alone.
+		let mut moved = app.config.catalog != CatalogMode::Route
+			&& answered("forgetting gone routers", forget_gone_routers(&mut b)).await?;
 		// The ack: this router now routes with this epoch.
 		moved |= answered(
 			"the heartbeat",

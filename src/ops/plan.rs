@@ -1417,6 +1417,210 @@ fn share_moving(
 	}
 }
 
+/// How much more room a node must have than what it will hold, for what a copy writes besides
+/// its rows (its WAL, an index built, a table's bloat) and to stay clear of a full disk.
+pub const ROOM_MARGIN: f64 = 1.2;
+
+/// What one node's disk holds, as the node itself says.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Room {
+	/// Its disk, `lepis.disk_limit_mb` (whoever runs the node sets it; the Cloud does). None: not
+	/// said, so not checked.
+	pub limit_bytes: Option<f64>,
+	/// Its databases.
+	pub used_bytes: f64,
+	/// Its WAL now (`pg_ls_waldir`), or `max_wal_size` when that cannot be read.
+	pub wal_bytes: f64,
+}
+
+/// Whether `incoming` fits on a node with `room`: what it will hold, with `ROOM_MARGIN`, within its
+/// disk. None when its disk is not known.
+pub fn fits(room: &Room, incoming: f64) -> Option<bool> {
+	room.limit_bytes
+		.map(|limit| (room.used_bytes + room.wal_bytes + incoming) * ROOM_MARGIN <= limit)
+}
+
+/// Bytes in the unit a person reads them in.
+pub fn human_bytes(bytes: f64) -> String {
+	let units = ["B", "KB", "MB", "GB", "TB"];
+	let (mut v, mut u) = (bytes.max(0.0), 0);
+	while v >= 1024.0 && u < units.len() - 1 {
+		v /= 1024.0;
+		u += 1;
+	}
+	if v >= 10.0 || u == 0 {
+		format!("{} {}", v.round(), units[u])
+	} else {
+		format!("{v:.1} {}", units[u])
+	}
+}
+
+/// What a node's disk holds, read on the node.
+async fn read_room(app: &Arc<App>, c: &Catalog, n: NodeId) -> Result<Room, OpError> {
+	let mut pg = connect_node(app, c, n).await?;
+	let r = pg
+		.query(
+			"select current_setting('lepis.disk_limit_mb', true), \
+			(select coalesce(sum(pg_database_size(d.oid)), 0) from pg_database d \
+			where d.datallowconn and has_database_privilege(d.oid, 'connect'))::text, \
+			pg_size_bytes(current_setting('max_wal_size'))::text",
+			&[],
+		)
+		.await?;
+	let row = r.first().cloned().unwrap_or_default();
+	let num = |i: usize| -> Option<f64> {
+		row.get(i)
+			.cloned()
+			.flatten()
+			.and_then(|v| v.trim().parse::<f64>().ok())
+	};
+	let wal = match pg
+		.value("select coalesce(sum(size), 0)::text from pg_ls_waldir()", &[])
+		.await
+	{
+		Ok(v) => v.and_then(|v| v.parse::<f64>().ok()),
+		// Without pg_monitor: the most WAL it keeps between checkpoints.
+		Err(_) => None,
+	};
+	Ok(Room {
+		limit_bytes: num(0)
+			.filter(|mb| *mb > 0.0)
+			.map(|mb| mb * 1024.0 * 1024.0),
+		used_bytes: num(1).unwrap_or(0.0),
+		wal_bytes: wal.or(num(2)).unwrap_or(0.0),
+	})
+}
+
+/// Whether every node a plan moves rows onto has room for them (Joel, 2026-12-15: a node is not
+/// drained, and so not removed, onto nodes that cannot hold its data). What arrives on each is the
+/// plan's own estimate (`summarize`), split evenly over a move's targets; a joining node that is a
+/// physical standby of the move's source already holds those rows and takes nothing more. Each
+/// destination's disk is read on it (`read_room`). A plan that does not fit is refused with the
+/// node and the numbers, and nothing runs (the refusal is logged, `engine::record_refusal`); a
+/// destination whose disk is not said is not checked, and the plan's warnings say so. Returns each
+/// destination's numbers, for the plan.
+async fn room_check(
+	app: &Arc<App>,
+	c: &Catalog,
+	steps: &[Step],
+	summary: &mut Value,
+) -> Result<Value, OpError> {
+	// A node the plan itself adds (`node.add`, a scale up) is not in the catalog yet: it is read
+	// at the address the plan gives it.
+	let mut layout = c.clone();
+	for st in steps {
+		if let Step::NodeInsert { id, spec } = st {
+			layout.nodes.insert(
+				*id,
+				crate::catalog::Node {
+					id: *id,
+					name: spec.name.clone(),
+					host: spec.host.clone(),
+					port: spec.port,
+					dbname: spec.dbname.clone(),
+					sslmode: spec.sslmode,
+					home: false,
+					state: NodeState::Joining,
+					server_version_num: None,
+				},
+			);
+		}
+	}
+	let c = &layout;
+	let mut incoming: BTreeMap<NodeId, f64> = BTreeMap::new();
+	let standbys = if c.nodes.values().any(|n| n.state == NodeState::Joining) {
+		joining_sources(app, c).await?
+	} else {
+		BTreeMap::new()
+	};
+	for m in summary["moves"].as_array().cloned().unwrap_or_default() {
+		let source = NodeId(m["source"].as_i64().unwrap_or(0) as i32);
+		let targets: Vec<NodeId> = m["targets"]
+			.as_array()
+			.map(|a| {
+				a.iter()
+					.filter_map(Value::as_i64)
+					.map(|t| NodeId(t as i32))
+					.collect()
+			})
+			.unwrap_or_default();
+		let bytes = m["estimated_bytes"].as_f64().unwrap_or(0.0);
+		if targets.is_empty() || bytes <= 0.0 {
+			continue;
+		}
+		for t in &targets {
+			if standbys.get(t) == Some(&source) {
+				continue;
+			}
+			*incoming.entry(*t).or_default() += bytes / targets.len() as f64;
+		}
+	}
+	// The nodes this plan drains: what the refusal says stays.
+	let draining: Vec<String> = steps
+		.iter()
+		.filter_map(|s| match s {
+			Step::Catalog(Change::NodeState {
+				node,
+				state: NodeState::Draining,
+			}) => Some(c.nodes.get(node).map_or(node.to_string(), |n| n.name.clone())),
+			_ => None,
+		})
+		.collect();
+	let mut out = Vec::new();
+	for (t, bytes) in incoming {
+		let name = c.nodes.get(&t).map_or(t.to_string(), |n| n.name.clone());
+		let room = read_room(app, c, t).await.map_err(|e| {
+			OpError::refused(
+				Kind::NoRoom,
+				format!(
+					"could not read how much room {name} has ({}), so nothing was moved",
+					e.message
+				),
+			)
+		})?;
+		let fit = fits(&room, bytes);
+		out.push(json!({
+			"node": t.0,
+			"name": name,
+			"incoming_bytes": bytes.round() as u64,
+			"used_bytes": room.used_bytes.round() as u64,
+			"wal_bytes": room.wal_bytes.round() as u64,
+			"limit_bytes": room.limit_bytes.map(|l| l.round() as u64),
+			"fits": fit,
+		}));
+		match fit {
+			Some(true) => {}
+			None => {
+				if let Some(w) = summary["warnings"].as_array_mut() {
+					w.push(json!(format!(
+						"how much room {name} has is not known (lepis.disk_limit_mb is not set on it), so it was not checked"
+					)));
+				}
+			}
+			Some(false) => {
+				let limit = room.limit_bytes.unwrap_or(0.0);
+				let free = (limit - room.used_bytes - room.wal_bytes).max(0.0);
+				let keeps = if draining.is_empty() {
+					"every node keeps what it holds".to_string()
+				} else {
+					format!("{} keeps its data and is not removed", draining.join(", "))
+				};
+				return Err(OpError::refused(
+					Kind::NoRoom,
+					format!(
+						"{name} has no room for this: about {} would arrive, which with room to work in needs {} free, and it has {} free of its {} disk. Nothing was moved; {keeps}",
+						human_bytes(bytes),
+						human_bytes((room.used_bytes + room.wal_bytes + bytes) * ROOM_MARGIN - room.used_bytes - room.wal_bytes),
+						human_bytes(free),
+						human_bytes(limit),
+					),
+				));
+			}
+		}
+	}
+	Ok(Value::Array(out))
+}
+
 /// Plans `op` against the catalog as it is now.
 pub async fn plan(
 	app: &Arc<App>,
@@ -1437,6 +1641,7 @@ pub async fn plan(
 		_ => (expand(app, &c, op).await?, None),
 	};
 	let mut summary = summarize(app, &c, op, &steps, settings).await?;
+	summary["room"] = room_check(app, &c, &steps, &mut summary).await?;
 	if let Some(choices) = choices {
 		summary["choices"] = choices.iter().map(|c| c.to_json()).collect();
 	}
@@ -1462,6 +1667,34 @@ mod tests {
 			*m.entry(r.node).or_default() += width(r);
 		}
 		m
+	}
+
+	#[test]
+	fn room_fits_within_the_disk_with_margin_and_is_unknown_without_one() {
+		let gb = 1024.0 * 1024.0 * 1024.0;
+		let room = Room {
+			limit_bytes: Some(12.0 * gb),
+			used_bytes: 4.0 * gb,
+			wal_bytes: 1.0 * gb,
+		};
+		// (4 + 1 + 5) * 1.2 = 12: just fits; a byte more does not.
+		assert_eq!(fits(&room, 5.0 * gb), Some(true));
+		assert_eq!(fits(&room, 5.0 * gb + 1.0), Some(false));
+		// What it already holds counts with the margin: a node near full takes nothing much.
+		assert_eq!(fits(&room, 6.0 * gb), Some(false));
+		let unknown = Room {
+			limit_bytes: None,
+			..room
+		};
+		assert_eq!(fits(&unknown, 100.0 * gb), None);
+	}
+
+	#[test]
+	fn human_bytes_reads_as_a_person_would() {
+		assert_eq!(human_bytes(512.0), "512 B");
+		assert_eq!(human_bytes(1536.0 * 1024.0 * 1024.0), "1.5 GB");
+		assert_eq!(human_bytes(12.0 * 1024.0 * 1024.0 * 1024.0), "12 GB");
+		assert_eq!(human_bytes(-5.0), "0 B");
 	}
 
 	#[test]
