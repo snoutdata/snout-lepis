@@ -49,7 +49,7 @@ trap cleanup EXIT
 "$engine" network create "$net" >/dev/null
 "$engine" run -d --name "$pg" --network "$net" -e POSTGRES_PASSWORD=x \
 	-e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 -e POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 \
-	docker.io/library/postgres:19 -c max_connections=300 -c shared_buffers=256MB >/dev/null
+	docker.io/library/postgres:18 -c max_connections=300 -c shared_buffers=256MB >/dev/null
 for _ in 1 2; do
 	until "$engine" exec "$pg" psql -U postgres -Atc 'select 1' >/dev/null 2>&1; do sleep 1; done
 	sleep 2
@@ -84,7 +84,7 @@ sleep 1
 	-e LISTEN_PORT=5432 "$pgbouncer_image" >/dev/null
 sleep 3
 
-"$engine" run -d --name "$client" --network "$net" --entrypoint sleep docker.io/library/postgres:19 infinity >/dev/null
+"$engine" run -d --name "$client" --network "$net" --entrypoint sleep docker.io/library/postgres:18 infinity >/dev/null
 
 bench() {
 	local host="$1" args="$2" db="${3:-bench}"
@@ -104,7 +104,7 @@ raw="$(mktemp)"
 	echo "# Lepis Phase 0: pgbench, $label"
 	echo
 	echo "\`bash bench/pgbench.sh $seconds $clients $label\`, $(date -u +%FT%TZ)."
-	echo "Host: $(uname -srm), $(nproc 2>/dev/null || echo '?') CPUs. postgres:19, scale 20, $clients clients, $seconds s each${LEPIS_BENCH_RATE:+, at a fixed $LEPIS_BENCH_RATE transactions/s in all (pgbench -R)}."
+	echo "Host: $(uname -srm), $(nproc 2>/dev/null || echo '?') CPUs. postgres:18, scale 20, $clients clients, $seconds s each${LEPIS_BENCH_RATE:+, at a fixed $LEPIS_BENCH_RATE transactions/s in all (pgbench -R)}."
 	if [ -n "$routed" ]; then
 		echo "Lepis: the router (a one-node catalog), pool_mode session and transaction. PgBouncer $pgbouncer_image in session mode."
 	else

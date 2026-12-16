@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# tests/cron_sync.rs against three Postgres 19 servers with pg_cron: stock images, the extension
+# tests/cron_sync.rs against three Postgres 18 servers with pg_cron: stock images, the extension
 # installed from the image's own PGDG repository at start.
 #
 #   bash lepis/tests/cron_sync.sh
@@ -22,8 +22,8 @@ trap cleanup EXIT
 "$engine" network create "$net" >/dev/null
 for n in "${nodes[@]}"; do
 	"$engine" run -d --name "$n" --network "$net" -e POSTGRES_PASSWORD=test -e POSTGRES_DB=app \
-		--entrypoint bash docker.io/library/postgres:19 -c \
-		'apt-get update -qq >/dev/null && apt-get install -y -qq postgresql-19-cron >/dev/null &&
+		--entrypoint bash docker.io/library/postgres:18 -c \
+		'apt-get update -qq >/dev/null && apt-get install -y -qq postgresql-18-cron >/dev/null &&
 		 exec docker-entrypoint.sh postgres -c shared_preload_libraries=pg_cron \
 		   -c cron.database_name=app -c cron.use_background_workers=on -c max_worker_processes=16' >/dev/null
 done

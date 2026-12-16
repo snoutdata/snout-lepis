@@ -6,7 +6,7 @@
 #   bash bench/grow.sh <label> [rounds] [rows a round] [split bytes]
 #   e.g. grow.sh branch 8 5000000 536870912
 #
-# Docker only: four Postgres 19 nodes on one network, one router (the release binary of THIS
+# Docker only: four Postgres 18 nodes on one network, one router (the release binary of THIS
 # checkout) on the host. Everything it makes is named lepis-grow-* and removed at the end (KEEP=1
 # keeps it).
 #
@@ -45,7 +45,7 @@ mkdir -p "$tmp"
 ip() { docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$1"; }
 sql() { docker exec -i "$1" psql -U postgres -XAtq -v ON_ERROR_STOP=1 "${@:2}"; }
 routed() {
-	docker run -i --rm --network host -e PGPASSWORD=app postgres:19 \
+	docker run -i --rm --network host -e PGPASSWORD=app postgres:18 \
 		psql -h 127.0.0.1 -p 6432 -U app -d postgres -XAtq -v ON_ERROR_STOP=1 "$@"
 }
 admin() {
@@ -77,7 +77,7 @@ docker network create "$net" >/dev/null
 for c in "${nodes[@]}"; do
 	docker run -d --name "$c" --network "$net" --shm-size=1g -e POSTGRES_PASSWORD=x \
 		-e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 -e POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 \
-		postgres:19 -c password_encryption=scram-sha-256 -c wal_level=logical \
+		postgres:18 -c password_encryption=scram-sha-256 -c wal_level=logical \
 		-c max_prepared_transactions=64 -c max_connections=300 -c shared_buffers=512MB \
 		-c max_wal_size=512MB -c checkpoint_timeout=5min >/dev/null
 done
@@ -119,7 +119,7 @@ cat >"$tmp/probe.sql" <<'EOF'
 insert into ev (k, id, v, pad) values (:k, -:id, 0, 'probe') on conflict do nothing;
 select count(*) from ev where k = :k;
 EOF
-docker run -d --name "$run-pgbench" --network host -v "$tmp:/b" -e PGPASSWORD=app postgres:19 \
+docker run -d --name "$run-pgbench" --network host -v "$tmp:/b" -e PGPASSWORD=app postgres:18 \
 	pgbench -h 127.0.0.1 -p 6432 -U app -n -c 4 -j 2 -T 86400 --max-tries=20 \
 	-l --aggregate-interval=10 --log-prefix=/b/lat -f /b/probe.sql postgres >/dev/null
 
@@ -234,7 +234,7 @@ mkdir -p "$here/results"
 {
 	echo "# Growing a chunked table, $label ($(git -C "$stack" rev-parse --short HEAD)), $(date -u +%Y-%m-%d)"
 	echo
-	echo "\`ev\` grown by $rows rows a round over $rounds rounds through the router (COPY), 4 nodes, Postgres 19, Docker,"
+	echo "\`ev\` grown by $rows rows a round over $rounds rounds through the router (COPY), 4 nodes, Postgres 18, Docker,"
 	echo "one box. Distributed empty: 4 ranges, 16 chunks. Keys spread over 10M values; key 42 holds 1 row in 33."
 	echo "Autopilot on: \`advice_split_bytes\` $((split / 1048576)) MB, \`advice_min_bytes\` an eighth of it, \`advice_hold_s\` 60, every 10 s. pgbench writes and"
 	echo "point-reads through the router throughout (4 clients)."

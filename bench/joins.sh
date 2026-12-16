@@ -4,7 +4,7 @@
 #
 #   bash bench/joins.sh <label> [rows] [mid rows]        e.g.  joins.sh branch 10000000
 #
-# Docker only: four Postgres 19 nodes and a plain Postgres holding all the data (the "one
+# Docker only: four Postgres 18 nodes and a plain Postgres holding all the data (the "one
 # Postgres" the joins are compared with), each a container on one network; two routers, the
 # release binary of THIS checkout, on the host. Everything it makes is named lepis-bench-* and
 # removed at the end (KEEP=1 keeps it).
@@ -74,7 +74,7 @@ docker network create "$net" >/dev/null
 for c in "${nodes[@]}" "$plain"; do
 	docker run -d --name "$c" --network "$net" --shm-size=1g -e POSTGRES_PASSWORD=x \
 		-e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 -e POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 \
-		postgres:19 -c password_encryption=scram-sha-256 -c wal_level=logical \
+		postgres:18 -c password_encryption=scram-sha-256 -c wal_level=logical \
 		-c max_prepared_transactions=64 -c max_connections=300 -c shared_buffers=512MB \
 		-c max_wal_size=1GB -c checkpoint_timeout=5min >/dev/null
 done
@@ -192,7 +192,7 @@ mkdir -p "$here/results"
 {
 	echo "# Repartitioned joins, $label ($(git -C "$stack" rev-parse --short HEAD)), $(date -u +%Y-%m-%d)"
 	echo
-	echo "big_a, big_b: $rows rows each; mid_a, mid_b: $mid rows each; all distributed by k (chunked), joined on id (not the key). 4 nodes and a plain Postgres, Postgres 19, Docker, one 4-vCPU box. Best of 3 (mid) or 2 (big), ms."
+	echo "big_a, big_b: $rows rows each; mid_a, mid_b: $mid rows each; all distributed by k (chunked), joined on id (not the key). 4 nodes and a plain Postgres, Postgres 18, Docker, one 4-vCPU box. Best of 3 (mid) or 2 (big), ms."
 	echo
 	echo "| join | router | plain | same answer |"
 	echo "| --- | ---: | ---: | --- |"

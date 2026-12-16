@@ -6,7 +6,7 @@
 #   - no acknowledged commit is missing from the copy the witness names as the primary;
 #   - never were both copies able to acknowledge a commit at once.
 #
-#   bash scripts/it-failover.sh                     every scenario, postgres:19
+#   bash scripts/it-failover.sh                     every scenario, postgres:18
 #   bash scripts/it-failover.sh kill-primary cut-primary
 #
 # Scenarios: kill-primary (the primary's machine dies), cut-primary (the primary loses the
@@ -35,7 +35,7 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 stack="$(cd "$here/.." && pwd)"
 engine="${STACK_ENGINE:-docker}"
-major="${LEPIS_FO_MAJOR:-19}"
+major="${LEPIS_FO_MAJOR:-18}"
 pg_image="docker.io/library/postgres:$major"
 lease=4000
 tick=500

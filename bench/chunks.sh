@@ -4,7 +4,7 @@
 #
 #   bash bench/chunks.sh <label> [rows]        e.g.  chunks.sh branch 10000000
 #
-# Docker only: four Postgres 19 nodes and a plain Postgres holding all the data (the "one
+# Docker only: four Postgres 18 nodes and a plain Postgres holding all the data (the "one
 # Postgres" the joins are compared with), each a container on one network; two routers, the
 # release binary of THIS checkout, on the host. Everything it makes is named lepis-bench-* and
 # removed at the end (KEEP=1 keeps it).
@@ -75,7 +75,7 @@ docker network create "$net" >/dev/null
 for c in "${nodes[@]}" "$plain"; do
 	docker run -d --name "$c" --network "$net" --shm-size=1g -e POSTGRES_PASSWORD=x \
 		-e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 -e POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 \
-		postgres:19 -c password_encryption=scram-sha-256 -c wal_level=logical \
+		postgres:18 -c password_encryption=scram-sha-256 -c wal_level=logical \
 		-c max_prepared_transactions=64 -c max_connections=300 -c shared_buffers=512MB \
 		-c max_wal_size=1GB -c checkpoint_timeout=5min >/dev/null
 done
@@ -159,7 +159,7 @@ cat >"$tmp/write.sql" <<'EOF'
 \set id random(1, 2000000000)
 insert into big_a (k, id, v, w, pad) values (:k, :id, 1, 1, 'bench') on conflict do nothing;
 EOF
-docker run -d --name "$run-pgbench" --network host -v "$tmp:/b" -e PGPASSWORD=app postgres:19 \
+docker run -d --name "$run-pgbench" --network host -v "$tmp:/b" -e PGPASSWORD=app postgres:18 \
 	bash -c "pgbench -h 127.0.0.1 -p 6432 -U app -n -c 8 -j 4 -T 600 -l --log-prefix=/b/read -f /b/read.sql postgres > /b/read.out 2>&1 &
 	pgbench -h 127.0.0.1 -p 6433 -U app -n -c 4 -j 2 -T 600 -l --log-prefix=/b/write -f /b/write.sql postgres > /b/write.out 2>&1; wait" >/dev/null
 sleep 10
@@ -212,7 +212,7 @@ print("; ".join(x["request"]["op"] + " (" + x["metric"] + ")" for x in a) or "no
 # advice_min_reads_per_s is the branch's (Phase 3); main refuses it and runs without.
 admin POST /v1/settings '{"autopilot": "auto", "autopilot_interval_ms": 10000, "advice_sample_ms": 3000, "advice_min_reads_per_s": 100}' >/dev/null 2>&1 ||
 	admin POST /v1/settings '{"autopilot": "auto", "autopilot_interval_ms": 10000, "advice_sample_ms": 3000}' >/dev/null
-docker run -d --name "$run-pgbench" --network host -v "$tmp:/b" -e PGPASSWORD=app postgres:19 \
+docker run -d --name "$run-pgbench" --network host -v "$tmp:/b" -e PGPASSWORD=app postgres:18 \
 	pgbench -h 127.0.0.1 -p 6432 -U app -n -c 8 -j 4 -T 240 -f /b/read.sql postgres >/dev/null
 lepis_jobs() {
 	admin GET /v1/jobs | python3 -c '
@@ -233,7 +233,7 @@ mkdir -p "$here/results"
 {
 	echo "# Chunked storage, $label ($(git -C "$stack" rev-parse --short HEAD)), $(date -u +%Y-%m-%d)"
 	echo
-	echo "$rows rows in each of big_a and big_b (Zipf s=1 keys, 2 secondary indexes each), 1M-row dim, 50k-row small; 4 nodes and a plain Postgres, Postgres 19, Docker, one 4-vCPU box."
+	echo "$rows rows in each of big_a and big_b (Zipf s=1 keys, 2 secondary indexes each), 1M-row dim, 50k-row small; 4 nodes and a plain Postgres, Postgres 18, Docker, one 4-vCPU box."
 	echo
 	echo "| measure | value |"
 	echo "| --- | ---: |"

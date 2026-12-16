@@ -15,10 +15,10 @@
 # Writes bench/results/<date>-<label>.md and the pgbench output to results/raw/.
 #
 # What runs where, all rootful Podman with the host's network (no NAT in the measured path):
-#   nodes    postgres:19 on :15432, its data on the host's data volume; node 1 is the home node
+#   nodes    postgres:18 on :15432, its data on the host's data volume; node 1 is the home node
 #            and holds the catalog
 #   routers  Lepis (LEPIS_IMAGE, the fleet's ECR build by default) on :15433, session pool mode
-#   client   pgbench from postgres:19; it also loads the data and writes the catalog over the
+#   client   pgbench from postgres:18; it also loads the data and writes the catalog over the
 #            network, so the per-N steps are psql from one place
 #   every    a CPU probe on :15499 that answers each connection with /proc/stat, read by the
 #            client a few seconds into each run and again just before it ends, so every row says
@@ -149,7 +149,7 @@ SCRIPT
 			node)
 				# shared_buffers a quarter of memory; the data on the data volume, fresh each time.
 				cat <<SCRIPT
-podman pull -q docker.io/library/postgres:19 >/dev/null
+podman pull -q docker.io/library/postgres:18 >/dev/null
 podman rm -fv lepis-so-pg >/dev/null 2>&1 || true
 data=/srv/snoutpod/lepis-so
 mountpoint -q /srv/snoutpod || data=/var/tmp/lepis-so/pg
@@ -158,7 +158,7 @@ sb="\$(awk '/MemTotal/ {printf "%dMB", \$2 / 4096}' /proc/meminfo)"
 podman run -d --name lepis-so-pg --network host --shm-size 1g --ulimit nofile=65536:65536 --pids-limit -1 \
 	-v "\$data":/var/lib/postgresql -e POSTGRES_PASSWORD=$pw \
 	-e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 -e POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 \
-	docker.io/library/postgres:19 -c port=15432 -c max_connections=600 -c shared_buffers="\$sb" \
+	docker.io/library/postgres:18 -c port=15432 -c max_connections=600 -c shared_buffers="\$sb" \
 	-c max_prepared_transactions=64 -c max_wal_size=6GB -c checkpoint_timeout=20min >/dev/null
 for _ in 1 2; do
 	until podman exec lepis-so-pg pg_isready -q -p 15432 -h 127.0.0.1; do sleep 1; done
@@ -176,10 +176,10 @@ SCRIPT
 				;;
 			client)
 				cat <<SCRIPT
-podman pull -q docker.io/library/postgres:19 >/dev/null
+podman pull -q docker.io/library/postgres:18 >/dev/null
 podman rm -fv lepis-so-client >/dev/null 2>&1 || true
 podman run -d --name lepis-so-client --network host --ulimit nofile=65536:65536 --pids-limit -1 \
-	-v /var/tmp/lepis-so:/work --entrypoint sleep docker.io/library/postgres:19 infinity >/dev/null
+	-v /var/tmp/lepis-so:/work --entrypoint sleep docker.io/library/postgres:18 infinity >/dev/null
 echo "client container up"
 SCRIPT
 				;;
@@ -519,7 +519,7 @@ out="$here/results/$day-$label.md"
 	echo "# Lepis scale-out: pgbench, $label"
 	echo
 	echo "\`bash bench/scaleout.sh --routers $routers_arg --client $client_host --nodes $nodes_arg $label\`, finished $(date -u +%FT%TZ)."
-	echo "Lepis ${image#*/}, session pool mode. postgres:19 on every node. $accounts accounts (acct), $branches TPC-B branches (branch); $seconds s per run, -M prepared,"
+	echo "Lepis ${image#*/}, session pool mode. postgres:18 on every node. $accounts accounts (acct), $branches TPC-B branches (branch); $seconds s per run, -M prepared,"
 	echo "latency from pgbench -l --sampling-rate=0.1 over every endpoint of a run. CPU: busy percent of the whole host (iowait in the second figure),"
 	echo "from /proc/stat sampled 3 s into the run and 2 s before its end."
 	echo

@@ -2451,12 +2451,7 @@ impl Router {
 		// a statement the cutover cancelled because it waited on the pause.
 		let shell = get(b'C') == Some("23514") && get(b'n') == Some(chunk::SHELL_CONSTRAINT);
 		let renamed = get(b'C') == Some("42P01")
-			&& get(b'M').is_some_and(|m| {
-				m.split('"').any(|w| {
-					w.rsplit_once("_c")
-						.is_some_and(|(_, d)| d.len() >= 3 && d.bytes().all(|b| b.is_ascii_digit()))
-				})
-			});
+			&& get(b'M').is_some_and(|m| names_chunk_of(m, &self.catalog.chunked));
 		let cancelled = get(b'C') == Some("57014");
 		if !(shell || renamed || cancelled) {
 			return m;
@@ -2465,7 +2460,9 @@ impl Router {
 			.app
 			.catalog()
 			.is_some_and(|c| c.epoch > self.catalog.epoch);
-		if !newer {
+		// A chunk gone from where this catalog has it moved, whether or not the newer catalog has
+		// reached this router: a write that met the rename first was told the table does not exist.
+		if !(newer || renamed) {
 			return m;
 		}
 		ErrorFields::error(
@@ -7339,6 +7336,24 @@ async fn newer_catalog(app: Arc<App>, epoch: i64) {
 	}
 }
 
+/// Whether an error's text names, in quotes, a chunk table (`<t>_cNNN`) of one of the `chunked`
+/// tables, with its schema or without.
+fn names_chunk_of(text: &str, chunked: &std::collections::BTreeSet<crate::catalog::RelationName>) -> bool {
+	text.split('"').any(|word| {
+		word.rsplit_once("_c").is_some_and(|(base, digits)| {
+			digits.len() >= 3
+				&& digits.bytes().all(|b| b.is_ascii_digit())
+				&& chunked.iter().any(|r| {
+					base == r.table
+						|| base
+							.strip_prefix(r.schema.as_str())
+							.and_then(|rest| rest.strip_prefix('.'))
+							== Some(r.table.as_str())
+				})
+		})
+	})
+}
+
 /// A write a node refused with its fence (`lepis_owns`, L7, a CHECK violation 23514) is a write
 /// sent to the node that USED to own its row: the range moved while the transaction ran. That is
 /// the cutover's in-flight case, which L10 answers with 40001 so a client retries, and it must
@@ -7577,6 +7592,23 @@ mod tests {
 				.map(|(_, v)| v.as_str()),
 			Some("23514")
 		);
+	}
+
+	#[test]
+	fn a_missing_chunk_of_a_chunked_table_is_a_move_and_no_other_missing_table_is() {
+		let chunked = [crate::catalog::RelationName {
+			schema: "shop".into(),
+			table: "orders".into(),
+		}]
+		.into();
+		let says = |t: &str| names_chunk_of(&format!("relation \"{t}\" does not exist"), &chunked);
+		assert!(says("shop.orders_c035"));
+		assert!(says("orders_c035"));
+		assert!(says("shop.orders_c1035"));
+		assert!(!says("shop.orders"));
+		assert!(!says("shop.orders_c35"), "a chunk has three digits at least");
+		assert!(!says("shop.returns_c035"), "not a chunked table");
+		assert!(!says("other.orders_c035"), "another schema's");
 	}
 
 	#[test]
