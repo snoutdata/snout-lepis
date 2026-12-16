@@ -161,8 +161,7 @@ async fn a_client_that_waits_too_long_is_told_why() {
 	// One signing in.
 	let at_door = client(&lepis, "cap_full")
 		.await
-		.err()
-		.expect("no room to sign in");
+		.expect_err("no room to sign in");
 	assert_eq!(
 		at_door.as_db_error().map(|d| d.code().code()),
 		Some("53300")

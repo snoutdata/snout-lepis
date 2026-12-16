@@ -697,6 +697,12 @@ async fn ops_under_load(chunked: bool) {
 		stats.errors, stats.stale_updates
 	);
 	assert_eq!((lost, dup, extra, wrong_updates), (0, 0, 0, 0));
+	// An application's role may write all through a conversion; and a statement of its own that a
+	// chunk move refused runs again where its rows are, so the client is never told to retry it.
+	assert_eq!(stats.errors.get("42501"), None, "{:?}", stats.errors);
+	if chunked {
+		assert_eq!(stats.errors.get("40001"), None, "{:?}", stats.errors);
+	}
 	assert!(
 		cut_max <= 2000.0,
 		"a cutover paused writes for {cut_max} ms"
@@ -784,4 +790,195 @@ async fn sample_stalls(nodes: Vec<(NodeId, String)>, stop: Arc<AtomicBool>, t0: 
 		}
 		tokio::time::sleep(Duration::from_millis(200)).await;
 	}
+}
+
+/// One transaction of the conversion test's, until it commits.
+async fn commit(lepis: &str, client: &mut Option<Client>, statements: &[String]) {
+	for _ in 0..2000 {
+		if client.is_none() {
+			*client = try_connect(lepis).await;
+			if let Some(c) = client {
+				// How a session prints and reads its dates is its own affair, not the capture log's.
+				c.batch_execute("set datestyle = 'SQL, DMY'; set timezone = 'Asia/Kolkata'")
+					.await
+					.unwrap();
+			}
+		}
+		let Some(c) = client.as_ref() else {
+			tokio::time::sleep(Duration::from_millis(20)).await;
+			continue;
+		};
+		let mut failed = None;
+		for q in std::iter::once("begin")
+			.chain(statements.iter().map(String::as_str))
+			.chain(["commit"])
+		{
+			if let Err(e) = c.simple_query(q).await {
+				failed = Some(e);
+				break;
+			}
+		}
+		let Some(e) = failed else {
+			return;
+		};
+		let code = e.as_db_error().map(|d| d.code().code().to_string());
+		assert_eq!(code.as_deref(), Some("40001"), "{statements:?}: {e:?}");
+		c.simple_query("rollback").await.unwrap();
+		tokio::time::sleep(Duration::from_millis(5)).await;
+	}
+	panic!("{statements:?} never committed");
+}
+
+/// What a conversion into chunks must get right beside the rows of the load above, while the
+/// application writes: busy keys with many rows do not keep the cutover from coming (a round
+/// copies the rows written, not the keys' own); every committed write arrives, those of transactions that
+/// commit out of order too; a unique value handed from row to row arrives; a row others reference is
+/// copied again; a key column's text does not depend on the writer's settings; and the table's own
+/// trigger fires for the application's writes and never for Lepis's copying.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_conversion_under_a_busy_key_copies_what_was_written() {
+	const ROWS: i64 = 40_000;
+	let b = need_bed!();
+	let nodes = node_ids(&b);
+	for (_, a) in &nodes {
+		connect(a, "postgres", "x")
+			.await
+			.batch_execute(
+				"drop schema if exists convx cascade; create schema convx; grant usage on schema convx to lepis_app;
+				create function convx.note() returns trigger language plpgsql as $f$ begin
+					if to_regclass('convx.seen') is not null then insert into convx.seen (ref) values (new.ref); end if;
+					return null; end $f$",
+			)
+			.await
+			.unwrap();
+	}
+	let home = connect(&b.home, "postgres", "x").await;
+	home.batch_execute(&format!(
+		"create table convx.seen (n bigserial primary key, ref text not null);
+		create table convx.orders (acct bigint not null, ref text not null, at timestamptz not null, slot bigint, parent text,
+			n int not null default 0, primary key (acct, ref, at), unique (acct, slot),
+			foreign key (acct, parent, at) references convx.orders (acct, ref, at));
+		insert into convx.orders select 1 + g % 16, 'o''' || g, '2026-02-01 03:04:05+00', g, case when g > 16 then 'o''' || (g - 16) end
+			from generate_series(1, {ROWS}) g;
+		create trigger note after insert or update on convx.orders for each row execute function convx.note();
+		grant select, insert, update, delete on convx.orders, convx.seen to lepis_app;
+		grant usage on all sequences in schema convx to lepis_app; analyze convx.orders;"
+	))
+	.await
+	.unwrap();
+
+	let config: HashMap<String, String> = [
+		("LEPIS_HOME", b.home.clone()),
+		("LEPIS_HOME_SSLMODE", "disable".into()),
+		("LEPIS_SERVICE_USER", "postgres".into()),
+		("LEPIS_SERVICE_PASSWORD", "x".into()),
+	]
+	.into_iter()
+	.map(|(k, v)| (k.to_string(), v))
+	.collect();
+	let app: Arc<App> = App::new(Config::from_map(&config).unwrap()).unwrap();
+	let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let lepis = l.local_addr().unwrap().to_string();
+	tokio::spawn(server::serve(app.clone(), l));
+	let al = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let admin = Admin {
+		addr: al.local_addr().unwrap().to_string(),
+	};
+	tokio::spawn(lepis::admin::serve_admin(
+		app.clone(),
+		al,
+		TOKEN.into(),
+		Arc::new(tokio::sync::Notify::new()),
+	));
+	tokio::time::sleep(Duration::from_millis(500)).await;
+	admin
+		.op(json!({"op": "keyspace.create", "name": "convx", "key_type": "bigint", "seed": 77, "ranges": 2, "nodes": [1, 2]}))
+		.await;
+
+	// Six sessions that count up rows of every key, and two that hand a slot between two rows.
+	let stop = Arc::new(AtomicBool::new(false));
+	let writes = Arc::new(AtomicI64::new(0));
+	let mut workers = Vec::new();
+	for w in 0..8i64 {
+		let (lepis, stop, writes) = (lepis.clone(), stop.clone(), writes.clone());
+		workers.push(tokio::spawn(async move {
+			let mut client = None;
+			let mut rng = Rng(0x517c_c1b7 + w as u64 * 7919);
+			let mut turn = 0;
+			while !stop.load(Ordering::Relaxed) {
+				turn += 1;
+				let count_up = |g: i64, slot: &str| {
+					format!(
+						"update convx.orders set n = n + 1{slot} where acct = {} and ref = 'o''{g}'",
+						1 + g % 16
+					)
+				};
+				let statements = if w < 6 {
+					vec![count_up(
+						100 + (rng.next() % (ROWS as u64 - 100)) as i64,
+						"",
+					)]
+				} else {
+					// Rows 10 and 26 (or 11 and 27) have one slot between them.
+					let (a, b) = (w + 4, w + 20);
+					let (from, to) = if turn % 2 == 1 { (a, b) } else { (b, a) };
+					vec![
+						count_up(from, ", slot = null"),
+						count_up(to, &format!(", slot = {}", 1_000_000 + w)),
+					]
+				};
+				commit(&lepis, &mut client, &statements).await;
+				writes.fetch_add(statements.len() as i64, Ordering::Relaxed);
+			}
+		}));
+	}
+	tokio::time::sleep(Duration::from_secs(1)).await;
+	let begun = Instant::now();
+	admin
+		.op(json!({"op": "table.distribute", "table": "convx.orders", "column": "acct", "keyspace": "convx", "chunks": 16}))
+		.await;
+	let took = begun.elapsed();
+	stop.store(true, Ordering::Relaxed);
+	for w in workers {
+		w.await.unwrap();
+	}
+	admin.op(json!({"op": "verify", "keyspace": "convx"})).await;
+
+	let writes = writes.load(Ordering::Relaxed);
+	let mut on = Vec::new();
+	let (mut rows, mut counted, mut handed) = (0i64, 0i64, 0i64);
+	for (_, a) in &nodes {
+		let c = connect(a, "postgres", "x").await;
+		if c.query_one("select to_regclass('convx.orders') is null", &[])
+			.await
+			.unwrap()
+			.get(0)
+		{
+			continue;
+		}
+		let r = c
+			.query_one(
+				"select count(*), coalesce(sum(n), 0)::bigint, count(*) filter (where slot >= 1000000) from convx.orders",
+				&[],
+			)
+			.await
+			.unwrap();
+		on.push(r.get::<_, i64>(0));
+		rows += r.get::<_, i64>(0);
+		counted += r.get::<_, i64>(1);
+		handed += r.get::<_, i64>(2);
+	}
+	let fired = home
+		.query_one("select count(*) from convx.seen", &[])
+		.await
+		.unwrap()
+		.get::<_, i64>(0);
+	eprintln!(
+		"conversion of {ROWS} rows of 16 keys in {:.1}s under {writes} writes; the table's trigger fired {fired} times at the home; rows by node {on:?}",
+		took.as_secs_f64()
+	);
+	assert_eq!((rows, counted, handed), (ROWS, writes, 2));
+	assert!(on.iter().filter(|n| **n > 0).count() == 2, "{on:?}");
+	assert!(fired > 0 && fired <= writes, "{fired} of {writes}");
+	assert!(took < Duration::from_secs(60), "{took:?}");
 }

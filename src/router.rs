@@ -889,20 +889,15 @@ impl Router {
 					return Err(e);
 				}
 			};
-			let mut batch = batch;
 			let due = std::mem::take(&mut self.rewrites_due);
 			self.bind_rewrites.clear();
-			if matches!(plan, Plan::Node { .. }) {
-				for (i, text) in due {
-					match batch.get(i).map(|m| m.tag) {
-						Some(b'Q') => batch[i] = wire::query(&text),
-						Some(b'B') => {
-							self.bind_rewrites.insert(i, text);
-						}
-						_ => {}
-					}
-				}
-			}
+			let (batch, asked) = if matches!(plan, Plan::Node { .. }) {
+				let (batch, asked, binds) = rewritten(batch, due);
+				self.bind_rewrites.extend(binds);
+				(batch, asked)
+			} else {
+				(batch, None)
+			};
 			let (plan, retry_on) = self.on_replica(plan, &batch).await;
 			let target = match &plan {
 				Plan::Node { node, .. } => Some(*node),
@@ -917,11 +912,14 @@ impl Router {
 				| Plan::NeedIndexOwners(_) => None,
 			};
 			if self.busy_elsewhere(target) {
-				self.queued.push_front(batch);
+				self.queued.push_front(asked.unwrap_or(batch));
 				return Ok(());
 			}
 			let kept = retry_on.map(|primary| (primary, batch.clone()));
-			let again = (kept.is_none() && self.replannable(&plan, &batch)).then(|| batch.clone());
+			// As the client sent it: planned again, a statement that names a chunk table would go
+			// back to where that chunk was.
+			let sent = asked.as_ref().unwrap_or(&batch);
+			let again = (kept.is_none() && self.replannable(&plan, sent)).then(|| sent.clone());
 			if again.is_none() {
 				self.replan_tries = 0;
 			}
@@ -7326,6 +7324,31 @@ impl Event {
 	}
 }
 
+/// A batch with the texts its plan made for it (`rewrites_due`: a chunked table's statement names the
+/// chunk): the batch to send; the one the client sent, when they differ, for a statement that waits or
+/// runs again and is planned from the start; and the rewritten text of each Bind, by its place.
+#[allow(clippy::type_complexity)]
+fn rewritten(
+	mut batch: Vec<Message>,
+	due: Vec<(usize, String)>,
+) -> (Vec<Message>, Option<Vec<Message>>, Vec<(usize, String)>) {
+	let mut asked = None;
+	let mut binds = Vec::new();
+	for (i, text) in due {
+		match batch.get(i).map(|m| m.tag) {
+			Some(b'Q') => {
+				if asked.is_none() {
+					asked = Some(batch.clone());
+				}
+				batch[i] = wire::query(&text);
+			}
+			Some(b'B') => binds.push((i, text)),
+			_ => {}
+		}
+	}
+	(batch, asked, binds)
+}
+
 /// Waits, up to `REPLAN_WAIT`, until the router has a catalog newer than `epoch` (the session's):
 /// the one the move that refused a statement wrote. A statement planned again before then would
 /// go back where it was refused.
@@ -7609,6 +7632,27 @@ mod tests {
 		assert!(!says("shop.orders_c35"), "a chunk has three digits at least");
 		assert!(!says("shop.returns_c035"), "not a chunked table");
 		assert!(!says("other.orders_c035"), "another schema's");
+	}
+
+	#[test]
+	fn a_statement_that_waits_or_runs_again_is_the_clients_and_not_its_chunks() {
+		let asked = "insert into shop.orders values (1)";
+		let chunk = "INSERT INTO shop.orders_c039 AS orders VALUES (1)";
+		let (sent, kept, binds) = rewritten(vec![wire::query(asked)], vec![(0, chunk.into())]);
+		assert_eq!(cstr(&sent[0].body), chunk);
+		assert_eq!(cstr(&kept.expect("the client's own")[0].body), asked);
+		assert!(binds.is_empty());
+		// A Bind's text is sent beside it, and its batch is the client's own already.
+		let bind = Message {
+			tag: b'B',
+			body: b"\0\0".to_vec(),
+		};
+		let (sent, kept, binds) = rewritten(vec![bind], vec![(0, chunk.into())]);
+		assert_eq!((sent.len(), kept.is_none()), (1, true));
+		assert_eq!(binds, [(0, chunk.to_string())]);
+		// Nothing rewritten: nothing kept beside it.
+		let (_, kept, _) = rewritten(vec![wire::query(asked)], vec![]);
+		assert!(kept.is_none());
 	}
 
 	#[test]

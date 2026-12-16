@@ -88,7 +88,17 @@ for f in "$here"/../tests/cluster*.rs; do
 		cluster_tests+=(--test "$t")
 	fi
 done
-STACK_DEV_ARGS="--network $net -e LEPIS_IT_HOME=${cluster[0]}:5432 -e LEPIS_IT_DATA_NODES=${cluster[1]}:5432,${cluster[2]}:5432 -e LEPIS_ORACLE_REFERENCE=$ref:5432 -e LEPIS_IT_HOME_REPLICA=$replica:5432 -e LEPIS_GEN_N -e LEPIS_GEN_SEED -e LEPIS_GEN_ONLY" 	bash "$stack/scripts/dev.sh" cargo test -p snout-lepis "${cluster_tests[@]}" -- --test-threads 1 --nocapture
+cluster_run() {
+	STACK_DEV_ARGS="--network $net -e LEPIS_IT_HOME=${cluster[0]}:5432 -e LEPIS_IT_DATA_NODES=${cluster[1]}:5432,${cluster[2]}:5432 -e LEPIS_ORACLE_REFERENCE=$ref:5432 -e LEPIS_IT_HOME_REPLICA=$replica:5432 -e LEPIS_GEN_N -e LEPIS_GEN_SEED -e LEPIS_GEN_ONLY -e LEPIS_IT_CHUNKS" \
+		bash "$stack/scripts/dev.sh" cargo test -p snout-lepis "$@" -- --test-threads 1 --nocapture
+}
+cluster_run "${cluster_tests[@]}"
+# The operations under write load once more, the tables stored as chunks: a conversion and chunk
+# moves meet other races than one heap a node does.
+if [ -z "${LEPIS_IT_CHUNKS:-}" ] && [[ " ${cluster_tests[*]} " == *" cluster_ops "* ]]; then
+	echo "== the operations under write load, on chunks" >&2
+	LEPIS_IT_CHUNKS=128 cluster_run --test cluster_ops
+fi
 if [ -n "${LEPIS_IT_SKIP_PSQL:-}" ]; then
 	exit 0
 fi

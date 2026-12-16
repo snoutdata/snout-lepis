@@ -24,7 +24,7 @@
 //! inside the pause (for a conversion, against the heap's slice). A crash inside the cutover is
 //! finished without them, as `transfer.rs` does, and says so.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -45,6 +45,15 @@ use crate::chunk;
 const REPLAY_BATCH: usize = 5_000;
 /// A conversion cuts over once the capture log is this short (the rest is replayed in the pause).
 const REPLAY_SETTLED: u64 = 2_000;
+
+/// Before each try at the cutover the log is replayed down to this, for at most REPLAY_FOR: what is
+/// left is replayed with writes stopped, and what a wait between two tries let in would grow with it.
+const REPLAY_SHORT: u64 = 100;
+const REPLAY_FOR: Duration = Duration::from_secs(60);
+
+/// Filling and replaying copy rows the table holds already: its own triggers must not fire for them
+/// again, and a foreign key must not refuse a parent's row taken out to be put back as it is now.
+const COPYING: &str = "set session_replication_role = 'replica'";
 
 /// How long the preparation's DDL waits for a lock before the step is tried again.
 const PREPARE_LOCK: &str = "1s";
@@ -521,7 +530,8 @@ async fn prepare(cx: &mut StepCtx, h: &mut Pg, t: &TransferSpec) -> Result<(), O
 	if w.local() && !ready {
 		src.simple(&format!(
 			"create table if not exists {log} (id bigserial primary key, rel text not null, key text not null); \
-			alter table {log} add column if not exists second text",
+			alter table {log} add column if not exists second text; \
+			alter table {log} add column if not exists pk text",
 			log = cap_log(cx)
 		))
 		.await?;
@@ -539,13 +549,38 @@ async fn prepare(cx: &mut StepCtx, h: &mut Pg, t: &TransferSpec) -> Result<(), O
 				}
 				None => (String::new(), String::new(), String::new()),
 			};
+			// The row itself by its primary key, so a round copies the rows written and not every row of
+			// their distribution key. format() prints by the type's own output function: no cast
+			// someone made runs as the log's owner.
+			let pk = primary_key(&mut src, &w.heap(rel)).await?;
+			let (pcol, pold, pnew) = if pk.is_empty() {
+				(String::new(), String::new(), String::new())
+			} else {
+				let of = |row: &str| {
+					format!(
+						", json_build_array({})::text",
+						pk.iter()
+							.map(|c| format!("format('%s', {row}.{})", quote_ident(&c.name)))
+							.collect::<Vec<_>>()
+							.join(", ")
+					)
+				};
+				(", pk".to_string(), of("old"), of("new"))
+			};
+			// It logs as its owner, not as the role that writes: an application's role may write the
+			// table and has no right on the log, so its every write was refused until the cutover.
 			src.simple(&format!(
-				"create or replace function {f}() returns trigger language plpgsql as $lepis$ begin \
-				if tg_op <> 'INSERT' then insert into {log} (rel, key{scol}) values ({r}, old.{key}::text{sold}); end if; \
-				if tg_op <> 'DELETE' then insert into {log} (rel, key{scol}) values ({r}, new.{key}::text{snew}); end if; \
+				"create or replace function {f}() returns trigger language plpgsql \
+				security definer set search_path = pg_catalog, pg_temp \
+				set datestyle = 'ISO, YMD' set intervalstyle = 'postgres' set extra_float_digits = 1 \
+				as $lepis$ begin \
+				if tg_op <> 'INSERT' then insert into {log} (rel, key{scol}{pcol}) values ({r}, old.{key}::text{sold}{pold}); end if; \
+				if tg_op <> 'DELETE' then insert into {log} (rel, key{scol}{pcol}) values ({r}, new.{key}::text{snew}{pnew}); end if; \
 				return null; end $lepis$; \
+				revoke all on function {f}() from public; \
 				drop trigger if exists {tg} on {t}; \
-				create trigger {tg} after insert or update or delete on {t} for each row execute function {f}()",
+				create trigger {tg} after insert or update or delete on {t} for each row execute function {f}(); \
+				alter table {t} enable always trigger {tg}",
 				f = cap_fn(cx, i),
 				log = cap_log(cx),
 				r = quote_literal(&rel.to_string()),
@@ -733,6 +768,7 @@ async fn fill(
 		})
 		.unwrap_or_default();
 	let started = Instant::now();
+	src.simple(COPYING).await?;
 	let mut rows: u64 = cx.get("filled_rows").and_then(Value::as_u64).unwrap_or(0);
 	for (i, rel) in w.tables.iter().enumerate() {
 		let cols = value_columns(src, rel)
@@ -755,7 +791,7 @@ async fn fill(
 			let ct = qualified(&chunk::chunk_relation(rel, c.number));
 			let r = src
 				.simple(&format!(
-					"begin; truncate {ct}; insert into {ct} ({cols}) select {cols} from only {} where {fence}; \
+					"begin; delete from {ct}; insert into {ct} ({cols}) select {cols} from only {} where {fence}; \
 					select count(*) from {ct}; commit",
 					qualified(&w.heap(rel))
 				))
@@ -777,131 +813,212 @@ async fn fill(
 	.await
 }
 
-/// One round of a conversion's capture log, in one transaction: the keys logged so far (up to
-/// `REPLAY_BATCH`), each key's rows deleted from its chunk and copied again from the heap, the
-/// log rows read deleted. Returns the keys still logged. `pg` may be inside a transaction of its
-/// own (the cutover's), which `in_tx` says.
-async fn replay(cx: &StepCtx, pg: &mut Pg, w: &Work, c: &Catalog) -> Result<u64, OpError> {
-	replay_in(cx, pg, w, c, false).await
+/// Drops the capture log's rows a round read, and only those: an id is taken when a write runs and
+/// seen when it commits, so a write still open when the round read may hold a lower id than the
+/// last one read, and by "every id up to it" would be dropped without ever being replayed.
+fn forget_sql(log: &str, read: &[i64]) -> String {
+	let ids: Vec<String> = read.iter().map(i64::to_string).collect();
+	format!(
+		"delete from {log} where id = any (array[{}]::bigint[])",
+		ids.join(",")
+	)
 }
 
+/// A primary key's column: its name, its type, and the equality its index answers.
+struct KeyColumn {
+	name: String,
+	ty: String,
+	equals: String,
+}
+
+/// The primary key of `rel`, in order (none: a table that moves by REPLICA IDENTITY FULL).
+async fn primary_key(pg: &mut Pg, rel: &RelationName) -> Result<Vec<KeyColumn>, OpError> {
+	let rows = pg
+		.query(
+			"select a.attname::text, format_type(a.atttypid, a.atttypmod), \
+			format('operator(%I.%s)', n.nspname, o.oprname) \
+			from pg_index i cross join lateral unnest(i.indkey::int2[], i.indclass::oid[]) \
+			with ordinality as k(att, opclass, at) \
+			join pg_attribute a on a.attrelid = i.indrelid and a.attnum = k.att \
+			join pg_opclass c on c.oid = k.opclass \
+			join pg_amop m on m.amopfamily = c.opcfamily and m.amopstrategy = 3 \
+			and m.amoplefttype = c.opcintype and m.amoprighttype = c.opcintype \
+			join pg_operator o on o.oid = m.amopopr join pg_namespace n on n.oid = o.oprnamespace \
+			where i.indrelid = $1::regclass and i.indisprimary and k.at <= i.indnkeyatts order by k.at",
+			&[&qualified(rel)],
+		)
+		.await?;
+	let text = |r: &[Option<String>], i: usize| r.get(i).cloned().flatten().unwrap_or_default();
+	Ok(rows
+		.iter()
+		.map(|r| KeyColumn {
+			name: text(r, 0),
+			ty: text(r, 1),
+			equals: text(r, 2),
+		})
+		.collect())
+}
+
+/// The rows of `t` that `keys` name, each key its columns' values in the order of `by`. An EXISTS and
+/// not a join: two texts of one value (a numeric's 1.0 and 1.00) must not bring its row twice.
+fn named_rows(by: &[KeyColumn], keys: &BTreeSet<Vec<String>>) -> String {
+	let arrays: Vec<String> = by
+		.iter()
+		.enumerate()
+		.map(|(i, c)| {
+			let values: Vec<String> = keys.iter().map(|k| quote_literal(&k[i])).collect();
+			format!("array[{}]::{}[]", values.join(", "), c.ty)
+		})
+		.collect();
+	let names: Vec<String> = (0..by.len()).map(|i| format!("k{i}")).collect();
+	let same: Vec<String> = by
+		.iter()
+		.enumerate()
+		.map(|(i, c)| format!("t.{} {} lepis_k.k{i}", quote_ident(&c.name), c.equals))
+		.collect();
+	format!(
+		"exists (select from unnest({}) as lepis_k({}) where {})",
+		arrays.join(", "),
+		names.join(", "),
+		same.join(" and ")
+	)
+}
+
+/// One round of a conversion's capture log, in one transaction: the rows logged so far (up to
+/// `REPLAY_BATCH`), each deleted from its chunk and copied again from the heap, the log rows read
+/// deleted. Returns the rows still logged.
+///
+/// The log and the heap are read at one snapshot. A round that stops part of the way through the log
+/// can still meet a row whose unique value another row gave up further on: it is run again with more
+/// of the log, and with all of it the chunks are exactly the heap at that snapshot.
+async fn replay(cx: &StepCtx, pg: &mut Pg, w: &Work, c: &Catalog) -> Result<u64, OpError> {
+	pg.simple(COPYING).await?;
+	let mut limits = [Some(REPLAY_BATCH), Some(REPLAY_BATCH * 20), None]
+		.into_iter()
+		.peekable();
+	while let Some(limit) = limits.next() {
+		pg.simple("begin isolation level repeatable read").await?;
+		match replay_in(cx, pg, w, c, limit).await {
+			Ok(()) => {
+				pg.simple("commit").await?;
+				break;
+			}
+			Err(e) => {
+				let _ = pg.simple("rollback").await;
+				if limits.peek().is_none() || !(e.is("23505") || e.is("23P01")) {
+					return Err(e);
+				}
+			}
+		}
+	}
+	Ok(pg
+		.value(&format!("select count(*) from {}", cap_log(cx)), &[])
+		.await?
+		.and_then(|v| v.parse().ok())
+		.unwrap_or(0))
+}
+
+/// A round (`replay`) inside the caller's transaction: at most `limit` rows of the log, or all.
 async fn replay_in(
 	cx: &StepCtx,
 	pg: &mut Pg,
 	w: &Work,
 	c: &Catalog,
-	in_tx: bool,
-) -> Result<u64, OpError> {
+	limit: Option<usize>,
+) -> Result<(), OpError> {
 	let ks = &c.keyspaces[&w.keyspace];
 	let log = cap_log(cx);
-	if !in_tx {
-		pg.simple("begin").await?;
+	let rows = pg
+		.simple(&format!(
+			"select id, rel, key, second, pk from {log} order by id limit {}",
+			limit.map_or("all".to_string(), |n| n.to_string())
+		))
+		.await?;
+	let read: Vec<i64> = rows
+		.iter()
+		.filter_map(|r| r.first().cloned().flatten())
+		.filter_map(|v| v.parse().ok())
+		.collect();
+	if read.is_empty() {
+		return Ok(());
 	}
-	let r = async {
-		let rows = pg
-			.simple(&format!(
-				"select id, rel, key, second from {log} order by id limit {REPLAY_BATCH}"
-			))
-			.await?;
-		let Some(max) = rows
-			.last()
-			.and_then(|r| r.first().cloned().flatten())
-			.and_then(|v| v.parse::<i64>().ok())
-		else {
-			return Ok(0u64);
-		};
-		for (i, rel) in w.tables.iter().enumerate() {
-			let name = rel.to_string();
-			let second = w.second_columns.get(i).cloned().flatten();
-			let mut by_chunk: BTreeMap<u32, Vec<(String, String)>> = BTreeMap::new();
-			for r in &rows {
-				if r.get(1).cloned().flatten().as_deref() != Some(name.as_str()) {
-					continue;
-				}
-				let key = r.get(2).cloned().flatten().unwrap_or_default();
-				let two = r.get(3).cloned().flatten().unwrap_or_default();
-				let hash = match &second {
-					Some(_) => ks
-						.hash_pair(&key, &two)
-						.map_err(|e| OpError::new(e.to_string()))?,
-					None => ks
-						.key_type
-						.hash_text_value(&key, ks.seed)
-						.map_err(|e| OpError::new(e.to_string()))?,
-				};
-				let n = crate::chunk::chunk_of(&w.chunks, hash).number;
-				let keys = by_chunk.entry(n).or_default();
-				let k = (key, two);
-				if !keys.contains(&k) {
-					keys.push(k);
-				}
-			}
-			if by_chunk.is_empty() {
+	for (i, rel) in w.tables.iter().enumerate() {
+		let name = rel.to_string();
+		let second = w.second_columns.get(i).cloned().flatten();
+		let pk = primary_key(pg, &w.heap(rel)).await?;
+		let mut by_chunk: BTreeMap<u32, BTreeSet<Vec<String>>> = BTreeMap::new();
+		for r in &rows {
+			if r.get(1).cloned().flatten().as_deref() != Some(name.as_str()) {
 				continue;
 			}
-			let kt = key_type(pg, rel, &w.key_columns[i]).await?;
-			let st = match &second {
-				Some(col) => Some(key_type(pg, rel, col).await?),
-				None => None,
+			let key = r.get(2).cloned().flatten().unwrap_or_default();
+			let two = r.get(3).cloned().flatten().unwrap_or_default();
+			let hash = match &second {
+				Some(_) => ks
+					.hash_pair(&key, &two)
+					.map_err(|e| OpError::new(e.to_string()))?,
+				None => ks
+					.key_type
+					.hash_text_value(&key, ks.seed)
+					.map_err(|e| OpError::new(e.to_string()))?,
 			};
-			let cols = value_columns(pg, rel)
-				.await?
-				.iter()
-				.map(|c| quote_ident(c))
-				.collect::<Vec<_>>()
-				.join(", ");
-			let key = quote_ident(&w.key_columns[i]);
-			let mut sql = String::new();
-			for (n, keys) in by_chunk {
-				let arr = |ty: &str, f: &dyn Fn(&(String, String)) -> &String| {
-					format!(
-						"array[{}]::{ty}[]",
-						keys.iter()
-							.map(|k| quote_literal(f(k)))
-							.collect::<Vec<_>>()
-							.join(", ")
-					)
-				};
-				// The rows of each logged key (each logged pair, with a second key).
-				let which = match (&second, &st) {
-					(Some(col), Some(st)) => format!(
-						"({key}, {}) in (select * from unnest({}, {}))",
-						quote_ident(col),
-						arr(&kt, &|k| &k.0),
-						arr(st, &|k| &k.1)
-					),
-					_ => format!("{key} = any ({})", arr(&kt, &|k| &k.0)),
-				};
-				let ct = qualified(&chunk::chunk_relation(rel, n));
-				sql.push_str(&format!(
-					"delete from {ct} where {which}; \
-					insert into {ct} ({cols}) select {cols} from only {} where {which};\n",
-					qualified(&w.heap(rel))
-				));
-			}
-			pg.simple(&sql).await?;
+			let n = crate::chunk::chunk_of(&w.chunks, hash).number;
+			// The row by its primary key; without one, every row of its distribution key.
+			let names = if pk.is_empty() {
+				match &second {
+					Some(_) => vec![key, two],
+					None => vec![key],
+				}
+			} else {
+				r.get(4)
+					.cloned()
+					.flatten()
+					.and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok())
+					.filter(|v| v.len() == pk.len())
+					.ok_or_else(|| {
+						OpError::new(format!(
+							"{rel}'s primary key changed while the table was copied"
+						))
+					})?
+			};
+			by_chunk.entry(n).or_default().insert(names);
 		}
-		pg.simple(&format!("delete from {log} where id <= {max}"))
-			.await?;
-		let left = pg
-			.value(&format!("select count(*) from {log}"), &[])
+		if by_chunk.is_empty() {
+			continue;
+		}
+		let by = if pk.is_empty() {
+			let mut by = Vec::new();
+			for col in std::iter::once(&w.key_columns[i]).chain(second.iter()) {
+				by.push(KeyColumn {
+					name: col.clone(),
+					ty: key_type(pg, rel, col).await?,
+					equals: "operator(pg_catalog.=)".into(),
+				});
+			}
+			by
+		} else {
+			pk
+		};
+		let cols = value_columns(pg, rel)
 			.await?
-			.and_then(|v| v.parse().ok())
-			.unwrap_or(0);
-		Ok(left)
-	}
-	.await;
-	if !in_tx {
-		match &r {
-			Ok(_) => {
-				pg.simple("commit").await?;
-			}
-			Err(_) => {
-				let _ = pg.simple("rollback").await;
-			}
+			.iter()
+			.map(|c| quote_ident(c))
+			.collect::<Vec<_>>()
+			.join(", ");
+		let mut sql = String::new();
+		for (n, keys) in by_chunk {
+			let which = named_rows(&by, &keys);
+			let ct = qualified(&chunk::chunk_relation(rel, n));
+			sql.push_str(&format!(
+				"delete from {ct} t where {which}; \
+				insert into {ct} ({cols}) select {cols} from only {} t where {which};\n",
+				qualified(&w.heap(rel))
+			));
 		}
+		pg.simple(&sql).await?;
 	}
-	r
+	pg.simple(&forget_sql(&log, &read)).await?;
+	Ok(())
 }
 
 async fn sync(cx: &mut StepCtx, h: &mut Pg, t: &TransferSpec) -> Result<(), OpError> {
@@ -1127,6 +1244,10 @@ async fn try_cutover(
 			"access exclusive",
 		)
 	};
+	if w.local() {
+		let from = Instant::now();
+		while replay(cx, &mut side, &w, &c).await? > REPLAY_SHORT && from.elapsed() < REPLAY_FOR {}
+	}
 	let lock_pid = lock.pid();
 	let canceller = lock.canceller();
 	lock.simple("set statement_timeout = 0; set lock_timeout = 0; begin")
@@ -1328,6 +1449,7 @@ async fn seal_after_crash(cx: &mut StepCtx, h: &mut Pg, t: &TransferSpec) -> Res
 	if let Some(old) = w.split_from {
 		let ct = chunk::chunk_table(&first.table, old);
 		if exists(&mut src, &first.schema, &ct).await? {
+			src.simple(COPYING).await?;
 			src.simple("begin").await?;
 			let r = async {
 				let heaps: Vec<String> = w.tables.iter().map(|r| qualified(&w.heap(r))).collect();
@@ -1336,7 +1458,7 @@ async fn seal_after_crash(cx: &mut StepCtx, h: &mut Pg, t: &TransferSpec) -> Res
 					heaps.join(", ")
 				))
 				.await?;
-				while replay_in(cx, &mut src, &w, &c, true).await? > 0 {}
+				replay_in(cx, &mut src, &w, &c, None).await?;
 				src.simple(&seal_sql(cx.job, cx.n, &w)).await?;
 				Ok::<(), OpError>(())
 			}
@@ -1352,6 +1474,7 @@ async fn seal_after_crash(cx: &mut StepCtx, h: &mut Pg, t: &TransferSpec) -> Res
 			.await?
 			.as_deref() != Some("0");
 		if !shell {
+			src.simple(COPYING).await?;
 			src.simple("begin").await?;
 			let r = async {
 				let heaps: Vec<String> = w.tables.iter().map(qualified).collect();
@@ -1360,7 +1483,7 @@ async fn seal_after_crash(cx: &mut StepCtx, h: &mut Pg, t: &TransferSpec) -> Res
 					heaps.join(", ")
 				))
 				.await?;
-				while replay_in(cx, &mut src, &w, &c, true).await? > 0 {}
+				replay_in(cx, &mut src, &w, &c, None).await?;
 				src.simple(&seal_sql(cx.job, cx.n, &w)).await?;
 				Ok::<(), OpError>(())
 			}
@@ -1715,6 +1838,34 @@ mod tests {
 		ks.chunks = chunk::chunks_for(chunks, &ks).unwrap();
 		c.keyspaces.insert("k".into(), ks);
 		c
+	}
+
+	#[test]
+	fn a_round_names_rows_by_their_whole_key_once_each() {
+		let col = |name: &str, ty: &str| KeyColumn {
+			name: name.into(),
+			ty: ty.into(),
+			equals: "operator(pg_catalog.=)".into(),
+		};
+		let keys = [
+			vec!["1".to_string(), "o'k".to_string()],
+			vec!["1".to_string(), "o'k".to_string()],
+			vec!["2".to_string(), "b".to_string()],
+		];
+		assert_eq!(
+			named_rows(&[col("acct", "bigint"), col("Ref", "text")], &keys.into()),
+			"exists (select from unnest(array['1', '2']::bigint[], array['o''k', 'b']::text[]) as lepis_k(k0, k1) \
+			where t.\"acct\" operator(pg_catalog.=) lepis_k.k0 and t.\"Ref\" operator(pg_catalog.=) lepis_k.k1)"
+		);
+	}
+
+	#[test]
+	fn a_round_forgets_only_the_log_rows_it_read() {
+		// 5 was still open when the round read 4 and 6: it stays for the next one.
+		assert_eq!(
+			forget_sql("lepis_move.cap_j1_s0", &[4, 6]),
+			"delete from lepis_move.cap_j1_s0 where id = any (array[4,6]::bigint[])"
+		);
 	}
 
 	#[test]
