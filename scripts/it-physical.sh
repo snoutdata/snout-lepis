@@ -3,7 +3,7 @@
 # standby of it made with pg_basebackup, then tests/physical.rs moves half a keyspace onto the
 # standby by promoting it, under a write load through Lepis. It runs twice: chunked tables, then heap.
 #
-#   bash scripts/it-physical.sh          postgres:18
+#   bash scripts/it-physical.sh          postgres:19
 #   bash scripts/it-physical.sh 17       postgres:17
 #
 # In SnoutData Cloud the standby is a pod restored from the source's pgBackRest stanza in S3
@@ -13,7 +13,7 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 stack="$(cd "$here/.." && pwd)"
 engine="${STACK_ENGINE:-docker}"
-major="${1:-18}"
+major="${1:-19}"
 # Both kinds of table, each on its own primary and standby: a promotion can happen once.
 if [ -z "${LEPIS_PHYS_MODE:-}" ]; then
 	LEPIS_PHYS_MODE=chunks bash "${BASH_SOURCE[0]}" "$major"

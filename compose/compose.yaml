@@ -1,4 +1,4 @@
-# Lepis over three plain Postgres 18 servers, on one machine: one database whose tables are split
+# Lepis over three plain Postgres 19 servers, on one machine: one database whose tables are split
 # by a shard key across `home`, `node2` and `node3`, with a sample schema already distributed.
 #
 #   printf 'NODE_PASSWORD=%s\nLEPIS_SERVICE_PASSWORD=%s\nAPP_PASSWORD=%s\n' \
@@ -9,7 +9,7 @@
 # `docker compose up` with a sentence. The README beside the binary (../README.md, "Quick start")
 # is the guide.
 #
-# The nodes are stock `postgres:18` with the two settings Lepis's operations need (L1):
+# The nodes are stock `postgres:19` with the two settings Lepis's operations need (L1):
 # `wal_level = logical` (moving a range) and `max_prepared_transactions` (writes across nodes),
 # and SCRAM for every login (Lepis never holds a password; it logs into each node with the key a
 # client's SCRAM proof reveals). Only the router is published, on this machine alone: Postgres
@@ -19,7 +19,7 @@
 name: lepis-example
 
 x-node: &node
-  image: docker.io/library/postgres:18
+  image: docker.io/library/postgres:19
   restart: unless-stopped
   command:
     - postgres
@@ -62,7 +62,7 @@ services:
   # ---- One-shot: roles, the sample schema and data, the catalog, and each node's fences.
   # Runs on every `up` and does nothing once the cluster is distributed.
   setup:
-    image: docker.io/library/postgres:18
+    image: docker.io/library/postgres:19
     restart: "no"
     entrypoint: ["bash", "/setup/distribute.sh"]
     environment:
@@ -120,7 +120,7 @@ services:
   # random tenant; pgbench retries one the router aborts with 40001 at a cutover, as a client
   # should.
   load:
-    image: docker.io/library/postgres:18
+    image: docker.io/library/postgres:19
     profiles: [load]
     restart: "no"
     entrypoint: ["bash", "-c", "exec pgbench -n -c 4 -j 2 --max-tries 20 -T $${1:-60} -f /setup/load.sql -P 10 \"$$URL\"", "load"]

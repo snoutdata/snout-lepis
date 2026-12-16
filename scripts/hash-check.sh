@@ -3,7 +3,7 @@
 # hashint8extended & co. over random values of every key type, and examples/hashcheck.rs
 # recomputes each one with the Rust port. Any difference fails.
 #
-#   bash scripts/hash-check.sh                     1,000,000 values per type on postgres:18
+#   bash scripts/hash-check.sh                     1,000,000 values per type on postgres:19
 #   bash scripts/hash-check.sh 10000000 17         10M per type on postgres:17
 #   bash scripts/hash-check.sh 300 18 --fixture    rewrite tests/fixtures/hash.tsv instead
 #
@@ -16,7 +16,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 stack="$(cd "$here/.." && pwd)"
 engine="${STACK_ENGINE:-docker}"
 n="${1:-1000000}"
-major="${2:-18}"
+major="${2:-19}"
 mode="${3:-check}"
 name="lepis-hashcheck-$$"
 
