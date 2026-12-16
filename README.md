@@ -102,7 +102,7 @@ acknowledged write was counted afterwards.
 
 ## Quick start
 
-`compose/` runs a router in front of three `postgres:18` containers, with a small multi-tenant
+`compose/` runs a router in front of three `postgres:19` containers, with a small multi-tenant
 shop already distributed over them. Docker (or Podman with `podman compose`) is all it needs.
 
 ```sh

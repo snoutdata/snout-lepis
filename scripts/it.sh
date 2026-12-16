@@ -2,10 +2,10 @@
 # The integration tests against a real Postgres, plus the checks only a real libpq can make
 # (protocol 3.2, direct TLS), from psql in the Postgres container.
 #
-#   bash scripts/it.sh          postgres:18
+#   bash scripts/it.sh          postgres:19
 #   bash scripts/it.sh 17       postgres:17
 #
-# Lepis supports Postgres 17 and 18 as nodes (L1); those are the two this runs.
+# Lepis supports Postgres 17, 18 and 19 as nodes (L1); 19 is the default, the others by name.
 #
 # Everything it starts is named for this run (lepis-it-<pid>-*) and removed after, by name, with
 # its anonymous data volumes (`rm -v`): without it every run left five Postgres volumes behind.
@@ -13,7 +13,7 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 stack="$(cd "$here/.." && pwd)"
 engine="${STACK_ENGINE:-docker}"
-major="${1:-18}"
+major="${1:-19}"
 if [ "$major" -lt 17 ]; then
 	echo "Lepis needs Postgres 17 or later on every node (L1); asked for $major" >&2
 	exit 2

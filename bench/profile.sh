@@ -35,7 +35,7 @@ bin="$("$engine" volume inspect snout-stack-target --format '{{.Mountpoint}}')/r
 
 "$engine" run -d --name "$pg" --network host -e POSTGRES_PASSWORD=x \
 	-e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 -e POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 \
-	docker.io/library/postgres:18 -c port=$pgport -c max_connections=300 -c shared_buffers=256MB >/dev/null
+	docker.io/library/postgres:19 -c port=$pgport -c max_connections=300 -c shared_buffers=256MB >/dev/null
 for _ in 1 2; do
 	until "$engine" exec "$pg" psql -p $pgport -U postgres -Atc 'select 1' >/dev/null 2>&1; do sleep 1; done
 	sleep 2
@@ -58,7 +58,7 @@ db=bench
 [ "$mode" = passthrough ] && db=benchpt
 args="-S -M prepared"
 [ "$workload" = tpcb ] && args="-M prepared"
-"$engine" run -d --name "$run-client" --network host --entrypoint sleep docker.io/library/postgres:18 infinity >/dev/null
+"$engine" run -d --name "$run-client" --network host --entrypoint sleep docker.io/library/postgres:19 infinity >/dev/null
 "$engine" exec -e PGPASSWORD=bench-pw "$run-client" pgbench -h 127.0.0.1 -p $lport -U bench -n \
 	-T $((seconds + 6)) -c "$clients" -j 4 $args "$db" >"$here/prof-pgbench.txt" 2>&1 &
 bench=$!

@@ -2,7 +2,7 @@
 # Proof: chunk tables under an inheritance shell, on two stock Postgres
 # nodes in containers. Decides whether the design holds; each check fails the run.
 #
-#   bash scripts/chunk-proof.sh        postgres:18 (STACK_ENGINE=podman for podman)
+#   bash scripts/chunk-proof.sh        postgres:19 (STACK_ENGINE=podman for podman)
 #
 # 1. local.sql: the shell's node-local semantics (reads, refused INSERTs, UPDATE/DELETE/RETURNING
 #    through it, fences, FKs, triggers, views, DDL recursion).
@@ -14,7 +14,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/chunk-proof"
 engine="${STACK_ENGINE:-docker}"
-major="${1:-18}"
+major="${1:-19}"
 run="lepis-chunk-$$"
 a="$run-a"
 b="$run-b"
