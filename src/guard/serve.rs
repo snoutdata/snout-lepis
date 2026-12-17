@@ -6,7 +6,7 @@
 //! | `GET /v1/health` | anyone | `{"ok": true, "features": [...], "build": "0.1.x"}`: `request` (changes asked of a pair) and `move` (`freeze`, `adopt`, `moved`, `thaw`), and its build (`guard::BUILD`); a witness from before them says none of them |
 //! | `POST /v1/clusters/<id>/call` | the cluster's guards (its token) | a `Call` in, an `Answer` out |
 //! | `PUT /v1/clusters/<id>` | the operator | `{"primary", "standby", "lease_ms", "token"}`: a new cluster at epoch 1; 409 if it exists |
-//! | `GET /v1/clusters/<id>` | the operator | its state and `lease_left_ms` |
+//! | `GET /v1/clusters/<id>` | the operator, the cluster's own hosts (its token) | its state and `lease_left_ms` |
 //! | `POST /v1/clusters/<id>/standby` | the operator | `{"standby": name or null}`: a rebuilt or new standby; `eligible` goes false |
 //! | `POST /v1/clusters/<id>/accept-loss` | the operator | the next grant may skip `eligible` (the standby may lack acknowledged commits) |
 //! | `POST /v1/clusters/<id>/request` | the operator | `{"id", "kind": "handover" or "replace", "to"}`: a change the primary's guard carries out; 409 with the reason when it cannot be asked |
@@ -51,7 +51,7 @@ const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONNECTIONS: usize = 32;
 /// What this witness takes beyond the leases and grants every witness does: a host keeping pairs on
 /// it asks for nothing a witness does not say here (a witness from before them says none).
-pub const FEATURES: [&str; 2] = ["request", "move"];
+pub const FEATURES: [&str; 3] = ["request", "move", "state"];
 
 pub struct WitnessConfig {
 	pub addr: String,
@@ -234,7 +234,13 @@ impl Witness {
 			}
 			return (200, answer.to_json());
 		}
-		if !constant_time_eq(presented.as_bytes(), self.operator_token.as_bytes()) {
+		// Who holds the pair, for its own hosts' agents: a fenced old primary rejoins on this word
+		// (`state` in FEATURES), never on its own settings. Read only, and no secret in it.
+		let own = (method, verb) == ("GET", "")
+			&& clusters.get(id).is_some_and(|e| {
+				constant_time_eq(sha256_hex(presented).as_bytes(), e.token_sha256.as_bytes())
+			});
+		if !own && !constant_time_eq(presented.as_bytes(), self.operator_token.as_bytes()) {
 			return error(401, "send Authorization: Bearer <LEPIS_WITNESS_TOKEN>");
 		}
 		match (method, verb) {
@@ -432,6 +438,7 @@ fn adopted(v: &Value, primary: &str, standby: Option<&str>, lease_ms: u64) -> Op
 		.get("accept_loss")
 		.and_then(Value::as_bool)
 		.unwrap_or(false);
+	c.lossy = v.get("lossy").and_then(Value::as_bool).unwrap_or(false);
 	if c.eligible && standby.is_none() {
 		return None;
 	}
@@ -608,13 +615,8 @@ mod tests {
 		);
 		assert_eq!(wrong.0, 401);
 		assert_eq!(
-			w.handle(
-				"GET",
-				"/v1/clusters/cp",
-				Some(&format!("Bearer {TOKEN}")),
-				b""
-			)
-			.0,
+			w.handle("GET", "/v1/clusters/cp", Some("Bearer nope"), b"")
+				.0,
 			401
 		);
 		assert_eq!(
@@ -629,6 +631,31 @@ mod tests {
 		);
 		assert_eq!(call(&w, ask).1["answer"], "held");
 		std::fs::remove_dir_all(&d).unwrap();
+	}
+
+	#[test]
+	fn a_pairs_own_hosts_read_its_state_with_its_token_and_change_nothing() {
+		let w = Witness::open(&dir("own"), OP).unwrap();
+		create(&w);
+		let own = format!("Bearer {TOKEN}");
+		let (status, state) = w.handle("GET", "/v1/clusters/cp", Some(&own), b"");
+		assert_eq!(
+			(status, &state["epoch"], &state["lossy"]),
+			(200, &json!(1), &json!(false))
+		);
+		// Reading only, its own cluster only.
+		for (method, path) in [
+			("POST", "/v1/clusters/cp/accept-loss"),
+			("POST", "/v1/clusters/cp/freeze"),
+			("PUT", "/v1/clusters/cp"),
+			("GET", "/v1/clusters/other"),
+		] {
+			assert_eq!(
+				w.handle(method, path, Some(&own), b"").0,
+				401,
+				"{method} {path}"
+			);
+		}
 	}
 
 	#[test]
@@ -754,7 +781,7 @@ mod tests {
 			"freeze first"
 		);
 		let (_, health) = from.handle("GET", "/v1/health", None, b"");
-		assert_eq!(health["features"], json!(["request", "move"]));
+		assert_eq!(health["features"], json!(FEATURES));
 		assert_eq!(health["build"], json!(crate::guard::BUILD));
 		// A move given up before the pair was taken over elsewhere: thawed, nothing else changed.
 		from.handle("POST", "/v1/clusters/cp/freeze", Some(&auth), b"");

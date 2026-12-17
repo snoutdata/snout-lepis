@@ -53,6 +53,10 @@ pub struct Cluster {
 	/// witness from before replacements, which could not tell, refuses to start on the file.
 	/// Persisted.
 	pub replaced: bool,
+	/// The last grant was made on `accept_loss`, the standby not vouched for: the old primary may
+	/// hold commits the new one lacks, so it never rejoins by itself (a person looks at it first).
+	/// Persisted; cleared by the next change of primary or of standby.
+	pub lossy: bool,
 }
 
 /// What may be asked of a pair, by the control plane through the witness's operator.
@@ -172,6 +176,7 @@ impl Cluster {
 			request_at: now,
 			adopted: false,
 			replaced: false,
+			lossy: false,
 		}
 	}
 
@@ -201,6 +206,7 @@ impl Cluster {
 			request_at: 0,
 			adopted: true,
 			replaced: frozen.replaced,
+			lossy: frozen.lossy,
 		}
 	}
 
@@ -460,6 +466,7 @@ impl Cluster {
 				let old = std::mem::replace(&mut self.primary, copy.clone());
 				self.epoch += 1;
 				self.standby = Some(old);
+				self.lossy = !self.eligible;
 				self.eligible = false;
 				self.accept_loss = false;
 				self.replaced = false;
@@ -505,6 +512,7 @@ impl Cluster {
 						let old = std::mem::replace(&mut self.primary, r.to);
 						self.epoch += 1;
 						self.standby = Some(old);
+						self.lossy = false;
 						self.eligible = false;
 						self.accept_loss = false;
 						self.replaced = false;
@@ -522,6 +530,7 @@ impl Cluster {
 						self.standby = Some(r.to);
 						self.eligible = true;
 						self.replaced = true;
+						self.lossy = false;
 						self.lease_until = now + self.lease_ms;
 						(self.lease(), true)
 					}
@@ -577,6 +586,7 @@ impl Cluster {
 				Some(Moving::Moved(to)) => json!({"moved": to}),
 			},
 			"replaced": self.replaced,
+			"lossy": self.lossy,
 		});
 		v[lease_key] = json!(self.lease_ms);
 		v
@@ -620,6 +630,7 @@ impl Cluster {
 				request_at: 0,
 				adopted: false,
 				replaced: v.get("replaced").and_then(Value::as_bool).unwrap_or(false),
+				lossy: v.get("lossy").and_then(Value::as_bool).unwrap_or(false),
 			}
 			.restored(now),
 		)
@@ -975,6 +986,29 @@ mod tests {
 			Answer::Granted { epoch: 2 }
 		);
 		assert!(!c.accept_loss);
+	}
+
+	#[test]
+	fn a_grant_on_an_accepted_loss_is_remembered_until_the_next_change() {
+		let mut c = cluster();
+		c.accept_loss = true;
+		let later = c.lease_until + c.lease_ms;
+		assert!(matches!(
+			c.handle(&ask(1, 60_000), later).0,
+			Answer::Granted { epoch: 2 }
+		));
+		assert!(c.lossy, "the standby was not vouched for");
+		let back = Cluster::from_json(&c.to_json(), later).expect("read back");
+		assert!(back.lossy, "kept across a restart");
+
+		let mut whole = cluster();
+		eligible(&mut whole, 0);
+		let later = whole.lease_until + whole.lease_ms;
+		assert!(matches!(
+			whole.handle(&ask(1, 60_000), later).0,
+			Answer::Granted { .. }
+		));
+		assert!(!whole.lossy, "vouched for: nothing was lost");
 	}
 
 	#[test]

@@ -26,7 +26,9 @@
 //! `_SSLMODE` and `_CA`), the cluster and its token (`LEPIS_GUARD_CLUSTER`, `LEPIS_GUARD_TOKEN`),
 //! this copy's name and its peer's (`LEPIS_GUARD_COPY`, `LEPIS_GUARD_PEER`: each copy's
 //! `application_name` when it streams as the standby), the local Postgres (`LEPIS_GUARD_PG`,
-//! `_PG_SSLMODE`, `_PG_CA`, `_PG_USER`, `_PG_PASSWORD`, `_PG_DATABASE`), the epoch's state file
+//! `_PG_SSLMODE`, `_PG_CA`, `_PG_USER`, `_PG_PASSWORD`, `_PG_DATABASE`), the keepers a commit waits
+//! for while the standby is gone (`LEPIS_GUARD_KEEPERS`, names in order; `_KEEPER_GRACE_MS`, how long
+//! one that stopped streaming is still waited for), the epoch's state file
 //! (`LEPIS_GUARD_STATE`), an optional status file (`LEPIS_GUARD_STATUS`), the lease and the tick
 //! (`LEPIS_GUARD_LEASE_MS`, the witness's; `LEPIS_GUARD_TICK_MS`), and three hooks run with
 //! `sh -c` (`LEPIS_GUARD_ON_PROMOTE`, `_ON_FENCE`, `_ON_DEMOTED`; `LEPIS_GUARD_EVENT`,
@@ -68,6 +70,13 @@ pub struct GuardConfig {
 	pub pg_database: String,
 	pub state_file: PathBuf,
 	pub status_file: Option<PathBuf>,
+	/// Copies of every write other than the standby (a keeper, each by its `application_name`), in
+	/// order: while the standby is gone, a commit waits for the first that streams, so one server lost
+	/// never leaves an acknowledged commit on one disk alone. None of them is ever promoted, so none
+	/// is vouched for at the witness, and `decide` reads one named as nobody named (`SyncNames::Off`).
+	pub keepers: Vec<String>,
+	/// How long a keeper that was streaming is waited for once it stops, before commits go on without.
+	pub keeper_grace_ms: u64,
 	pub lease_ms: u64,
 	pub tick_ms: u64,
 	pub on_promote: Option<String>,
@@ -143,6 +152,22 @@ impl GuardConfig {
 				"LEPIS_GUARD_COPY and LEPIS_GUARD_PEER must differ, and neither may be {FENCED_NAME}"
 			));
 		}
+		let keepers: Vec<String> = get("LEPIS_GUARD_KEEPERS")
+			.unwrap_or_default()
+			.split(',')
+			.map(|k| k.trim().to_string())
+			.filter(|k| !k.is_empty())
+			.collect();
+		for (i, k) in keepers.iter().enumerate() {
+			let name = k.len() <= 63
+				&& k.bytes()
+					.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+			if !name || *k == copy || *k == peer || *k == FENCED_NAME || keepers[..i].contains(k) {
+				return Err(format!(
+					"LEPIS_GUARD_KEEPERS: {k:?} (names of lowercase letters, digits and -, each once, neither copy of the pair)"
+				));
+			}
+		}
 		Ok(GuardConfig {
 			witness: address(&get, "LEPIS_GUARD_WITNESS", None, 7445)?,
 			cluster: need("LEPIS_GUARD_CLUSTER")?,
@@ -155,6 +180,8 @@ impl GuardConfig {
 			pg_database: get("LEPIS_GUARD_PG_DATABASE").unwrap_or_else(|| "postgres".into()),
 			state_file: PathBuf::from(need("LEPIS_GUARD_STATE")?),
 			status_file: get("LEPIS_GUARD_STATUS").map(PathBuf::from),
+			keepers,
+			keeper_grace_ms: ms("LEPIS_GUARD_KEEPER_GRACE_MS", lease_ms)?,
 			lease_ms,
 			tick_ms,
 			on_promote: get("LEPIS_GUARD_ON_PROMOTE"),
@@ -207,9 +234,12 @@ pub fn both_names(value: &str) -> Option<(String, String)> {
 /// The value read back, in `decide`'s terms. `None`: not a value this guard writes (someone else
 /// set it), which `facts` reads as the standby alone and gone, so `decide` clears `eligible` at the
 /// witness before commits can go on without it.
-pub fn names_of(value: &str, peer: &str) -> Option<SyncNames> {
+///
+/// One of `keepers` alone is `Off`: commits wait for a copy that can never be promoted, so for the
+/// pair (who may take over, and whether the standby is vouched for) it is as if they waited for nobody.
+pub fn names_of(value: &str, peer: &str, keepers: &[String]) -> Option<SyncNames> {
 	let v = value.trim();
-	if v.is_empty() {
+	if v.is_empty() || keepers.iter().any(|k| k != peer && v == quoted(k)) {
 		Some(SyncNames::Off)
 	} else if v == FENCED_NAME || v == quoted(FENCED_NAME) {
 		Some(SyncNames::Fenced)
@@ -220,6 +250,32 @@ pub fn names_of(value: &str, peer: &str) -> Option<SyncNames> {
 	} else {
 		None
 	}
+}
+
+/// Whom commits wait for while the standby is gone: the keeper named now while it streams or stopped
+/// less than `grace_ms` ago, else the first that streams, else nobody. `streaming` is each keeper
+/// that streams now, `last` when each was last seen to. Staying with the one named avoids a change
+/// of setting each time another keeper comes and goes.
+pub fn keeper_name(
+	keepers: &[String],
+	current: &str,
+	streaming: &[String],
+	last: &HashMap<String, u64>,
+	now: u64,
+	grace_ms: u64,
+) -> Option<String> {
+	let held = |k: &&String| {
+		streaming.contains(*k)
+			|| last
+				.get(*k)
+				.is_some_and(|t| now.saturating_sub(*t) < grace_ms)
+	};
+	keepers
+		.iter()
+		.find(|k| current.trim() == quoted(k))
+		.filter(held)
+		.or_else(|| keepers.iter().find(|k| streaming.contains(*k)))
+		.cloned()
 }
 
 /// The replication timeouts the reading above relies on, as `ALTER SYSTEM` statements: written on
@@ -749,6 +805,10 @@ fn status_json(g: &Guard, pg: &Postgres, now: u64) -> Value {
 		"cluster": g.cfg.cluster,
 		"role": role,
 		"synchronous": names,
+		// While the standby is gone: the keeper a commit waits for, if one streams.
+		"keeper": matches!(pg, Postgres::Primary { names: SyncNames::Off, .. })
+			.then(|| g.cfg.keepers.iter().find(|k| g.sync_value.trim() == quoted(k)))
+			.flatten(),
 		"standby_up": standby,
 		"archive": archive,
 		"epoch": g.mem.epoch,
@@ -811,6 +871,9 @@ struct Guard {
 	witness_tls: Option<Arc<rustls::ClientConfig>>,
 	/// Each standby's `reply_time` as last read, and when this guard first saw that value.
 	replies: HashMap<String, (String, u64)>,
+	/// `synchronous_standby_names` as last read or written, and when each keeper last streamed.
+	sync_value: String,
+	keepers_seen: HashMap<String, u64>,
 	/// Since when the standby has heard nothing (its stream gone), on this guard's clock.
 	stream_gone_since: Option<u64>,
 	/// Standby: when the last message from the primary arrived, as last read while it streamed.
@@ -973,7 +1036,8 @@ impl Guard {
 		}
 		let value = row[1].clone().unwrap_or_default();
 		let peer = self.peer();
-		let names = names_of(&value, &peer);
+		let names = names_of(&value, &peer, &self.cfg.keepers);
+		self.sync_value = value.clone();
 		if names.is_none() {
 			self.trouble(format!(
 				"synchronous_standby_names is {value:?}, which this guard did not set; read as the standby alone and gone"
@@ -1172,6 +1236,59 @@ impl Guard {
 
 	/// Nothing commits (a name no standby has), new transactions read-only, every client session
 	/// ended: a backend waiting on its standby is told nothing, so no promise is lost.
+	/// The keeper a commit waits for while the standby is gone (`keeper_name`), or nobody.
+	async fn keeper(&mut self) -> Result<Option<String>, String> {
+		if self.cfg.keepers.is_empty() {
+			return Ok(None);
+		}
+		let now = self.now();
+		let streaming: Vec<String> = self
+			.rows(
+				"SELECT DISTINCT application_name FROM pg_stat_replication WHERE state = 'streaming'",
+				&[],
+			)
+			.await?
+			.into_iter()
+			.filter_map(|r| r[0].clone())
+			.filter(|name| self.cfg.keepers.contains(name))
+			.collect();
+		for name in &streaming {
+			self.keepers_seen.insert(name.clone(), now);
+		}
+		Ok(keeper_name(
+			&self.cfg.keepers,
+			&self.sync_value,
+			&streaming,
+			&self.keepers_seen,
+			now,
+			self.cfg.keeper_grace_ms,
+		))
+	}
+
+	/// Each tick of a primary whose standby is gone: a keeper that came back is waited for, and one
+	/// gone past its grace is not. The setting is read in this tick, so it is written only to change it.
+	async fn keep_keeper(&mut self) -> Result<(), String> {
+		if self.cfg.keepers.is_empty() {
+			return Ok(());
+		}
+		let keeper = self.keeper().await?;
+		let value = keeper.as_deref().map(quoted).unwrap_or_default();
+		if value == self.sync_value.trim() {
+			return Ok(());
+		}
+		self.names_generation += 1;
+		self.set(&[("synchronous_standby_names", Some(value.clone()))])
+			.await?;
+		self.sync_value = value;
+		match &keeper {
+			Some(name) => {
+				tracing::info!(%name, "the standby is gone: commits wait for this keeper")
+			}
+			None => tracing::warn!("no keeper streams: commits are kept by this copy alone"),
+		}
+		Ok(())
+	}
+
 	async fn fence(&mut self) -> Result<(), String> {
 		self.names_generation += 1;
 		self.set(&[
@@ -1307,10 +1424,14 @@ impl Guard {
 			}
 			Action::GoAsync => {
 				self.names_generation += 1;
-				self.set(&[("synchronous_standby_names", Some(String::new()))])
+				let keeper = self.keeper().await?;
+				let value = keeper.as_deref().map(quoted).unwrap_or_default();
+				self.set(&[("synchronous_standby_names", Some(value.clone()))])
 					.await?;
+				self.sync_value = value;
 				tracing::warn!(
-					"the standby is gone and the witness agrees: commits go on without it"
+					?keeper,
+					"the standby is gone and the witness agrees: commits go on without it, waiting for the keeper named, if any"
 				);
 			}
 			Action::GoSync => {
@@ -1688,7 +1809,24 @@ impl Guard {
 		let mut failed = false;
 		self.witness_silent = false;
 		let granted_before = self.mem.granted;
-		for action in in_tick_order(decide(now, self.lease_ms, pg, &self.mem)) {
+		let actions = in_tick_order(decide(now, self.lease_ms, pg, &self.mem));
+		// Commits wait for nobody and this tick changes nothing of that: the keepers' turn.
+		let alone = matches!(
+			pg,
+			Postgres::Primary {
+				names: SyncNames::Off,
+				..
+			}
+		) && !actions.iter().any(|a| {
+			matches!(
+				a,
+				Action::GoSync | Action::Fence | Action::HandoverFence | Action::GoBoth
+			)
+		});
+		if alone && let Err(m) = self.keep_keeper().await {
+			self.trouble(format!("the keepers: {m}"));
+		}
+		for action in actions {
 			if self.witness_silent && calls_witness(action) {
 				continue;
 			}
@@ -1754,6 +1892,8 @@ pub async fn run_guard(cfg: GuardConfig) -> Result<(), String> {
 		witness,
 		pg: None,
 		replies: HashMap::new(),
+		sync_value: String::new(),
+		keepers_seen: HashMap::new(),
 		stream_gone_since: None,
 		last_receipt_at: None,
 		witness_silent: false,
@@ -1832,23 +1972,102 @@ mod tests {
 	}
 
 	#[test]
+	fn a_keeper_named_alone_is_nobody_for_the_pair_and_is_chosen_while_it_streams() {
+		let keepers = vec!["sd-k1".to_string(), "sd-k2".to_string()];
+		assert_eq!(names_of("\"sd-k1\"", "b", &keepers), Some(SyncNames::Off));
+		assert_eq!(names_of("\"sd-k3\"", "b", &keepers), None);
+		// The standby's own name is the standby's, whatever the list says.
+		assert_eq!(
+			names_of("\"b\"", "b", &["b".to_string()]),
+			Some(SyncNames::Standby)
+		);
+
+		let seen = HashMap::from([("sd-k1".to_string(), 1_000), ("sd-k2".to_string(), 1_000)]);
+		let both = keepers.clone();
+		let pick = |current: &str, streaming: &[String], now: u64| {
+			keeper_name(&keepers, current, streaming, &seen, now, 10_000)
+		};
+		assert_eq!(
+			pick("", &both, 2_000).as_deref(),
+			Some("sd-k1"),
+			"the first that streams"
+		);
+		assert_eq!(
+			pick("\"sd-k2\"", &both, 2_000).as_deref(),
+			Some("sd-k2"),
+			"the one named is kept while it streams"
+		);
+		assert_eq!(
+			pick("\"sd-k1\"", &[], 5_000).as_deref(),
+			Some("sd-k1"),
+			"gone, within its grace"
+		);
+		assert_eq!(
+			pick("\"sd-k1\"", &[], 11_000),
+			None,
+			"gone past its grace, no other"
+		);
+		assert_eq!(
+			pick("\"sd-k1\"", &both[1..], 11_000).as_deref(),
+			Some("sd-k2"),
+			"gone past its grace, another streams"
+		);
+		assert_eq!(pick("", &[], 2_000), None, "none streams");
+	}
+
+	#[test]
+	fn keepers_are_read_from_the_environment_and_never_name_the_pair() {
+		let base = [
+			("LEPIS_GUARD_WITNESS", "w:7445"),
+			("LEPIS_GUARD_CLUSTER", "cp"),
+			("LEPIS_GUARD_TOKEN", "t"),
+			("LEPIS_GUARD_COPY", "a"),
+			("LEPIS_GUARD_PEER", "b"),
+			("LEPIS_GUARD_PG_PASSWORD", "p"),
+			("LEPIS_GUARD_STATE", "/tmp/s"),
+		];
+		let with = |keepers: &str| {
+			let mut map = env(&base);
+			map.insert("LEPIS_GUARD_KEEPERS".into(), keepers.into());
+			GuardConfig::from_map(&map)
+		};
+		let none = GuardConfig::from_map(&env(&base)).expect("no keepers is a guard as before");
+		assert!(none.keepers.is_empty());
+		let two = with("sd-k1, sd-k2").expect("two keepers");
+		assert_eq!(two.keepers, ["sd-k1", "sd-k2"]);
+		assert_eq!(two.keeper_grace_ms, two.lease_ms);
+		for bad in ["b", "a,sd-k1", "sd-k1,sd-k1", "lepis_fenced", "K1", "k'1"] {
+			assert!(with(bad).is_err(), "{bad}");
+		}
+	}
+
+	#[test]
 	fn names_read_back_as_this_guard_writes_them_and_anything_else_is_unknown() {
 		assert_eq!(quoted("toronto"), "\"toronto\"");
 		assert_eq!(quoted("a\"b"), "\"a\"\"b\"");
-		assert_eq!(names_of("", "toronto"), Some(SyncNames::Off));
-		assert_eq!(names_of("lepis_fenced", "toronto"), Some(SyncNames::Fenced));
-		assert_eq!(names_of("\"toronto\"", "toronto"), Some(SyncNames::Standby));
-		assert_eq!(names_of("toronto", "toronto"), Some(SyncNames::Standby));
+		assert_eq!(names_of("", "toronto", &[]), Some(SyncNames::Off));
+		assert_eq!(
+			names_of("lepis_fenced", "toronto", &[]),
+			Some(SyncNames::Fenced)
+		);
+		assert_eq!(
+			names_of("\"toronto\"", "toronto", &[]),
+			Some(SyncNames::Standby)
+		);
+		assert_eq!(
+			names_of("toronto", "toronto", &[]),
+			Some(SyncNames::Standby)
+		);
 		// A keeper could stand in for the standby: never read as the standby alone.
-		assert_eq!(names_of("FIRST 1 (toronto, keeper)", "toronto"), None);
-		assert_eq!(names_of("*", "toronto"), None);
+		assert_eq!(names_of("FIRST 1 (toronto, keeper)", "toronto", &[]), None);
+		assert_eq!(names_of("*", "toronto", &[]), None);
 		// A replacement's two, read back whichever of them the witness holds the standby.
 		let two = both("toronto", "sd-new");
 		assert_eq!(two, "FIRST 2 (\"toronto\", \"sd-new\")");
 		assert_eq!(both_names(&two), Some(("toronto".into(), "sd-new".into())));
-		assert_eq!(names_of(&two, "toronto"), Some(SyncNames::Both));
-		assert_eq!(names_of(&two, "sd-new"), Some(SyncNames::Both));
-		assert_eq!(names_of(&two, "keeper"), None);
+		assert_eq!(names_of(&two, "toronto", &[]), Some(SyncNames::Both));
+		assert_eq!(names_of(&two, "sd-new", &[]), Some(SyncNames::Both));
+		assert_eq!(names_of(&two, "keeper", &[]), None);
 		assert_eq!(
 			both_names(&both("a\"b", "c")),
 			Some(("a\"b".into(), "c".into()))
@@ -2201,6 +2420,8 @@ mod tests {
 			pg: None,
 			witness_tls: None,
 			replies: HashMap::new(),
+			sync_value: String::new(),
+			keepers_seen: HashMap::new(),
 			stream_gone_since: None,
 			last_receipt_at: None,
 			witness_silent: false,
