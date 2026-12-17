@@ -163,23 +163,35 @@ async fn service_conn_to(app: &App, node: &crate::config::NodeAddress) -> Result
 	.map_err(|e| format!("service login to {node}: {e}"))
 }
 
-/// Whether `node` takes writes now: out of recovery, and not `default_transaction_read_only`
-/// (which a guard's fence turns on). What `follow.rs` asks each home of a set of copies.
-pub(crate) async fn takes_writes(
-	app: &App,
-	node: &crate::config::NodeAddress,
-) -> Result<bool, String> {
+/// What a copy of the home says of writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Says {
+	/// It takes them.
+	Writes,
+	/// It is not the primary, or is one no longer: in recovery, or fenced by its guard (L21).
+	Aside,
+	/// The primary, read-only for a reason of its own: no other copy will take its writes.
+	ReadOnly,
+}
+
+/// What `node` says now: what `follow.rs` asks each home of a set of copies, and a home's own router
+/// of its one.
+pub(crate) async fn says(app: &App, node: &crate::config::NodeAddress) -> Result<Says, String> {
 	let mut b = service_conn_to(app, node).await?;
 	let rows = one(
 		&mut b,
-		"select pg_is_in_recovery()::text, current_setting('default_transaction_read_only')",
+		"select pg_is_in_recovery() or current_setting('synchronous_standby_names') = 'lepis_fenced', \
+		 current_setting('default_transaction_read_only')",
 	)
 	.await?;
 	let _ = b.get_mut().shutdown().await;
-	Ok(matches!(
-		rows.first().map(|r| (r.first().cloned().flatten(), r.get(1).cloned().flatten())),
-		Some((Some(recovery), Some(read_only))) if recovery == "false" && read_only == "off"
-	))
+	let row = rows.first().ok_or("no row")?;
+	let value = |i: usize| row.get(i).cloned().flatten();
+	Ok(match (value(0).as_deref(), value(1).as_deref()) {
+		(Some("f"), Some("off")) => Says::Writes,
+		(Some("f"), _) => Says::ReadOnly,
+		_ => Says::Aside,
+	})
 }
 
 /// One simple-protocol statement and its rows as text. Notifications that arrive meanwhile are
@@ -279,9 +291,12 @@ pub async fn load(app: &Arc<App>) -> Result<(), String> {
 pub async fn watch(app: Arc<App>) {
 	let id = crate::ops::engine::runner_id();
 	loop {
+		crate::follow::look(&app).await;
 		if let Err(e) = watch_once(&app, &id).await {
 			tracing::warn!("catalog watch: {e}; reconnecting");
 		}
+		// A fence ends this connection before it ends anything else here.
+		crate::follow::look(&app).await;
 		tokio::time::sleep(RETRY).await;
 	}
 }
@@ -292,6 +307,10 @@ async fn watch_once(app: &Arc<App>, id: &str) -> Result<(), String> {
 	let mut last_read = tokio::time::Instant::now();
 	let mut notified = true;
 	loop {
+		// Out of the fence again (a switch given up), with this connection kept.
+		if crate::follow::aside(app) {
+			crate::follow::look(app).await;
+		}
 		if !notified && last_read.elapsed() < POLL {
 			let epoch = app.catalog().map_or(0, |c| c.epoch);
 			notified = answered("the heartbeat", heartbeat(app, &mut b, id, epoch)).await?

@@ -361,6 +361,27 @@ macro_rules! archive_command_sql {
 	};
 }
 
+/// When a fence ends the sessions, each counted from the one before: at once, then for the logins that
+/// were halfway.
+const FENCE_ENDS: [Duration; 4] = [
+	Duration::ZERO,
+	Duration::from_millis(20),
+	Duration::from_millis(50),
+	Duration::from_millis(100),
+];
+
+/// When the stream to the new primary is ended after a handover, each counted from the one before.
+const HANDED_OVER_ENDS: [Duration; 3] = [
+	Duration::ZERO,
+	Duration::from_millis(150),
+	Duration::from_millis(150),
+];
+
+/// `wal_retrieve_retry_interval` while a copy is promoted. Ending recovery goes through its sources
+/// once more and sleeps that long between two rounds, the stock 5 s, whatever it is asked meanwhile:
+/// 5.0 s of an 11.9 s switch (the local rig, 2026-12-17).
+const PROMOTE_RETRY: &str = "100ms";
+
 /// The guard a fenced primary's `archive_command` carries, before the command it had: the shell
 /// archives a file only when its name sorts before the segment holding the standby's last flush.
 /// Every segment before that one the standby has whole, so nothing past the fork reaches the
@@ -1296,11 +1317,30 @@ impl Guard {
 			("default_transaction_read_only", Some("on".into())),
 		])
 		.await?;
-		self.run_sql(
-			"SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
-			 WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()",
+		// More than once: a login begun before the settings reached every process is not in the first
+		// look, and would stay on a copy that only refuses its writes.
+		for wait in FENCE_ENDS {
+			tokio::time::sleep(wait).await;
+			self.run_sql(
+				"SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+				 WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()",
+			)
+			.await?;
+		}
+		Ok(())
+	}
+
+	/// Ends the stream of the standby reading from this demoted copy.
+	async fn end_streams(&mut self) -> Result<(), String> {
+		let peer = self.peer();
+		self.rows(
+			"SELECT count(pg_terminate_backend(pid))::text FROM pg_stat_replication \
+			 WHERE application_name = $1",
+			&[&peer],
 		)
-		.await
+		.await?;
+		tracing::info!(%peer, "ended the stream of the standby reading from this demoted copy");
+		Ok(())
 	}
 
 	async fn set(&mut self, settings: &[(&str, Option<String>)]) -> Result<(), String> {
@@ -1345,7 +1385,7 @@ impl Guard {
 		Ok((row[0].clone().unwrap_or_default(), row[1].clone()))
 	}
 
-	/// `restore_command` back as it was, wherever a promotion's guard is left on it (a promotion
+	/// `restore_command` and the retry interval back as they were, wherever a promotion's are left (a promotion
 	/// that ended, or a guard that stopped in the middle of one). Best effort: a failure is logged,
 	/// and the guard only refuses archive reads, never a write.
 	async fn restore_plain(&mut self) {
@@ -1362,6 +1402,14 @@ impl Guard {
 			}
 			Ok(_) => {}
 			Err(m) => self.trouble(format!("restore_command could not be read: {m}")),
+		}
+		let retry = self
+			.rows("SELECT current_setting('wal_retrieve_retry_interval')", &[])
+			.await;
+		if matches!(&retry, Ok(r) if r.first().and_then(|r| r[0].as_deref()) == Some(PROMOTE_RETRY))
+			&& let Err(m) = self.set(&[("wal_retrieve_retry_interval", None)]).await
+		{
+			self.trouble(format!("wal_retrieve_retry_interval could not be put back: {m}"));
 		}
 	}
 
@@ -1503,6 +1551,15 @@ impl Guard {
 				match answer {
 					Some(Answer::Demoted { .. }) => {
 						tracing::warn!(%id, "handed over: the standby is the primary now");
+						// Its stream ends now and not a tick later, so it asks and is granted at its next
+						// look. Twice: its receiver dials again at once the first time, and only after
+						// `wal_retrieve_retry_interval` the second.
+						for wait in HANDED_OVER_ENDS {
+							tokio::time::sleep(wait).await;
+							if let Err(m) = self.end_streams().await {
+								self.trouble(format!("the stream after the handover: {m}"));
+							}
+						}
 					}
 					// Refused: never taken, and a late copy of the call would be refused too.
 					Some(Answer::Refused { .. }) => self.mem.change = None,
@@ -1581,16 +1638,7 @@ impl Guard {
 				self.mem.change = None;
 				self.settle_sent();
 			}
-			Action::EndStreams => {
-				let peer = self.peer();
-				self.rows(
-					"SELECT count(pg_terminate_backend(pid))::text FROM pg_stat_replication \
-					 WHERE application_name = $1",
-					&[&peer],
-				)
-				.await?;
-				tracing::info!(%peer, "ended the stream of the standby reading from this demoted copy");
-			}
+			Action::EndStreams => self.end_streams().await?,
 			Action::FenceArchive => {
 				let flush = self
 					.last_flush
@@ -1630,6 +1678,7 @@ impl Guard {
 				let (command, _) = self.archive_command().await?;
 				tracing::warn!(epoch, "the promotion finished after pg_promote's wait");
 				self.promoted(epoch, unfence_archive_command(&command).to_string());
+				self.call(Call::Renew { copy, epoch }, true).await;
 			}
 			Action::Promote(epoch) => {
 				// The archive opened in the same reload: a copy fenced as a primary once, and a
@@ -1639,6 +1688,7 @@ impl Guard {
 				let mut settings = vec![
 					("synchronous_standby_names", Some(String::new())),
 					("default_transaction_read_only", None),
+					("wal_retrieve_retry_interval", Some(PROMOTE_RETRY.into())),
 				];
 				if open != command && context.as_deref() == Some("sighup") {
 					settings.push(("archive_command", Some(open.clone())));
@@ -1661,6 +1711,9 @@ impl Guard {
 					// A promotion already under way refuses a second one; the next tick sees which.
 					Ok(r) if r.first().and_then(|r| r[0].as_deref()) == Some("true") => {
 						self.promoted(epoch, open);
+						// Its lease counts from when it asked for the place: renewed before anything is
+						// decided, or a promotion of half a lease would end in a fence of its own.
+						self.call(Call::Renew { copy, epoch }, true).await;
 					}
 					// Still under way: the grant is kept, and the tick that finds the copy out of
 					// recovery records it (the arm above).

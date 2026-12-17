@@ -87,6 +87,8 @@ async fn open(app: &App, tcp: TcpStream) -> Result<Option<(BoxStream, BoxStream)
 			..
 		} => (client, version, params),
 	};
+	// A planned switch under way: the login waits for the new primary.
+	crate::follow::hold_fresh(app).await;
 	let node = app.config.home();
 	let mut stream = match backend::open(&node, app.node_tls().as_ref()).await {
 		Ok(s) => s,

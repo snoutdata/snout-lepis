@@ -194,6 +194,34 @@ async fn open(app: &Arc<App>, tcp: TcpStream) -> Result<Option<Opened>, WireErro
 		.map(|_| None);
 	}
 
+	// Its home is the primary no more, and it has no other: closed before a word, so the door takes the
+	// login to a router that has one.
+	if crate::follow::aside(app) {
+		return Ok(None);
+	}
+	// A planned switch under way: the login waits for the new primary, its password lookup too.
+	crate::follow::hold(app).await;
+
+	// Its password looked up before a word to the client (`authenticate` finds it kept): a lookup the
+	// fence cut is made again on the new primary, or the login leaves for another router, unseen.
+	for _ in 0..crate::follow::TRIES {
+		let (home, at) = (app.config.home(), std::time::Instant::now());
+		let Err(crate::auth::VerifierError::Unreachable(_)) = app.verifiers.verifier(&user).await
+		else {
+			break;
+		};
+		if at.elapsed() >= crate::follow::CUT_WITHIN {
+			break;
+		}
+		crate::follow::look(app).await;
+		if crate::follow::aside(app) {
+			return Ok(None);
+		}
+		if !crate::follow::open_again(app, &home, crate::follow::Doubt::Cut).await {
+			break;
+		}
+	}
+
 	// SCRAM with the client.
 	// Channel binding ties the proof to THIS TLS session, so it exists only on an encrypted one.
 	let binding = if encrypted {
@@ -229,15 +257,31 @@ async fn open(app: &Arc<App>, tcp: TcpStream) -> Result<Option<Opened>, WireErro
 	};
 
 	// The same session on the home node, as the same role.
-	let node = &app.config.home();
-	let backend = match backend::connect(
-		node,
-		app.node_tls().as_ref(),
-		&params,
-		ClientCredential::Key(client_key.clone()),
-	)
-	.await
-	{
+	let mut node = app.config.home();
+	let connect = async |node: &crate::config::NodeAddress| {
+		backend::connect(
+			node,
+			app.node_tls().as_ref(),
+			&params,
+			ClientCredential::Key(client_key.clone()),
+		)
+		.await
+	};
+	let mut tried_at = std::time::Instant::now();
+	let mut connected = connect(&node).await;
+	// Fenced for a planned switch since the follower last asked: again, on the new primary.
+	for _ in 0..crate::follow::TRIES {
+		let Some(doubt) = crate::follow::doubt(&connected, tried_at.elapsed()) else {
+			break;
+		};
+		if !crate::follow::open_again(app, &node, doubt).await {
+			break;
+		}
+		node = app.config.home();
+		tried_at = std::time::Instant::now();
+		connected = connect(&node).await;
+	}
+	let backend = match connected {
 		Ok(b) => b,
 		Err(BackendError::Refused(m)) => {
 			let m = missing_connect_hint(m, &user);

@@ -35,6 +35,8 @@ pub struct App {
 	catalog: RwLock<Option<Arc<Catalog>>>,
 	/// When the home node last answered, and whether the catalog may still be routed by.
 	pub freshness: live::Freshness,
+	/// Whether a copy of the home takes writes now; logins wait while none does (`follow.rs`).
+	pub taking: crate::follow::Taking,
 	/// Set once when the router is told to stop (`drain`); every session watches it.
 	stopping: watch::Sender<bool>,
 }
@@ -95,6 +97,7 @@ impl App {
 			cancels: cancel::Registry::default(),
 			catalog: RwLock::new(None),
 			freshness,
+			taking: crate::follow::Taking::default(),
 			stopping: watch::channel(false).0,
 		}))
 	}

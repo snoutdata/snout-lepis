@@ -2552,6 +2552,11 @@ impl Router {
 		let Some(n) = n else {
 			return Err(WireError::Protocol(format!("{node} is not in the catalog")));
 		};
+		// A session kept through a planned switch of the home: its next transaction waits for the
+		// new primary, as a login does.
+		if n.home {
+			crate::follow::hold(&self.app).await;
+		}
 		// Planning refused a statement for a node a copy's router was not given (`unreachable`);
 		// this keeps it from ever being dialled.
 		let address = self
