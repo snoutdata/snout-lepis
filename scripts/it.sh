@@ -74,7 +74,7 @@ done
 
 echo "== cargo tests against postgres:$major" >&2
 # LEPIS_IT_ONLY=follow_lost (any file named here) runs just that file, and no cluster test.
-single=(passthrough oracle unconfirmed follow follow_lost home_passthrough copy_router)
+single=(passthrough oracle unconfirmed follow follow_lost aside_standby home_passthrough copy_router)
 single_tests=()
 for t in "${single[@]}"; do
 	if [ -z "${LEPIS_IT_ONLY:-}" ] || [ "$t" = "$LEPIS_IT_ONLY" ]; then
@@ -82,7 +82,7 @@ for t in "${single[@]}"; do
 	fi
 done
 if [ "${#single_tests[@]}" -gt 0 ]; then
-STACK_DEV_ARGS="--network $net -e LEPIS_IT_HOME=$pg:5432 -e LEPIS_ORACLE_REFERENCE=$ref:5432" \
+STACK_DEV_ARGS="--network $net -e LEPIS_IT_HOME=$pg:5432 -e LEPIS_ORACLE_REFERENCE=$ref:5432 -e LEPIS_IT_HOME_REPLICA=$replica:5432" \
 	bash "$stack/scripts/dev.sh" cargo test -p snout-lepis "${single_tests[@]}" -- --test-threads 4
 fi
 [ -z "${LEPIS_IT_ONLY:-}" ] || [ "${#single_tests[@]}" = 0 ] || exit 0
