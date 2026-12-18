@@ -19,6 +19,12 @@
 //! answer is not held for: that may be a busy one, and a wait would only add to it. Nor is one that is
 //! read-only for a reason of its own (a project over its storage).
 //!
+//! **A lost primary is waited for, never refused.** Its server gone, the home does not answer and the
+//! other copy takes no writes until the witness grants it the primary's place (about ten seconds). A
+//! login whose password lookup or session meets that waits (`await_writes`) until a copy takes writes,
+//! for `HOLD` from when it began, and is made there: only a login that would otherwise be refused, so
+//! a busy home that still answers its logins holds nobody up.
+//!
 //! **The home's own router** has one home, its pod, and cannot follow. Once that is fenced, or is a
 //! standby, it closes a new login without a word (`aside`), and the door, which has sent nothing on to
 //! the client, takes it to one of the project's other routers, which hold it as above.
@@ -59,6 +65,8 @@ pub struct Taking {
 	round: Mutex<Option<Instant>>,
 	/// A home's own router: its one home is fenced, or a standby.
 	aside: AtomicBool,
+	/// Whether a copy took writes in the last round.
+	writes: AtomicBool,
 }
 
 impl Default for Taking {
@@ -67,6 +75,7 @@ impl Default for Taking {
 			none_since: watch::channel(None).0,
 			round: Mutex::new(None),
 			aside: AtomicBool::new(false),
+			writes: AtomicBool::new(true),
 		}
 	}
 }
@@ -167,7 +176,11 @@ async fn round_since(app: &App, since: Instant) {
 async fn one_round(app: &App) -> bool {
 	let current = app.config.homes.index();
 	let said = ask(app).await;
-	let moved = take(app, current, &writable(&said));
+	let writable = writable(&said);
+	app.taking
+		.writes
+		.store(!writable.is_empty(), Ordering::Relaxed);
+	let moved = take(app, current, &writable);
 	// After the home is set: a login let go finds the copy it waited for.
 	let before = *app.taking.none_since.borrow();
 	let now = none_since(before, &said, current, Instant::now());
@@ -207,6 +220,42 @@ pub async fn hold_fresh(app: &App) {
 	hold(app).await;
 }
 
+/// How often a login waiting for a lost primary's place to be taken asks the copies.
+const WAIT_EVERY: Duration = Duration::from_millis(250);
+
+/// Whether a copy takes writes, asked of the copies now. Yes for a single home, which has no other.
+pub async fn someone_writes(app: &App) -> bool {
+	if app.config.homes.all().len() < 2 {
+		return true;
+	}
+	round_since(app, Instant::now()).await;
+	app.taking.writes.load(Ordering::Relaxed)
+}
+
+/// Waits, asking the copies each `WAIT_EVERY`, until one takes writes or `HOLD` from `since` is over:
+/// the primary lost and its place not taken yet. True when one does, the home moved to it.
+pub async fn await_writes(app: &App, since: Instant) -> bool {
+	if app.config.homes.all().len() < 2 {
+		return false;
+	}
+	let mut said = false;
+	loop {
+		round_since(app, Instant::now()).await;
+		if app.taking.writes.load(Ordering::Relaxed) {
+			return true;
+		}
+		if since.elapsed() >= HOLD {
+			tracing::warn!("no copy took writes in time: the login is refused");
+			return false;
+		}
+		if !said {
+			said = true;
+			tracing::warn!("the home does not answer and no copy takes writes: the login waits");
+		}
+		tokio::time::sleep(WAIT_EVERY).await;
+	}
+}
+
 /// How often a login that may have met a fence is tried again, and the wait between two tries while
 /// the copies do not say so yet.
 pub const TRIES: usize = 10;
@@ -233,9 +282,16 @@ pub fn doubt(opened: &Result<Backend, BackendError>, took: Duration) -> Option<D
 }
 
 /// Whether a session in doubt is to be opened again. The copies are asked now: when none takes writes,
-/// or another one does, yes, after waiting as `hold` does. Otherwise only one that was cut, a moment
-/// later: a fence ends sessions before every process has its settings.
-pub async fn open_again(app: &App, tried: &crate::config::NodeAddress, doubt: Doubt) -> bool {
+/// or another one does, yes, after waiting as `hold` does. One that was cut while no copy takes writes,
+/// its home lost, waits for one (`await_writes`, from `waiting`, when the login began to wait).
+/// Otherwise only one that was cut, a moment later: a fence ends sessions before every process has
+/// its settings.
+pub async fn open_again(
+	app: &App,
+	tried: &crate::config::NodeAddress,
+	doubt: Doubt,
+	waiting: Instant,
+) -> bool {
 	if app.config.homes.all().len() < 2 {
 		return false;
 	}
@@ -246,6 +302,9 @@ pub async fn open_again(app: &App, tried: &crate::config::NodeAddress, doubt: Do
 	let home = app.config.home();
 	if held || home.host != tried.host || home.port != tried.port {
 		return true;
+	}
+	if doubt == Doubt::Cut && !app.taking.writes.load(Ordering::Relaxed) {
+		return await_writes(app, waiting).await;
 	}
 	if doubt == Doubt::Cut {
 		tokio::time::sleep(AGAIN).await;

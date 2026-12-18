@@ -73,10 +73,19 @@ for i in $(seq 1 120); do
 done
 
 echo "== cargo tests against postgres:$major" >&2
-if [ -z "${LEPIS_IT_ONLY:-}" ]; then
+# LEPIS_IT_ONLY=follow_lost (any file named here) runs just that file, and no cluster test.
+single=(passthrough oracle unconfirmed follow follow_lost home_passthrough copy_router)
+single_tests=()
+for t in "${single[@]}"; do
+	if [ -z "${LEPIS_IT_ONLY:-}" ] || [ "$t" = "$LEPIS_IT_ONLY" ]; then
+		single_tests+=(--test "$t")
+	fi
+done
+if [ "${#single_tests[@]}" -gt 0 ]; then
 STACK_DEV_ARGS="--network $net -e LEPIS_IT_HOME=$pg:5432 -e LEPIS_ORACLE_REFERENCE=$ref:5432" \
-	bash "$stack/scripts/dev.sh" cargo test -p snout-lepis --test passthrough --test oracle --test unconfirmed --test follow --test home_passthrough --test copy_router -- --test-threads 4
+	bash "$stack/scripts/dev.sh" cargo test -p snout-lepis "${single_tests[@]}" -- --test-threads 4
 fi
+[ -z "${LEPIS_IT_ONLY:-}" ] || [ "${#single_tests[@]}" = 0 ] || exit 0
 
 # Every tests/cluster*.rs runs here, one binary after another (each redistributes the data it
 # needs). LEPIS_IT_ONLY=cluster_scatter runs just that file; LEPIS_IT_SKIP_PSQL=1 stops after.

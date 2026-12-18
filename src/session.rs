@@ -203,21 +203,23 @@ async fn open(app: &Arc<App>, tcp: TcpStream) -> Result<Option<Opened>, WireErro
 	crate::follow::hold(app).await;
 
 	// Its password looked up before a word to the client (`authenticate` finds it kept): a lookup the
-	// fence cut is made again on the new primary, or the login leaves for another router, unseen.
+	// fence cut is made again on the new primary, or the login leaves for another router, unseen. One
+	// whose home was lost waits for the copy that takes its place (follow.rs).
+	let waiting = tokio::time::Instant::now();
 	for _ in 0..crate::follow::TRIES {
 		let (home, at) = (app.config.home(), std::time::Instant::now());
 		let Err(crate::auth::VerifierError::Unreachable(_)) = app.verifiers.verifier(&user).await
 		else {
 			break;
 		};
-		if at.elapsed() >= crate::follow::CUT_WITHIN {
+		if at.elapsed() >= crate::follow::CUT_WITHIN && crate::follow::someone_writes(app).await {
 			break;
 		}
 		crate::follow::look(app).await;
 		if crate::follow::aside(app) {
 			return Ok(None);
 		}
-		if !crate::follow::open_again(app, &home, crate::follow::Doubt::Cut).await {
+		if !crate::follow::open_again(app, &home, crate::follow::Doubt::Cut, waiting).await {
 			break;
 		}
 	}
@@ -274,7 +276,7 @@ async fn open(app: &Arc<App>, tcp: TcpStream) -> Result<Option<Opened>, WireErro
 		let Some(doubt) = crate::follow::doubt(&connected, tried_at.elapsed()) else {
 			break;
 		};
-		if !crate::follow::open_again(app, &node, doubt).await {
+		if !crate::follow::open_again(app, &node, doubt, waiting).await {
 			break;
 		}
 		node = app.config.home();
