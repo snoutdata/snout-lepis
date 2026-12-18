@@ -733,6 +733,9 @@ pub async fn write_catalog(
 			));
 		}
 	}
+	if crate::notices::held(before) && !crate::notices::held(after) {
+		sql.push_str(&crate::notices::release_or_warn_sql());
+	}
 	// What the catalog stops naming goes first: a relation before the keyspace it used.
 	let mut gone: Vec<&RelationName> = before
 		.relations

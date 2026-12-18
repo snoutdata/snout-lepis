@@ -37,6 +37,8 @@ pub struct App {
 	pub freshness: live::Freshness,
 	/// Whether a copy of the home takes writes now; logins wait while none does (`follow.rs`).
 	pub taking: crate::follow::Taking,
+	/// A schema change went through this router: the data API is to be told soon (`notices.rs`).
+	pub schema_changed: tokio::sync::Notify,
 	/// Set once when the router is told to stop (`drain`); every session watches it.
 	stopping: watch::Sender<bool>,
 }
@@ -98,6 +100,7 @@ impl App {
 			catalog: RwLock::new(None),
 			freshness,
 			taking: crate::follow::Taking::default(),
+			schema_changed: tokio::sync::Notify::new(),
 			stopping: watch::channel(false).0,
 		}))
 	}
@@ -207,6 +210,10 @@ pub async fn serve_with(
 		tokio::spawn(crate::twopc::recovery(app.clone()));
 		// Phase 4: the job runner, and the admin API when LEPIS_ADMIN_ADDR is set.
 		crate::admin::spawn(&app);
+		// The data API's reload, while the cluster has several nodes.
+		tokio::spawn(crate::notices::run(app.clone()));
+		// Reads asked for from inside the home node, run through this listener.
+		tokio::spawn(crate::reads::run(app.clone(), listener.local_addr()?));
 		accept(&app, listener, session::run).await
 	};
 	tokio::select! {

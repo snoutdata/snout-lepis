@@ -188,7 +188,7 @@ const LIST_SETTINGS: [&str; 5] = [
 ];
 
 /// Splits a list setting as Postgres stores it (`a, "B c"`) into its elements.
-fn split_list(v: &str) -> Vec<String> {
+pub(crate) fn split_list(v: &str) -> Vec<String> {
 	let mut out = Vec::new();
 	let mut cur = String::new();
 	let mut quoted = false;

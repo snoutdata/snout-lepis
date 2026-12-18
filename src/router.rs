@@ -2129,7 +2129,14 @@ impl Router {
 			Plan::Gather { nodes, sql, on } => self.gather(nodes, sql, on, batch).await,
 			Plan::Join { sql, why } => self.answer_join(sql, batch, why).await,
 			Plan::EndTx { commit } => self.end_tx(commit, &batch).await,
-			Plan::Fanout(f) => self.fanout(f, batch).await,
+			Plan::Fanout(f) => {
+				let ddl = f.ddl;
+				let r = self.fanout(f, batch).await;
+				if ddl {
+					self.app.schema_changed.notify_one();
+				}
+				r
+			}
 			Plan::Job(sql) => self.job(sql, batch).await,
 			Plan::Copy { nodes, sql } => self.copy_start(nodes, sql, batch).await,
 			Plan::NeedIndexOwners(_) => unreachable!("plan() answers it"),

@@ -128,7 +128,7 @@ impl Freshness {
 	}
 }
 
-async fn service_conn(app: &App) -> Result<Conn, String> {
+pub(crate) async fn service_conn(app: &App) -> Result<Conn, String> {
 	service_conn_to(app, &app.config.home()).await
 }
 
@@ -196,7 +196,7 @@ pub(crate) async fn says(app: &App, node: &crate::config::NodeAddress) -> Result
 
 /// One simple-protocol statement and its rows as text. Notifications that arrive meanwhile are
 /// dropped: the caller reads the epoch itself right after.
-async fn one(b: &mut Conn, sql: &str) -> Result<Vec<Vec<Option<String>>>, String> {
+pub(crate) async fn one(b: &mut Conn, sql: &str) -> Result<Vec<Vec<Option<String>>>, String> {
 	let mut notified = false;
 	exchange(b, sql, &mut notified).await
 }
@@ -363,7 +363,7 @@ async fn forget_gone_routers(b: &mut Conn) -> bool {
 }
 
 /// Waits for a notification (true) or the heartbeat interval (false).
-async fn wait(b: &mut Conn) -> Result<bool, String> {
+pub(crate) async fn wait(b: &mut Conn) -> Result<bool, String> {
 	match tokio::time::timeout(HEARTBEAT, b.next()).await {
 		Ok(Ok(m)) if m.tag == b'A' => Ok(true),
 		Ok(Ok(m)) if matches!(m.tag, b'N' | b'S') => Ok(false),

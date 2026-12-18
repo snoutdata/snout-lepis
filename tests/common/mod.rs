@@ -58,6 +58,70 @@ pub async fn connect(host_port: &str, user: &str, password: &str) -> Client {
 	client
 }
 
+/// PostgREST's two documented event triggers, as the project image makes them.
+pub const PGRST_TRIGGERS: &str = "
+	create or replace function public.pgrst_ddl_watch() returns event_trigger language plpgsql as $$
+	declare cmd record; begin
+		for cmd in select * from pg_event_trigger_ddl_commands() loop
+			if cmd.command_tag in ('CREATE SCHEMA', 'ALTER SCHEMA', 'CREATE TABLE', 'ALTER TABLE', 'CREATE FUNCTION', 'CREATE TYPE')
+				and cmd.schema_name is distinct from 'pg_temp' then notify pgrst, 'reload schema'; end if;
+		end loop;
+	end $$;
+	create or replace function public.pgrst_drop_watch() returns event_trigger language plpgsql as $$
+	declare obj record; begin
+		for obj in select * from pg_event_trigger_dropped_objects() loop
+			if obj.object_type in ('schema', 'table', 'function', 'type') and not obj.is_temporary then
+				notify pgrst, 'reload schema'; end if;
+		end loop;
+	end $$;
+	drop event trigger if exists pgrst_ddl_watch;
+	drop event trigger if exists pgrst_drop_watch;
+	create event trigger pgrst_ddl_watch on ddl_command_end execute function public.pgrst_ddl_watch();
+	create event trigger pgrst_drop_watch on sql_drop execute function public.pgrst_drop_watch();";
+
+/// Those triggers' states on a node, drop after ddl: 'OO' on, 'DD' off.
+pub async fn pgrst_states(address: &str) -> String {
+	connect(address, "postgres", "x")
+		.await
+		.query_one(
+			"select coalesce(string_agg(evtenabled::text, '' order by evtname), '') from pg_event_trigger where evtname like 'pgrst%'",
+			&[],
+		)
+		.await
+		.unwrap()
+		.get(0)
+}
+
+/// What a channel of the home hears, for as long as the client is kept.
+pub async fn listen(
+	host_port: &str,
+	channel: &str,
+) -> (Client, tokio::sync::mpsc::UnboundedReceiver<String>) {
+	let (host, port) = host_port.rsplit_once(':').expect("host:port");
+	let (client, mut conn) = tokio_postgres::Config::new()
+		.host(host)
+		.port(port.parse().expect("port"))
+		.user("postgres")
+		.password("x")
+		.dbname("postgres")
+		.connect(NoTls)
+		.await
+		.unwrap();
+	let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+	tokio::spawn(async move {
+		while let Some(Ok(m)) = std::future::poll_fn(|cx| conn.poll_message(cx)).await {
+			if let tokio_postgres::AsyncMessage::Notification(n) = m {
+				let _ = tx.send(n.payload().to_string());
+			}
+		}
+	});
+	client
+		.batch_execute(&format!("listen {channel}"))
+		.await
+		.unwrap();
+	(client, rx)
+}
+
 pub fn node_ids(b: &Bed) -> Vec<(NodeId, String)> {
 	std::iter::once(&b.home)
 		.chain(b.data.iter())

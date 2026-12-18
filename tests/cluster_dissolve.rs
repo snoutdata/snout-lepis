@@ -120,6 +120,11 @@ fn digest(table: &str) -> String {
 async fn a_cluster_is_taken_apart_with_every_row_kept() {
 	let b = need_bed!();
 	let nodes = node_ids(&b);
+	// The data API's event triggers, off while there are several nodes (`src/notices.rs`).
+	for (_, a) in &nodes {
+		let c = connect(a, "postgres", "x").await;
+		c.batch_execute(PGRST_TRIGGERS).await.unwrap();
+	}
 	let config: HashMap<String, String> = [
 		("LEPIS_HOME", b.home.clone()),
 		("LEPIS_HOME_SSLMODE", "disable".into()),
@@ -279,7 +284,24 @@ async fn a_cluster_is_taken_apart_with_every_row_kept() {
 		.op(json!({"op": "node.drain", "node": "n2", "to": ["n1"]}))
 		.await;
 	admin.op(json!({"op": "node.remove", "node": "n3"})).await;
+	assert_eq!(pgrst_states(&b.home).await, "DD", "two nodes left");
 	admin.op(json!({"op": "node.remove", "node": "n2"})).await;
+	assert_eq!(
+		pgrst_states(&b.home).await,
+		"OO",
+		"the home is alone, and its triggers are on from that same transaction"
+	);
+	for (id, a) in nodes.iter().skip(1) {
+		let deadline = Instant::now() + Duration::from_secs(10);
+		while pgrst_states(a).await != "OO" {
+			assert!(
+				Instant::now() < deadline,
+				"node {} left with its triggers off",
+				id.0
+			);
+			tokio::time::sleep(Duration::from_millis(200)).await;
+		}
+	}
 
 	// 5. Dissolve: verified first, then the fences come off and the catalog forgets its shape.
 	// Counted in `oracle` only: an earlier file (cluster_advice) leaves a fenced table of its own
@@ -364,4 +386,12 @@ async fn a_cluster_is_taken_apart_with_every_row_kept() {
 		again["steps"][1]["detail"]["forgot"]["keyspaces"],
 		json!([])
 	);
+
+	for (_, a) in &nodes {
+		connect(a, "postgres", "x")
+			.await
+			.batch_execute("drop event trigger pgrst_ddl_watch; drop event trigger pgrst_drop_watch")
+			.await
+			.unwrap();
+	}
 }

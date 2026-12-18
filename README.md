@@ -413,6 +413,24 @@ create role alice login password 'SCRAM-SHA-256$4096:...';
 A node holding a different verifier refuses the login with a sentence saying so. Verifiers are cached
 for 30 seconds, so a changed password takes effect within that.
 
+### Reads asked for from inside the home node
+
+A job on the home node (pg_cron, a function) sees only the home's rows. The database's owner can ask the
+home's router for a read of every node instead: `select lepis_read.ask(sql, seconds, max_rows, max_bytes,
+search_path, time_zone)`, commit, then `select * from lepis_read.take(id)` until it gives a row: the columns'
+names and the rows as text, or the error. It runs read-only, as the login `lepis_read`, which the router makes
+on every node and keeps: not a superuser, with the owner's rights, its password derived from the service
+login's. It is refused when a superuser owns the database.
+
+### PostgREST's schema reload
+
+PostgREST's documented event triggers (`pgrst_ddl_watch`, `pgrst_drop_watch`) send `notify pgrst` at every
+schema change, and Postgres refuses to prepare a transaction that notified. So while a cluster has more than one
+node, the home's router keeps those two off on every node and sends the notification itself after the change has
+committed: at once for one made through it, within about two seconds otherwise. They are on again when the
+home is the only node left. An event trigger of your own that notifies still stops a schema change that goes to
+every node.
+
 ### Catalog changes
 
 Change the catalog in one transaction that ends with `select lepis.bump();`. Every router
