@@ -35,17 +35,19 @@ async fn transaction_pooling_is_the_default_and_session_is_a_choice() {
 	assert_eq!(one(&a, "begin; select 'answered'").await, "answered");
 	a.batch_execute("rollback").await.unwrap();
 
-	// A role that keeps its session whatever the setting: the data API's, which LISTENs.
-	connect(&b.home, "postgres", "x")
-		.await
-		.batch_execute("drop role if exists authenticator; create role authenticator login password 'app-pw'; grant usage on schema oracle to authenticator")
-		.await
-		.unwrap();
-	connect(&lepis, "authenticator", "app-pw")
-		.await
-		.batch_execute("listen pgrst")
-		.await
-		.unwrap();
+	// A role that keeps its session whatever the setting: the data API's, which LISTENs, by either name.
+	for role in ["authenticator", "snout_gate"] {
+		connect(&b.home, "postgres", "x")
+			.await
+			.batch_execute(&format!("drop role if exists {role}; create role {role} login password 'app-pw'; grant usage on schema oracle to {role}"))
+			.await
+			.unwrap();
+		connect(&lepis, role, "app-pw")
+			.await
+			.batch_execute("listen pgrst")
+			.await
+			.unwrap();
+	}
 
 	setting(&b, "pool_mode", "\"session\"").await;
 	let a = connect_as(&lepis, "session-mode").await;

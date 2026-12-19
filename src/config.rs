@@ -289,8 +289,8 @@ pub struct Config {
 	/// for no limit (live.rs `Freshness`).
 	pub catalog_max_age: Duration,
 	/// Roles whose clients keep their sessions whatever `pool_mode` says (`LEPIS_SESSION_ROLES`,
-	/// comma separated; the data API's `authenticator` by default): PostgREST pools for itself and
-	/// LISTENs for its schema reloads.
+	/// comma separated; the data API's login by default, `authenticator` or `snout_gate`): PostgREST
+	/// pools for itself and LISTENs for its schema reloads.
 	pub session_roles: Vec<String>,
 	/// What the router does with the home's catalog (`LEPIS_CATALOG`, `on` by default).
 	pub catalog: CatalogMode,
@@ -508,7 +508,7 @@ impl Config {
 			),
 		};
 		let session_roles = get("LEPIS_SESSION_ROLES")
-			.map_or_else(|| "authenticator".to_string(), |v| v.to_string())
+			.map_or_else(|| "authenticator,snout_gate".to_string(), |v| v.to_string())
 			.split(',')
 			.map(str::trim)
 			.filter(|role| !role.is_empty())
