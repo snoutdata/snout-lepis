@@ -29,7 +29,11 @@ async fn transaction_pooling_is_the_default_and_session_is_a_choice() {
 	clear_settings(&b).await;
 	let lepis = start_lepis(&b).await;
 	let a = connect_as(&lepis, "default-mode").await;
-	assert_eq!(code(&a, "listen somewhere").await, "0A000", "LISTEN under the default");
+	assert_eq!(
+		code(&a, "listen somewhere").await,
+		"0A000",
+		"LISTEN under the default"
+	);
 
 	// A statement that names no table, in one batch with its BEGIN, is run and answered.
 	assert_eq!(one(&a, "begin; select 'answered'").await, "answered");
@@ -52,7 +56,9 @@ async fn transaction_pooling_is_the_default_and_session_is_a_choice() {
 	setting(&b, "pool_mode", "\"session\"").await;
 	let a = connect_as(&lepis, "session-mode").await;
 	a.batch_execute("listen somewhere").await.unwrap();
-	a.batch_execute("select pg_advisory_lock(42)").await.unwrap();
+	a.batch_execute("select pg_advisory_lock(42)")
+		.await
+		.unwrap();
 	a.batch_execute("create temp table kept (x int); insert into kept values (1)")
 		.await
 		.unwrap();
@@ -353,4 +359,29 @@ async fn a_jwt_claim_routes_the_transaction_to_its_tenants_node() {
 		.get(0);
 	assert!(all > on_node);
 	clear_settings(&b).await;
+}
+
+/// A login opens a connection of its own, so a client that signs in again for each statement must not
+/// leave one idle each time: a resize has three routers at once on one home, and 64 idle in each filled
+/// it (2026-12-19).
+#[tokio::test]
+async fn one_client_signing_in_again_and_again_holds_few_connections() {
+	let b = need_bed!();
+	let lepis = start_lepis(&b).await;
+	for _ in 0..100 {
+		let c = connect_as(&lepis, "again").await;
+		assert_eq!(one(&c, "select '1'").await, "1");
+	}
+	tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+	let home = connect(&b.home, "postgres", "x").await;
+	let held = one(
+		&home,
+		"select count(*) from pg_stat_activity where application_name = 'again'",
+	)
+	.await;
+	eprintln!("HELD {held} after 100 logins in turn");
+	assert!(
+		held.parse::<u32>().unwrap() <= 5,
+		"{held} connections held for one client"
+	);
 }

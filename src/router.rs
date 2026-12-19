@@ -5969,6 +5969,19 @@ mod pool {
 		});
 	}
 
+	/// Closes the longest-idle backend of this key, if there is one.
+	pub(super) fn close_one(key: &Key) {
+		let mut p = pools().lock().expect("pool");
+		if let Some(idle) = p.get_mut(key) {
+			if !idle.is_empty() {
+				idle.remove(0);
+			}
+			if idle.is_empty() {
+				p.remove(key);
+			}
+		}
+	}
+
 	/// Closes the longest-idle backend on this node, of any role. False if it holds none.
 	pub(super) fn evict(node: &str) -> bool {
 		let mut p = pools().lock().expect("pool");
@@ -6064,13 +6077,18 @@ fn pool_full_error(wait: std::time::Duration) -> crate::wire::ErrorFields {
 
 /// A slot of the home node for a client signing in to a pooled session: its turn in line, closing an
 /// idle backend of any role if that makes room. None when nothing limits it.
+///
+/// A login always opens a backend, so one of its role's idle ones closes for it: a client that signs in
+/// again for each statement would leave one more idle each time.
 pub async fn sign_in_slot(
 	app: &crate::server::App,
 	node: &str,
+	role: &str,
 ) -> Result<Option<crate::gate::Slot>, crate::wire::ErrorFields> {
 	let Some(gate) = app.gates.of(node) else {
 		return Ok(None);
 	};
+	pool::close_one(&(node.to_string(), role.to_string()));
 	let deadline = tokio::time::Instant::now() + app.gates.wait;
 	let ticket = gate.join();
 	loop {

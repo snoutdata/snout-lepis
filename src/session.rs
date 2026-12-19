@@ -250,7 +250,7 @@ async fn open(app: &Arc<App>, tcp: TcpStream) -> Result<Option<Opened>, WireErro
 					.map(|n| format!("{}:{}/{}", n.host, n.port, n.dbname))
 			});
 		match gate_node {
-			Some(node) => match crate::router::sign_in_slot(app, &node).await {
+			Some(node) => match crate::router::sign_in_slot(app, &node, &user).await {
 				Ok(slot) => slot,
 				Err(fields) => return refuse(&mut client, fields).await.map(|_| None),
 			},
