@@ -1,5 +1,6 @@
 //! The home's own failover (L21, Phase 14): a guard beside each copy of a Postgres and a witness
-//! as the third vote. `witness` and `decide` are the whole of the logic and are pure; the
+//! as the third vote. A data node of a project that runs its own Metis is a pair the same way, and
+//! its guard tells the catalog when its copy takes the primary's place (`readdress`, N4). `witness` and `decide` are the whole of the logic and are pure; the
 //! simulator in `sim.rs` runs them against a model of synchronous replication under random
 //! crashes and cut links.
 
@@ -14,6 +15,7 @@ pub const BUILD: &str = match option_env!("LEPIS_BUILD") {
 };
 
 pub mod decide;
+pub mod readdress;
 pub mod run;
 pub mod serve;
 pub mod witness;

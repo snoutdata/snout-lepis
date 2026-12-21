@@ -43,7 +43,7 @@ fn err<T>(m: impl Into<String>) -> Result<T, ScramError> {
 	Err(ScramError(m.into()))
 }
 
-fn hmac(key: &[u8], data: &[u8]) -> [u8; 32] {
+pub(crate) fn hmac(key: &[u8], data: &[u8]) -> [u8; 32] {
 	let mut m = HmacSha256::new_from_slice(key).expect("HMAC takes any key length");
 	m.update(data);
 	m.finalize().into_bytes().into()

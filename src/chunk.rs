@@ -285,8 +285,185 @@ pub fn create_sql(
 	Ok(format!(
 		"create table {t} (like {s} including storage including compression \
 		including statistics including comments, constraint lepis_owns check ({fence})) \
-		inherits ({s}); alter table {t} no inherit {s}"
+		inherits ({s}); alter table {t} no inherit {s}; {}",
+		mirror_sql(shell, c.number)
 	))
+}
+
+/// The chunk in every publication that lists its shell, with the shell's row filter and column
+/// list, and with the shell's REPLICA IDENTITY (so a change stream reads each chunk as its table): chunks are inheritance
+/// children, which `FOR TABLE shell` does not take. A `DO` block, so `create_sql` runs it in the
+/// transaction that makes the chunk; `sync_sql` runs the same for every chunk.
+pub fn mirror_sql(shell: &RelationName, number: u32) -> String {
+	format!(
+		"do $lepis_mirror$ declare {MIRROR_VARS} begin \
+		ms := {}::regclass; mc := {}::regclass; msfx := {}; {} end $lepis_mirror$",
+		crate::catalog::quote_literal(&qualified(shell)),
+		crate::catalog::quote_literal(&qualified(&chunk_relation(shell, number))),
+		crate::catalog::quote_literal(&suffix(number)),
+		mirror_body(),
+	)
+}
+
+/// `mirror_sql` for every chunk in `shell` on this node (its inheritance children named
+/// `<t>_cNNN`): run at each chunk move's cutover on each node that takes chunks, and by the
+/// leader's reconcile on every node every few minutes (`stream::reconcile`), so a publication
+/// changed on a node outside Lepis's view is put right. Nothing when the shell is not there.
+pub fn mirror_all_sql(shell: &RelationName) -> String {
+	let s = crate::catalog::quote_literal(&qualified(shell));
+	format!(
+		"do $lepis_mirror_all$ declare {MIRROR_VARS} mk record; begin \
+		if to_regclass({s}) is null then return; end if; \
+		ms := {s}::regclass; \
+		for mk in select i.inhrelid as oid, substring(k.relname from '_c[0-9]{{3,}}$') as sfx \
+			from pg_inherits i join pg_class k on k.oid = i.inhrelid \
+			where i.inhparent = ms and k.relname ~ '_c[0-9]{{3,}}$' order by k.relname \
+		loop mc := mk.oid; msfx := mk.sfx; {body} end loop; end $lepis_mirror_all$",
+		body = mirror_body(),
+	)
+}
+
+/// The mirror's variables: the shell, the chunk, the chunk's suffix, its own, and `mpubs`, the
+/// publications it is limited to (null: every one).
+const MIRROR_VARS: &str = "ms regclass; mc regclass; msfx text; mx record; mri \"char\"; mtarget text; mfound boolean; mq text; mcols text; mpubs oid[];";
+
+/// The mirror of one chunk (`mirror_sql`), in PL/pgSQL: its replica identity, then its
+/// publications. A publication that whoever runs it may not alter (a client's DDL runs `sync_sql`
+/// too) is left as it is.
+fn mirror_body() -> String {
+	format!(
+		"\n\t-- Lepis's own publication changes are not mirrored again by `lepis_mirror_publications`.\n\
+		\tperform set_config('lepis.mirroring', 'on', true);\n{MIRROR_IDENTITY}{MIRROR_PUBS}\n\
+		\tperform set_config('lepis.mirroring', 'off', true);\n"
+	)
+}
+
+/// The chunk's replica identity, the shell's (an `ACCESS EXCLUSIVE` on the chunk when it changes).
+const MIRROR_IDENTITY: &str = r#"
+	-- The shell's replica identity; an index identity names the chunk's copy of that index (once
+	-- sync_sql has made it).
+	select relreplident into mri from pg_class where oid = ms;
+	if mri = 'i' then
+		select sc.relname into mtarget from pg_index si join pg_class sc on sc.oid = si.indexrelid
+		where si.indrelid = ms and si.indisreplident;
+		mtarget := case when octet_length(mtarget || msfx) <= 63 then mtarget || msfx
+			else left(mtarget, 63 - length(msfx)) || msfx end;
+		if exists (select from pg_index i join pg_class ti on ti.oid = i.indexrelid
+			where i.indrelid = mc and ti.relname = mtarget and not i.indisreplident
+				and not exists (select from unnest(i.indkey::int2[]) k join pg_attribute a
+					on a.attrelid = mc and a.attnum = k where not a.attnotnull)) then
+			execute format('alter table %s replica identity using index %I', mc, mtarget);
+		end if;
+	elsif mri is distinct from (select relreplident from pg_class where oid = mc) then
+		execute format('alter table %s replica identity %s', mc,
+			case mri when 'f' then 'full' when 'n' then 'nothing' else 'default' end);
+	end if;
+"#;
+
+/// The chunk in the publications that list its shell, and in none that stopped listing it; only
+/// those in `mpubs` when it is set (the event trigger's). A chunk already added by a concurrent
+/// mirror (42710) is done.
+const MIRROR_PUBS: &str = r#"
+	-- Every publication that lists the shell lists the chunk, with its row filter and columns.
+	for mx in
+		select pb.oid, pb.pubname, pg_get_expr(r.prqual, r.prrelid) as q,
+			(select string_agg(quote_ident(a.attname), ', ' order by a.attname)
+				from unnest(r.prattrs::int2[]) k join pg_attribute a on a.attrelid = ms and a.attnum = k) as cols
+		from pg_publication_rel r join pg_publication pb on pb.oid = r.prpubid
+		where r.prrelid = ms and (mpubs is null or pb.oid = any (mpubs))
+	loop
+		select true, pg_get_expr(cr.prqual, cr.prrelid),
+			(select string_agg(quote_ident(a.attname), ', ' order by a.attname)
+				from unnest(cr.prattrs::int2[]) k join pg_attribute a on a.attrelid = mc and a.attnum = k)
+		into mfound, mq, mcols
+		from pg_publication_rel cr where cr.prpubid = mx.oid and cr.prrelid = mc;
+		begin
+			if mfound and (mq is distinct from mx.q or mcols is distinct from mx.cols) then
+				execute format('alter publication %I drop table %s', mx.pubname, mc);
+				mfound := false;
+			end if;
+			if mfound is not true then
+				execute format('alter publication %I add table %s%s%s', mx.pubname, mc,
+					case when mx.cols is null then '' else ' (' || mx.cols || ')' end,
+					case when mx.q is null then '' else ' where (' || mx.q || ')' end);
+			end if;
+		exception when insufficient_privilege or duplicate_object then
+			null;
+		end;
+	end loop;
+	-- And in none that has stopped listing the shell (a move's own publications, lepis_..., aside).
+	for mx in
+		select pb.pubname from pg_publication_rel cr join pg_publication pb on pb.oid = cr.prpubid
+		where cr.prrelid = mc and pb.pubname not like 'lepis\_%' and (mpubs is null or pb.oid = any (mpubs))
+			and not exists (select from pg_publication_rel r where r.prpubid = cr.prpubid and r.prrelid = ms)
+	loop
+		begin
+			execute format('alter publication %I drop table %s', mx.pubname, mc);
+		exception when insufficient_privilege or undefined_object then
+			null;
+		end;
+	end loop;
+"#;
+
+/// On a node, the event trigger `lepis_mirror_publications`: after a `CREATE` or `ALTER
+/// PUBLICATION` run by anyone but Lepis (a reader adding a shell to its publication), the live
+/// chunks (attached, with their fence `lepis_owns`) of the shells in that publication, and the
+/// chunks it lists, are put in it or taken out as `mirror_sql` does, in the same transaction, so
+/// their rows are published from that moment and not from the next `stream::reconcile`. Only that
+/// publication's membership changes (no replica identity: no `ACCESS EXCLUSIVE` in the caller's
+/// transaction), each lock waits 500 ms at most, and any failure is a warning: the caller's
+/// statement always stands as it would without Lepis. A drop (`DROP TABLE`, `SET TABLE`, `DROP
+/// TABLES IN SCHEMA`) names no publication to the trigger: it takes the publications that list a
+/// chunk and no longer its shell. Only a superuser may make an event trigger;
+/// a node reached by a login that is not one goes without, and the reconcile puts it right. Made
+/// once per version (the function's text carries it).
+pub fn mirror_trigger_sql() -> String {
+	format!(
+		"do $lepis_mirror_fn$ begin \
+		if to_regprocedure('lepis.mirror_publications()') is null or (select prosrc not like '%lepis_mirror_v2%' \
+			from pg_proc where oid = to_regprocedure('lepis.mirror_publications()')) then \
+		execute $lepis_fn$ create or replace function lepis.mirror_publications() returns event_trigger \
+			language plpgsql security definer set search_path = pg_catalog, pg_temp set lock_timeout = '500ms' \
+			as $lepis_mp$ \
+			declare {MIRROR_VARS} mk record; begin \
+			-- lepis_mirror_v2
+			if current_setting('lepis.mirroring', true) = 'on' then return; end if; \
+			select array_agg(distinct x) into mpubs from (select coalesce(p.oid, r.prpubid, n.pnpubid) as x \
+				from pg_event_trigger_ddl_commands() d \
+				left join pg_publication p on d.classid = 'pg_publication'::regclass and p.oid = d.objid \
+				left join pg_publication_rel r on d.classid = 'pg_publication_rel'::regclass and r.oid = d.objid \
+				left join pg_publication_namespace n on d.classid = 'pg_publication_namespace'::regclass and n.oid = d.objid) q \
+				where x is not null and exists (select from pg_publication b where b.oid = x and b.pubname not like 'lepis\\_%'); \
+			if mpubs is null and tg_tag = 'ALTER PUBLICATION' then \
+				select array_agg(distinct cr.prpubid) into mpubs from pg_publication_rel cr \
+					join pg_publication b on b.oid = cr.prpubid join pg_inherits i on i.inhrelid = cr.prrelid \
+					where b.pubname not like 'lepis\\_%' \
+						and not exists (select from pg_publication_rel r where r.prpubid = cr.prpubid and r.prrelid = i.inhparent); \
+			end if; \
+			if mpubs is null then return; end if; \
+			for mk in select i.inhparent as shell, i.inhrelid as oid, substring(k.relname from '_c[0-9]{{3,}}$') as sfx \
+				from pg_inherits i join pg_class k on k.oid = i.inhrelid \
+				where k.relname ~ '_c[0-9]{{3,}}$' \
+					and exists (select from pg_constraint f where f.conrelid = i.inhrelid and f.conname = 'lepis_owns') \
+					and exists (select from pg_publication_rel r where r.prpubid = any (mpubs) \
+						and r.prrelid in (i.inhparent, i.inhrelid)) \
+				order by i.inhparent, k.relname \
+			loop ms := mk.shell; mc := mk.oid; msfx := mk.sfx; \
+				perform set_config('lepis.mirroring', 'on', true); {MIRROR_PUBS} \
+				perform set_config('lepis.mirroring', 'off', true); \
+			end loop; \
+			exception when others then \
+				raise warning 'lepis: chunks not put in the publication: % (%)', sqlerrm, sqlstate; \
+			end $lepis_mp$ $lepis_fn$; \
+		end if; \
+		if (select rolsuper from pg_roles where rolname = current_user) \
+			and not exists (select from pg_event_trigger where evtname = 'lepis_mirror_publications') then \
+			create event trigger lepis_mirror_publications on ddl_command_end \
+				when tag in ('CREATE PUBLICATION', 'ALTER PUBLICATION') \
+				execute function lepis.mirror_publications(); \
+		end if; \
+		end $lepis_mirror_fn$"
+	)
 }
 
 /// The chunk joins the shell: from here node-local SQL on the shell sees its rows.
@@ -390,7 +567,10 @@ pub fn retired_name(chunk_table: &str) -> String {
 /// A chunk table is found by name (`<t>_c` and three or more digits, in the shell's schema), so
 /// a chunk not yet attached (a move's target before cutover) is kept in step too.
 pub fn sync_sql(shell: &RelationName) -> String {
-	SYNC_SQL.replace("$SHELL$", &crate::catalog::quote_literal(&qualified(shell)))
+	SYNC_SQL
+		.replace("$MIRROR_VARS$", MIRROR_VARS)
+		.replace("$MIRROR_BODY$", &mirror_body())
+		.replace("$SHELL$", &crate::catalog::quote_literal(&qualified(shell)))
 }
 
 const SYNC_SQL: &str = r#"do $lepis_sync$
@@ -408,6 +588,7 @@ declare
 	have text;
 	ref oid;
 	p int;
+	$MIRROR_VARS$
 begin
 	if s is null then
 		return;
@@ -615,6 +796,11 @@ begin
 			end if;
 			have := null;
 		end loop;
+		-- Publications and replica identity (mirror_sql).
+		ms := s;
+		mc := c.oid;
+		msfx := sfx;
+		$MIRROR_BODY$
 	end loop;
 end $lepis_sync$"#;
 

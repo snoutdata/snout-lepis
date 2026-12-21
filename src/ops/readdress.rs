@@ -12,6 +12,10 @@
 //! catalog row implies (a joining node is a standby, in recovery; an active or draining one is
 //! not). A row that already says all of it is refused as already done at the plan, and left as it
 //! is by the step, so running it twice changes nothing.
+//!
+//! A guard's readdress carries its witness epoch (`epoch`); the row keeps the newest it took
+//! (`labels.readdress_epoch`), and one older than that is refused (`stale_epoch`), so a job written
+//! for an old primary never wins over the new one's, whatever order the jobs run in.
 
 use serde_json::{Value, json};
 
@@ -23,8 +27,55 @@ use super::{OpError, Pg, Target, load_catalog, state_name};
 use crate::catalog::{Catalog, NodeId, NodeState, quote_literal};
 use crate::server::App;
 
-/// The node's addressing labels as its row holds them (only `ADDRESS_LABELS`).
-async fn address_labels_of(h: &mut Pg, node: NodeId) -> Result<Value, OpError> {
+/// The label that keeps the newest guard epoch a readdress took.
+pub const EPOCH_LABEL: &str = "readdress_epoch";
+
+/// The label a person's readdress (no epoch) sets, and a guard's clears: the row's address is no
+/// longer the one its epoch named, so the guard of that epoch may put its own back.
+pub const BY_HAND_LABEL: &str = "readdress_by_hand";
+
+/// The most a guard's epoch may be above the row's last: a witness epoch moves by one per
+/// promotion, so one far ahead is a token misused to pin the row against every later primary.
+pub const MAX_EPOCH_STEP: i64 = 1_000_000;
+
+/// A guard's readdress at `epoch` refused when the row took a newer one, or the same one for
+/// another address (`at`: whether it asks for the address the row has; one epoch is one primary)
+/// unless a person re-addressed the row since, or when it is more than `MAX_EPOCH_STEP` above the
+/// row's last (0 when it has none).
+pub fn stale(labels: &Value, name: &str, epoch: Option<i64>, at: bool) -> Option<OpError> {
+	let e = epoch?;
+	let last = labels.get(EPOCH_LABEL).and_then(super::i64_of);
+	if e > last.unwrap_or(0).saturating_add(MAX_EPOCH_STEP) {
+		return Some(OpError::refused(
+			Kind::BadRequest,
+			format!(
+				"epoch {e} is more than {MAX_EPOCH_STEP} above {name}'s last readdress ({})",
+				last.unwrap_or(0)
+			),
+		));
+	}
+	let have = last?;
+	let by_hand = labels.get(BY_HAND_LABEL).and_then(Value::as_bool) == Some(true);
+	if e == have && !at && !by_hand {
+		return Some(OpError::refused(
+			Kind::StaleEpoch,
+			format!(
+				"{name} was re-addressed at witness epoch {have} to another address; one epoch names one primary"
+			),
+		));
+	}
+	(e < have).then(|| {
+		OpError::refused(
+			Kind::StaleEpoch,
+			format!(
+				"{name} was re-addressed at witness epoch {have}; this asks at {e}, an older primary's"
+			),
+		)
+	})
+}
+
+/// The node's labels as its row holds them.
+async fn labels_of(h: &mut Pg, node: NodeId) -> Result<Value, OpError> {
 	let text = h
 		.value(
 			"select coalesce(labels, '{}')::text from lepis.node where id = $1",
@@ -32,8 +83,7 @@ async fn address_labels_of(h: &mut Pg, node: NodeId) -> Result<Value, OpError> {
 		)
 		.await?
 		.unwrap_or_else(|| "{}".into());
-	let all: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({}));
-	Ok(only_address(&all))
+	Ok(serde_json::from_str(&text).unwrap_or_else(|_| json!({})))
 }
 
 /// The addressing labels of a label object, and nothing else.
@@ -122,20 +172,53 @@ async fn reachable(app: &App, c: &Catalog, node: NodeId, spec: &NodeSpec) -> Res
 	Ok(())
 }
 
+/// Writes `epoch` into the row's labels, and clears a person's mark, when the row's is no newer
+/// and its address is still `spec`'s (the address unchanged): one conditional update, so a newer
+/// epoch or another address written meanwhile is never overwritten.
+pub async fn keep_epoch(
+	h: &mut Pg,
+	node: NodeId,
+	spec: &NodeSpec,
+	epoch: Option<i64>,
+) -> Result<(), OpError> {
+	let Some(e) = epoch else {
+		return Ok(());
+	};
+	h.query(
+		&format!(
+			"update lepis.node set labels = (coalesce(labels, '{{}}'::jsonb) - '{BY_HAND_LABEL}') || jsonb_build_object('{EPOCH_LABEL}', $2::bigint) \
+			where id = $1::int and host = $3 and port = $4::int \
+				and coalesce((labels->>'{EPOCH_LABEL}')::bigint, -1) <= $2::bigint \
+				and (coalesce((labels->>'{EPOCH_LABEL}')::bigint, -1) < $2::bigint or labels ? '{BY_HAND_LABEL}')"
+		),
+		&[&node.0.to_string(), &e.to_string(), &spec.host, &spec.port.to_string()],
+	)
+	.await?;
+	Ok(())
+}
+
 /// What `plan` refuses on, so a re-address that cannot be right is refused before it is a job.
 pub async fn precheck(
 	app: &App,
 	c: &Catalog,
 	node: NodeId,
 	spec: &NodeSpec,
+	epoch: Option<i64>,
 ) -> Result<(), OpError> {
 	if let Some(e) = refusal(c, node, spec) {
 		return Err(e);
 	}
 	let mut h = Pg::connect(app, &Target::home(app)).await?;
-	let labels = address_labels_of(&mut h, node).await?;
+	let all = labels_of(&mut h, node).await?;
+	let done = already(c, node, spec, &only_address(&all));
+	if let Some(e) = stale(&all, &c.nodes[&node].name, epoch, done) {
+		h.close().await;
+		return Err(e);
+	}
 	h.close().await;
-	if already(c, node, spec, &labels) {
+	// Refused as done; a job's submission still keeps the epoch (`engine::submit_job`), a plan
+	// alone writes nothing.
+	if done {
 		return Err(OpError::refused(
 			Kind::AlreadyDone,
 			format!(
@@ -153,18 +236,36 @@ pub async fn run(
 	h: &mut Pg,
 	node: NodeId,
 	spec: &NodeSpec,
+	epoch: Option<i64>,
 ) -> Result<(), OpError> {
 	let c = load_catalog(h).await?;
 	if let Some(e) = refusal(&c, node, spec) {
 		return Err(e);
 	}
-	let labels = address_labels_of(h, node).await?;
-	if already(&c, node, spec, &labels) {
+	let all = labels_of(h, node).await?;
+	let at = already(&c, node, spec, &only_address(&all));
+	if let Some(e) = stale(&all, &c.nodes[&node].name, epoch, at) {
+		return Err(e);
+	}
+	// The newest guard epoch the row has taken, this one's or the one before (a person's
+	// readdress, with none, keeps it and marks the row).
+	let mut labels = spec.address_labels();
+	let have = all.get(EPOCH_LABEL).and_then(super::i64_of);
+	if let Some(e) = epoch.max(have) {
+		labels[EPOCH_LABEL] = json!(e);
+	}
+	if epoch.is_none() && have.is_some() {
+		labels[BY_HAND_LABEL] = json!(true);
+	}
+	if at {
+		// The newest epoch is kept even when the address is already this one.
+		keep_epoch(h, node, spec, epoch).await?;
 		return cx.save(h, json!({"readdressed": false})).await;
 	}
 	reachable(&cx.app, &c, node, spec).await?;
 	let drop = ADDRESS_LABELS
 		.iter()
+		.chain([&EPOCH_LABEL, &BY_HAND_LABEL])
 		.map(|k| format!(" - '{k}'"))
 		.collect::<String>();
 	h.simple(&format!(
@@ -173,9 +274,11 @@ pub async fn run(
 		select lepis.bump(); {} commit",
 		quote_literal(&spec.host),
 		spec.port,
-		quote_literal(&spec.address_labels().to_string()),
+		quote_literal(&labels.to_string()),
 		node.0,
-		cx.save_sql(&json!({"readdressed": true, "host": spec.host, "port": spec.port})),
+		cx.save_sql(
+			&json!({"readdressed": true, "host": spec.host, "port": spec.port, "epoch": epoch})
+		),
 	))
 	.await?;
 	Ok(())
@@ -216,6 +319,59 @@ mod tests {
 		);
 		// A removed node's old address is free.
 		assert!(refusal(&c, NodeId(1), &taken).is_none());
+	}
+
+	#[test]
+	fn a_readdress_older_than_the_rows_last_is_refused() {
+		let row = json!({"readdress_epoch": 5, "peer_host": "a"});
+		assert_eq!(
+			stale(&row, "n2", Some(4), true).unwrap().kind,
+			Some(Kind::StaleEpoch)
+		);
+		assert!(
+			stale(&row, "n2", Some(5), true).is_none(),
+			"the same epoch again"
+		);
+		assert!(stale(&row, "n2", Some(6), true).is_none());
+		assert_eq!(
+			stale(&row, "n2", Some(5), false).unwrap().kind,
+			Some(Kind::StaleEpoch),
+			"the same epoch for another address"
+		);
+		let by_hand = json!({"readdress_epoch": 5, "readdress_by_hand": true});
+		assert!(
+			stale(&by_hand, "n2", Some(5), false).is_none(),
+			"the same epoch for another address after a person's readdress"
+		);
+		assert_eq!(
+			stale(&by_hand, "n2", Some(4), false).unwrap().kind,
+			Some(Kind::StaleEpoch)
+		);
+		assert!(
+			stale(&row, "n2", Some(6), false).is_none(),
+			"a newer primary elsewhere"
+		);
+		assert!(
+			stale(&row, "n2", None, false).is_none(),
+			"a person's, elsewhere"
+		);
+		assert!(
+			stale(&row, "n2", None, true).is_none(),
+			"a person's readdress"
+		);
+		assert!(
+			stale(&json!({}), "n2", Some(0), true).is_none(),
+			"none taken yet"
+		);
+		// Far ahead: refused, so a token cannot pin the row against every later primary.
+		assert_eq!(
+			stale(&row, "n2", Some(5 + MAX_EPOCH_STEP + 1), true)
+				.unwrap()
+				.kind,
+			Some(Kind::BadRequest)
+		);
+		assert!(stale(&row, "n2", Some(5 + MAX_EPOCH_STEP), true).is_none());
+		assert!(stale(&json!({}), "n2", Some(MAX_EPOCH_STEP + 1), true).is_some());
 	}
 
 	#[test]

@@ -21,6 +21,11 @@
 //!    routers ack; one that does not in time is fenced out, as a cutover does. Routers dial by
 //!    address, so their pools for the old node are never used again.
 //!
+//! The replica may take the node's place under the node's own name (`name` the node's): then nothing
+//! keyed by the name changes (a change stream goes on reading the node from its bookmark, on the slot
+//! slot sync kept on the replica), and only its address and `pod` label say another server holds it.
+//! What says a resumed job is already cut is the row's address, never its name.
+//!
 //! What a commit acknowledged by the node but not yet on the replica becomes depends on how the
 //! node replicated: with the replica synchronous (the Cloud, L16) there is none. A prepared
 //! two-phase transaction on the node is on the replica too, and in-doubt recovery finishes it.
@@ -32,7 +37,7 @@ use serde_json::json;
 use super::Kind;
 use super::attach::target_of;
 use super::physical::STANDBY_LABEL;
-use super::spec::{ADDRESS_LABELS, NodeSpec, sslmode_name};
+use super::spec::{ADDRESS_LABELS, NodeSpec, POD_LABEL, sslmode_name};
 use super::steps::{StepCtx, connect_node, in_recovery};
 use super::{OpError, Pg, Target, load_catalog};
 use crate::catalog::{Catalog, NodeId, NodeState, quote_literal};
@@ -78,6 +83,22 @@ pub async fn precheck(
 			Kind::NodeNameTaken,
 			format!(
 				"{} is another node of the cluster, not a replica",
+				spec.name
+			),
+		));
+	}
+	// The replica takes the node's place under its own name: one no node had while active (a
+	// change stream keys a node's records by its name, `plan::new_node`).
+	if spec.name != n.name
+		&& super::plan::node_history(app)
+			.await?
+			.retired
+			.contains(&spec.name)
+	{
+		return Err(OpError::refused(
+			Kind::NodeNameRetired,
+			format!(
+				"a node of this cluster was named {} before; a name is never given to a second node, so the replica needs another",
 				spec.name
 			),
 		));
@@ -149,6 +170,11 @@ async fn replica_report(
 	Ok(json!({"replica": spec.name, "streams_from": node_host, "replayed_lsn": replayed}))
 }
 
+/// Whether the node's row already says the replica's address: the cut is done.
+fn already_cut(host: &str, port: u16, dbname: &str, spec: &NodeSpec) -> bool {
+	host == spec.host && port == spec.port && dbname == spec.dbname
+}
+
 /// The `host=` of a libpq conninfo string, quoted or not.
 fn conninfo_host(conninfo: &str) -> Option<&str> {
 	conninfo.split_whitespace().find_map(|kv| {
@@ -196,8 +222,9 @@ async fn check(
 		.get(&node)
 		.ok_or_else(|| OpError::refused(Kind::NoSuchNode, format!("there is no {node}")))?
 		.clone();
-	if n.name == spec.name {
-		// A resume after the catalog already names the replica: nothing left but the routers.
+	if already_cut(&n.host, n.port, &n.dbname, spec) {
+		// A resume after the catalog already names the replica: nothing left but the routers. By
+		// address: a replica that keeps the node's name has it before it is promoted.
 		return cx.save(h, json!({"phase": "promoted"})).await;
 	}
 	let mut r = Pg::connect(&cx.app, &target_of(&cx.app, spec)).await?;
@@ -308,18 +335,24 @@ async fn promote(cx: &mut StepCtx, spec: &NodeSpec) -> Result<(), OpError> {
 
 /// A promoted copy waits on no standby until its host gives it one: the settings it came with
 /// may name its source's replica, and a primary waiting for a standby that is not there hangs
-/// every commit. ALTER SYSTEM cannot run inside a transaction block, so these are separate.
+/// every commit (`synchronous_standby_names`), or every logical reader
+/// (`synchronized_standby_slots`, 17 on). ALTER SYSTEM cannot run inside a transaction block, so
+/// these are separate.
 pub async fn clear_sync_wait(pg: &mut Pg) -> Result<(), OpError> {
-	let names = pg
-		.value("select current_setting('synchronous_standby_names')", &[])
-		.await?
-		.unwrap_or_default();
-	if names.is_empty() {
-		return Ok(());
+	let mut cleared = false;
+	for setting in ["synchronous_standby_names", "synchronized_standby_slots"] {
+		let v = pg
+			.value(&format!("select current_setting('{setting}', true)"), &[])
+			.await?
+			.unwrap_or_default();
+		if !v.is_empty() {
+			pg.simple(&format!("alter system reset {setting}")).await?;
+			cleared = true;
+		}
 	}
-	pg.simple("alter system reset synchronous_standby_names")
-		.await?;
-	pg.simple("select pg_reload_conf()").await?;
+	if cleared {
+		pg.simple("select pg_reload_conf()").await?;
+	}
 	Ok(())
 }
 
@@ -328,10 +361,12 @@ async fn cut(cx: &mut StepCtx, h: &mut Pg, node: NodeId, spec: &NodeSpec) -> Res
 		.as_str()
 		.unwrap_or_default()
 		.to_string();
-	let mut labels = spec.address_labels();
+	let mut labels = spec.node_labels();
 	labels["failed_over_from"] = json!(failed);
+	// The old server's `pod` goes with its addressing: a caller that names none leaves the name to say it.
 	let drop = ADDRESS_LABELS
 		.iter()
+		.chain([&POD_LABEL])
 		.map(|k| format!(" - '{k}'"))
 		.collect::<String>();
 	let rows = h
@@ -374,6 +409,20 @@ async fn cut(cx: &mut StepCtx, h: &mut Pg, node: NodeId, spec: &NodeSpec) -> Res
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_kept_name_is_not_a_failover_already_cut_only_the_address_is() {
+		let spec = NodeSpec::from_json(&json!({
+			"name": "n2", "host": "replica", "port": 5433, "dbname": "db", "sslmode": "disable", "pod": "r2"
+		}))
+		.unwrap();
+		// The node's row before the cut: its own name (kept by the replica), its own server.
+		assert!(!already_cut("node", 5432, "db", &spec));
+		// After it: the replica's address.
+		assert!(already_cut("replica", 5433, "db", &spec));
+		assert!(!already_cut("replica", 5432, "db", &spec));
+		assert_eq!(spec.node_labels(), json!({"pod": "r2"}));
+	}
 
 	#[test]
 	fn reads_the_host_a_standby_streams_from() {

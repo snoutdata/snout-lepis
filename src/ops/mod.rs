@@ -36,6 +36,7 @@ pub mod restore_point;
 pub mod schema;
 pub mod spec;
 pub mod steps;
+pub mod stream;
 pub mod transfer;
 
 use std::time::Duration;
@@ -886,7 +887,7 @@ pub fn token() -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 	use super::*;
 	use crate::catalog::Node;
 	use crate::config::SslMode;
@@ -910,6 +911,7 @@ mod tests {
 					home: id.0 == 1,
 					state: NodeState::Active,
 					server_version_num: Some(180_000),
+					pod: None,
 				},
 			);
 		}

@@ -6,13 +6,22 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::backend::{self, Backend};
-use crate::catalog::Node;
+use crate::catalog::{Node, quote_literal};
 use crate::config::NodeAddress;
 use crate::scram::ClientCredential;
 use crate::server::App;
 use crate::wire;
 
 pub type Rows = Vec<Vec<Option<String>>>;
+
+/// The replication origin Lepis's own writes carry: a change stream drops a
+/// transaction with an origin, so rows Lepis copies, replays or deletes while it moves data are
+/// never sent as the customer's changes.
+pub const ORIGIN: &str = "lepis";
+
+/// A node at Postgres 17 or 18 cannot share one origin between sessions: a second Lepis session
+/// writing there at once takes `lepis_2`, then `lepis_3`, up to this many.
+const ORIGIN_SPARES: u32 = 8;
 
 /// What went wrong, with the node's SQLSTATE when a node said it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,6 +118,8 @@ pub struct Pg {
 	b: Backend,
 	pub label: String,
 	address: NodeAddress,
+	/// This session writes under the `lepis` origin (`own_writes`).
+	own: bool,
 }
 
 impl Pg {
@@ -138,7 +149,113 @@ impl Pg {
 			b,
 			label: t.label.clone(),
 			address: t.address.clone(),
+			own: false,
 		})
+	}
+
+	/// From here on this session's writes are Lepis's own: every transaction it commits carries
+	/// the replication origin `lepis`, so a change stream drops it. Called by
+	/// every Lepis session that writes rows (a copy, a capture-log replay, a cleanup delete, a
+	/// cutover's TRUNCATE ONLY). Idempotent. The origin is made on the node if it is missing. On
+	/// Postgres 19 a second session shares it with the one holding it; on 17 and 18 it takes
+	/// `lepis_2` and on (`ORIGIN_SPARES`). Never for a session that writes a chunk-move marker
+	/// (`stream::emit_markers`), which must reach the readers.
+	pub async fn own_writes(&mut self) -> Result<(), OpError> {
+		if self.own {
+			return Ok(());
+		}
+		let shares =
+			self.value(
+				"select (current_setting('server_version_num')::int >= 190000)::text",
+				&[],
+			)
+			.await?
+			.as_deref() == Some("true");
+		let mut names = vec![ORIGIN.to_string()];
+		if !shares {
+			names.extend((2..=ORIGIN_SPARES).map(|i| format!("{ORIGIN}_{i}")));
+		}
+		let mut last = None;
+		for name in &names {
+			match self.take_origin(name, shares).await {
+				Ok(()) => {
+					self.own = true;
+					return Ok(());
+				}
+				Err(e) if e.is("55006") => last = Some(e),
+				Err(e) if e.is("42501") => {
+					return Err(OpError::new(format!(
+						"{}: Lepis's service login may not set a replication origin, which its own writes carry so a change stream leaves them out; make it SUPERUSER, or grant it EXECUTE on pg_replication_origin_create(text) and pg_replication_origin_session_setup",
+						self.label
+					)));
+				}
+				Err(e) => return Err(e),
+			}
+		}
+		Err(last.unwrap_or_else(|| OpError::new("no replication origin was free")))
+	}
+
+	/// Makes origin `name` if missing and sets this session up with it (sharing it, on 19, with
+	/// the session the refusal names).
+	async fn take_origin(&mut self, name: &str, shares: bool) -> Result<(), OpError> {
+		let lit = quote_literal(name);
+		self.simple(&format!(
+			"do $lepis_origin$ begin \
+			if not exists (select from pg_catalog.pg_replication_origin where roname = {lit}) then \
+			perform pg_catalog.pg_replication_origin_create({lit}); end if; \
+			exception when unique_violation then null; end $lepis_origin$"
+		))
+		.await?;
+		let mut tries = 0;
+		loop {
+			let e = match self
+				.simple(&format!(
+					"select pg_catalog.pg_replication_origin_session_setup({lit})"
+				))
+				.await
+			{
+				Ok(_) => return Ok(()),
+				Err(e) => e,
+			};
+			tries += 1;
+			let Some(pid) = holder_pid(&e.message).filter(|_| shares && e.is("55006")) else {
+				return Err(e);
+			};
+			match self
+				.simple(&format!(
+					"select pg_catalog.pg_replication_origin_session_setup({lit}, {pid})"
+				))
+				.await
+			{
+				Ok(_) => return Ok(()),
+				// The holder let go in between: take it, or share with whoever has it now.
+				Err(e) if tries < 3 => tracing::debug!("{}: origin {name}: {e}", self.label),
+				Err(e) => return Err(e),
+			}
+		}
+	}
+
+	/// Debug builds only: a statement that writes rows of a table that is not Lepis's own
+	/// bookkeeping, from a session not under the `lepis` origin, fails.
+	#[cfg(debug_assertions)]
+	fn check_own(&self, sql: &str) -> Result<(), OpError> {
+		match writes_rows(sql) {
+			Some(t) if !self.own => Err(OpError::new(format!(
+				"{}: Lepis wrote rows of {t} without the replication origin {ORIGIN} (Pg::own_writes first)",
+				self.label
+			))),
+			_ => Ok(()),
+		}
+	}
+
+	#[cfg(not(debug_assertions))]
+	fn check_own(&self, _sql: &str) -> Result<(), OpError> {
+		Ok(())
+	}
+
+	/// Whether this session writes under the `lepis` origin.
+	pub fn is_own(&self) -> bool {
+		self.own
 	}
 
 	/// The node's process id for this session (what `pg_blocking_pids` names).
@@ -148,6 +265,7 @@ impl Pg {
 
 	/// One or more statements in the simple protocol; the rows of all of them, as text.
 	pub async fn simple(&mut self, sql: &str) -> Result<Rows, OpError> {
+		self.check_own(sql)?;
 		wire::write_all(&mut self.b.stream, &wire::query(sql).encode()).await?;
 		let mut rows = Vec::new();
 		let mut error = None;
@@ -173,6 +291,7 @@ impl Pg {
 
 	/// One statement with text parameters (extended protocol).
 	pub async fn query(&mut self, sql: &str, params: &[&str]) -> Result<Rows, OpError> {
+		self.check_own(sql)?;
 		self.b.query(sql, params).await.map_err(|e| match e {
 			backend::BackendError::Refused(m) => node_error(&m, &self.label),
 			other => OpError::new(format!("{}: {other}", self.label)),
@@ -202,6 +321,68 @@ impl Pg {
 	pub async fn close(self) {
 		self.b.close().await;
 	}
+}
+
+/// The process id in "replication origin with ID 1 is already active for PID 123".
+fn holder_pid(message: &str) -> Option<i32> {
+	let at = message.rfind("PID ")? + 4;
+	let digits: String = message[at..]
+		.chars()
+		.take_while(char::is_ascii_digit)
+		.collect();
+	digits.parse().ok()
+}
+
+/// The table a statement writes rows of, by its text, when that is not Lepis's own bookkeeping
+/// (schemas `lepis` and `lepis_move`, `lepis_…` temporary tables): INSERT INTO, DELETE FROM,
+/// UPDATE … SET, TRUNCATE, MERGE INTO, COPY … FROM. A statement a DO block builds with format()
+/// is not seen; its literal text is. What the debug check of `own_writes` reads.
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
+fn writes_rows(sql: &str) -> Option<String> {
+	// `--` comments out: their words are not statements.
+	let lower: String = sql
+		.to_ascii_lowercase()
+		.lines()
+		.map(|l| l.split_once("--").map_or(l, |(code, _)| code))
+		.collect::<Vec<_>>()
+		.join("\n");
+	for statement in lower.split(';') {
+		let words: Vec<&str> = statement
+			.split(|c: char| c.is_whitespace() || c == '(' || c == ',')
+			.filter(|w| !w.is_empty())
+			.collect();
+		for (i, w) in words.iter().enumerate() {
+			let at = |k: usize| words.get(i + k).copied();
+			let target = match *w {
+				"insert" | "merge" if at(1) == Some("into") => at(2),
+				"delete" if at(1) == Some("from") => at(2),
+				"update" if at(2) == Some("set") => at(1),
+				"truncate" => {
+					let mut k = 1;
+					while matches!(at(k), Some("table" | "only")) {
+						k += 1;
+					}
+					at(k)
+				}
+				"copy" if i == 0 && words.contains(&"from") && !words.contains(&"to") => at(1),
+				_ => None,
+			};
+			let Some(t) = target.map(|t| t.replace('"', "")) else {
+				continue;
+			};
+			let ours = t.starts_with("lepis.")
+				|| t.starts_with("lepis_move.")
+				|| t.starts_with("lepis_")
+				|| t.starts_with("pg_temp")
+				|| t.starts_with('%')
+				|| t.starts_with('$')
+				|| t.starts_with('{');
+			if !ours {
+				return Some(t);
+			}
+		}
+	}
+	None
 }
 
 /// The service login's credential for a connection string a node uses to reach another node (a
@@ -258,11 +439,15 @@ pub enum Kind {
 	NotAdjacent,
 	RangesOnDifferentNodes,
 	AlreadyDone,
+	/// A readdress asked by an older primary than the row's last (`readdress.rs`).
+	StaleEpoch,
 	AlreadyDistributed,
 	NotGlobal,
 	NodeNotEmpty,
 	HomeNode,
 	NodeNameTaken,
+	/// A name a node of this cluster had while active, asked for again (`plan::new_node`).
+	NodeNameRetired,
 	NoTargetNode,
 	NothingToDo,
 	JobNotFailed,
@@ -284,7 +469,7 @@ pub enum Kind {
 }
 
 impl Kind {
-	pub const ALL: [Kind; 39] = [
+	pub const ALL: [Kind; 41] = [
 		Kind::NoSuchJob,
 		Kind::NoSuchKeyspace,
 		Kind::NoSuchNode,
@@ -301,11 +486,13 @@ impl Kind {
 		Kind::NotAdjacent,
 		Kind::RangesOnDifferentNodes,
 		Kind::AlreadyDone,
+		Kind::StaleEpoch,
 		Kind::AlreadyDistributed,
 		Kind::NotGlobal,
 		Kind::NodeNotEmpty,
 		Kind::HomeNode,
 		Kind::NodeNameTaken,
+		Kind::NodeNameRetired,
 		Kind::NoTargetNode,
 		Kind::NothingToDo,
 		Kind::JobNotFailed,
@@ -344,11 +531,13 @@ impl Kind {
 			Kind::NotAdjacent => "not_adjacent",
 			Kind::RangesOnDifferentNodes => "ranges_on_different_nodes",
 			Kind::AlreadyDone => "already_done",
+			Kind::StaleEpoch => "stale_epoch",
 			Kind::AlreadyDistributed => "already_distributed",
 			Kind::NotGlobal => "not_global",
 			Kind::NodeNotEmpty => "node_not_empty",
 			Kind::HomeNode => "home_node",
 			Kind::NodeNameTaken => "node_name_taken",
+			Kind::NodeNameRetired => "node_name_retired",
 			Kind::NoTargetNode => "no_target_node",
 			Kind::NothingToDo => "nothing_to_do",
 			Kind::JobNotFailed => "job_not_failed",
@@ -386,6 +575,64 @@ impl Kind {
 			| Kind::BadBound
 			| Kind::BadSetting => 400,
 			_ => 409,
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn names_the_session_holding_an_origin() {
+		assert_eq!(
+			holder_pid("replication origin with ID 1 is already active for PID 123"),
+			Some(123)
+		);
+		assert_eq!(holder_pid("permission denied"), None);
+	}
+
+	#[test]
+	fn sees_a_write_of_rows_and_passes_lepis_bookkeeping() {
+		for (sql, t) in [
+			("truncate only \"public\".\"t\"", "public.t"),
+			(
+				"lock table a in access exclusive mode;\ntruncate only a, b;\n",
+				"a",
+			),
+			(
+				"with d as (delete from \"app\".\"o\" where ctid = any (array (select 1))) select count(*) from d",
+				"app.o",
+			),
+			(
+				"begin; delete from t_c001; insert into t_c001 (a) select a from only t",
+				"t_c001",
+			),
+			("update public.t set v = 1", "public.t"),
+			("copy t (a, b) from stdin", "t"),
+			(
+				"do $$ begin if to_regclass('cron.job') is not null then delete from cron.job; end if; end $$",
+				"cron.job",
+			),
+		] {
+			assert_eq!(writes_rows(sql).as_deref(), Some(t), "{sql}");
+		}
+		for sql in [
+			"insert into lepis_move.mark (job_id, target, token) values (1, 2, 'x')",
+			"delete from lepis_move.cap_j1_s0 where id = any (array[4,6]::bigint[])",
+			"update lepis.job_step set detail = detail || '{}' where job_id = 1",
+			"insert into lepis.relation (a) values (1) on conflict (a) do update set kind = excluded.kind",
+			"create temp table if not exists lepis_retired_count (n bigint); truncate lepis_retired_count",
+			"execute format('insert into %s (%s) select %s from only %s', t, cols, cols, c.name)",
+			// A comment's words, and a chunk's publication mirror (finding 2's attach).
+			"-- the chunk's copy of that index (once\n-- made). select 1 from pg_class",
+			&crate::chunk::mirror_sql(&crate::ops::relation_name("app.t").unwrap(), 3),
+			"copy (select * from t) to stdout",
+			"select * from t for update",
+			"alter table t replica identity full",
+			"select pg_logical_emit_message(true, 'lepis.move', '{}')",
+		] {
+			assert_eq!(writes_rows(sql), None, "{sql}");
 		}
 	}
 }

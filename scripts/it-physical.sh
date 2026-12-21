@@ -59,14 +59,19 @@ done
 "$engine" exec "$primary" psql -U postgres -Atc 'select pg_reload_conf()' >/dev/null
 
 # The standby: a base backup of the primary, streaming from it (-R writes primary_conninfo and
-# standby.signal), started with the same settings.
+# standby.signal), started with the same settings. Through its own slot and with feedback, and a
+# dbname in its conninfo, so the test can sync the primary's failover slots to it (17 and later).
+# It carries a synchronized_standby_slots naming a slot it will not have once promoted, as a copy
+# of a primary with one does: the move clears it.
 data=/var/lib/postgresql/standby
 "$engine" run -d --name "$standby" --network "$net" -e PGPASSWORD=x --entrypoint bash \
 	"docker.io/library/postgres:$major" -c "
 	set -e
 	mkdir -p $data && chown postgres:postgres $data && chmod 700 $data
-	gosu postgres pg_basebackup -h $primary -U postgres -D $data -R -X stream -c fast
-	exec gosu postgres postgres -D $data ${settings[*]}" >/dev/null
+	gosu postgres pg_basebackup -d 'host=$primary user=postgres dbname=postgres' -C -S lepis_phys_sb \
+		-D $data -R -X stream -c fast
+	if [ $major -ge 17 ]; then echo \"synchronized_standby_slots = 'lepis_phys_sb'\" >> $data/postgresql.auto.conf; fi
+	exec gosu postgres postgres -D $data ${settings[*]} -c hot_standby_feedback=on" >/dev/null
 until [ "$("$engine" exec "$standby" psql -U postgres -h 127.0.0.1 -Atc 'select pg_is_in_recovery()' 2>/dev/null || true)" = "t" ]; do
 	if ! "$engine" ps -q -f "name=$standby" | grep -q .; then
 		"$engine" logs "$standby" >&2 || true
@@ -79,7 +84,8 @@ echo "== $standby is streaming from $primary (postgres:$major)" >&2
 
 # The standby's REPLICA (L16): a cascading standby of the standby, which follows it onto its new
 # timeline when the split promotes it, so it is a replica of node 2 by the time the test fails
-# node 2 over to it. The standby needs the same replication line its primary has.
+# node 2 over to it. The standby needs the same replication line its primary has. The copy carries
+# the standby's primary_slot_name (a slot on the primary, not on the standby): cleared.
 "$engine" exec "$standby" bash -c 'echo "host replication postgres all scram-sha-256" >> /var/lib/postgresql/standby/pg_hba.conf'
 "$engine" exec "$standby" psql -U postgres -h 127.0.0.1 -Atc 'select pg_reload_conf()' >/dev/null
 rdata=/var/lib/postgresql/replica
@@ -88,7 +94,7 @@ rdata=/var/lib/postgresql/replica
 	set -e
 	mkdir -p $rdata && chown postgres:postgres $rdata && chmod 700 $rdata
 	gosu postgres pg_basebackup -h $standby -U postgres -D $rdata -R -X stream -c fast
-	exec gosu postgres postgres -D $rdata ${settings[*]}" >/dev/null
+	exec gosu postgres postgres -D $rdata ${settings[*]} -c primary_slot_name=" >/dev/null
 until [ "$("$engine" exec "$replica" psql -U postgres -h 127.0.0.1 -Atc 'select pg_is_in_recovery()' 2>/dev/null || true)" = "t" ]; do
 	if ! "$engine" ps -q -f "name=$replica" | grep -q .; then
 		"$engine" logs "$replica" >&2 || true

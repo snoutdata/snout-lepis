@@ -63,7 +63,7 @@ names() {
 cleanup() {
 	[ -n "$run" ] || return 0
 	if [ -n "${LEPIS_FO_LOGS:-}" ]; then
-		for c in "$GA" "$GB" "$W" "$B"; do
+		for c in "$GA" "$GB" "$W" "$A" "$B"; do
 			echo "--- $c" >&2
 			"$engine" logs "$c" 2>&1 | tail -n "$LEPIS_FO_LOGS" >&2 || true
 		done

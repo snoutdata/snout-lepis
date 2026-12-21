@@ -92,6 +92,19 @@ pub fn cancelled() -> OpError {
 	}
 }
 
+/// The SQLSTATE-shaped code of `parked`, never one Postgres sends.
+pub const PARKED: &str = "LPARK";
+
+/// The step waits on something outside the job (a hold, a change stream): it has said why in its
+/// detail, and the runner goes on with other jobs and comes back to it (`engine.rs`).
+pub fn parked(why: impl Into<String>) -> OpError {
+	OpError {
+		code: Some(PARKED.into()),
+		message: why.into(),
+		kind: None,
+	}
+}
+
 pub async fn node_target(app: &App, c: &Catalog, id: NodeId) -> Result<Target, OpError> {
 	let n = c
 		.nodes
@@ -230,6 +243,11 @@ pub async fn run(cx: &mut StepCtx, h: &mut Pg, step: &Step) -> Result<(), OpErro
 		Step::TableCreate { node, table } => table_create(cx, h, *node, table).await,
 		// L8: physical when the one target is a standby of the source (`physical.rs`), else logical.
 		Step::Transfer(t) => {
+			// Nothing moves onto a node that is leaving; a move already under way finishes.
+			if cx.get("phase").is_none() {
+				let c = load_catalog(h).await?;
+				super::stream::refuse_removing_targets(h, &c, &t.targets).await?;
+			}
 			// Chunked tables move as whole chunk tables.
 			let mut after = load_catalog(h).await?;
 			t.change.apply(&mut after)?;
@@ -242,7 +260,43 @@ pub async fn run(cx: &mut StepCtx, h: &mut Pg, step: &Step) -> Result<(), OpErro
 			}
 		}
 		Step::Catalog(change) => {
+			// A node leaves only once its change streams have all of it (`stream.rs`, S-D); the
+			// nodes are kept in the detail, so a rerun after the catalog write drops their slots.
+			let c = load_catalog(h).await?;
+			let going: Vec<NodeId> = match cx.get("retiring").and_then(Value::as_array) {
+				Some(a) => a
+					.iter()
+					.filter_map(|v| v.as_i64())
+					.map(|v| NodeId(v as i32))
+					.collect(),
+				None => super::stream::removed_by(&c, change)?,
+			};
+			if !going.is_empty() {
+				cx.save(
+					h,
+					json!({"retiring": going.iter().map(|n| n.0).collect::<Vec<_>>()}),
+				)
+				.await?;
+			}
+			for &n in &going {
+				// Already removed (a rerun after the catalog write): only its slots are left to drop.
+				if c.nodes
+					.get(&n)
+					.is_some_and(|x| x.state == NodeState::Removed)
+				{
+					continue;
+				}
+				// It owns nothing before its retire position is written (`wait_streams`), and still
+				// nothing after the wait, which may have been long (a move onto it is refused; this
+				// is the check that it was).
+				refuse_if_owned(cx, h, n).await?;
+				super::stream::wait_streams(cx, h, &c, n).await?;
+				refuse_if_owned(cx, h, n).await?;
+			}
 			let epoch = change_catalog(h, change, "").await?;
+			for &n in &going {
+				super::stream::drop_stream_slots(cx, h, &c, n).await?;
+			}
 			cx.save(h, json!({"epoch": epoch})).await
 		}
 		Step::Fences { keyspace } => fences(cx, h, keyspace).await,
@@ -263,7 +317,9 @@ pub async fn run(cx: &mut StepCtx, h: &mut Pg, step: &Step) -> Result<(), OpErro
 		Step::NodeFailover { node, spec, fenced } => {
 			super::failover::run(cx, h, *node, spec, *fenced).await
 		}
-		Step::NodeReaddress { node, spec } => super::readdress::run(cx, h, *node, spec).await,
+		Step::NodeReaddress { node, spec, epoch } => {
+			super::readdress::run(cx, h, *node, spec, *epoch).await
+		}
 		Step::RestorePoint { name } => super::restore_point::run(cx, h, name).await,
 		Step::Dissolve => dissolve(cx, h).await,
 		Step::Dechunk { table } => {
@@ -271,6 +327,8 @@ pub async fn run(cx: &mut StepCtx, h: &mut Pg, step: &Step) -> Result<(), OpErro
 			if !c.chunked.contains(table) {
 				return Ok(());
 			}
+			// The chunks' rows go back into the heap: Lepis's own writes.
+			h.own_writes().await?;
 			let change = Change::Many(vec![
 				Change::Chunked {
 					name: table.clone(),
@@ -377,6 +435,8 @@ async fn dissolve(cx: &mut StepCtx, h: &mut Pg) -> Result<(), OpError> {
 	let extra = if owned.is_empty() {
 		String::new()
 	} else {
+		// The chunks' rows go back into the heaps: Lepis's own writes.
+		h.own_writes().await?;
 		format!("{};\n", crate::chunk::dechunk_sql(&owned))
 	};
 	let epoch = change_catalog(h, &Change::Many(forgot), &extra).await?;
@@ -467,6 +527,165 @@ pub async fn check_node(pg: &mut Pg) -> Result<Value, OpError> {
 	}))
 }
 
+/// A node being removed that owns something is refused, and its retire position forgotten: a rerun
+/// writes a new one, after whatever it came to own.
+async fn refuse_if_owned(cx: &mut StepCtx, h: &mut Pg, n: NodeId) -> Result<(), OpError> {
+	let now = load_catalog(h).await?;
+	let Some(why) = super::stream::owned(&now, n) else {
+		return Ok(());
+	};
+	cx.save(h, json!({ format!("retire_lsn_{}", n.0): null }))
+		.await?;
+	Err(OpError::refused(
+		Kind::NodeNotEmpty,
+		format!("{why}; drain it first"),
+	))
+}
+
+/// A node of the cluster, not removed, already at `spec`'s host, port and database (`except`: the
+/// node being inserted, on a rerun).
+pub fn address_taken(c: &Catalog, spec: &NodeSpec, except: Option<NodeId>) -> Option<OpError> {
+	c.nodes
+		.values()
+		.find(|n| {
+			Some(n.id) != except
+				&& n.state != NodeState::Removed
+				&& n.host == spec.host
+				&& n.port == spec.port
+				&& n.dbname == spec.dbname
+		})
+		.map(|n| {
+			OpError::refused(
+				Kind::NodeNameTaken,
+				format!(
+					"{}:{}/{} is {}'s address in this cluster",
+					spec.host, spec.port, spec.dbname, n.name
+				),
+			)
+		})
+}
+
+/// The end of a node row's insert: a rerun leaves the row as it is, and a row of the same node
+/// that never got as far as active and was removed (an add or attach that failed, run again with
+/// its name: `plan::new_node`) is written again, joining, at the new address.
+pub const REVIVE: &str = "on conflict (id) do update set host = excluded.host, port = excluded.port, \
+	dbname = excluded.dbname, sslmode = excluded.sslmode, state = 'joining', \
+	server_version_num = excluded.server_version_num, labels = excluded.labels \
+	where lepis.node.state = 'removed' and lepis.node.name = excluded.name";
+
+/// Writes a joining node's row (`row(id)`: its insert, then `lepis.bump()`) with its id taken in
+/// the same transaction, under an exclusive lock on `lepis.node_history`: the id the plan chose
+/// when it is still free (no row, no other node's name in the history) or already this node's
+/// (a rerun, or a failed add run again), else the next above every id the cluster has had (two
+/// adds planned before either wrote). A new id is written into the job's later steps, which the
+/// runner reads again after this one. Returns the id.
+pub async fn write_node(
+	cx: &StepCtx,
+	h: &mut Pg,
+	planned: NodeId,
+	name: &str,
+	row: impl Fn(NodeId) -> String,
+) -> Result<NodeId, OpError> {
+	h.simple("begin; lock table lepis.node_history in exclusive mode")
+		.await?;
+	let r = async {
+		let p = planned.0.to_string();
+		let mine = h
+			.value(
+				"select case when exists (select from lepis.node where id = $1::int) \
+				then (select (name = $2)::text from lepis.node where id = $1::int) \
+				else (not exists (select from lepis.node_history where id = $1::int and name <> $2))::text end",
+				&[&p, name],
+			)
+			.await?
+			.as_deref()
+			== Some("true");
+		let id = if mine {
+			planned
+		} else {
+			let next = h
+				.value(
+					"select (greatest((select max(id) from lepis.node), (select max(id) from lepis.node_history), 0) + 1)::text",
+					&[],
+				)
+				.await?
+				.and_then(|v| v.parse().ok())
+				.ok_or_else(|| OpError::new("no next node id"))?;
+			NodeId(next)
+		};
+		h.simple(&row(id)).await?;
+		if id != planned {
+			let later = h
+				.query(
+					"select n::text, args::text from lepis.job_step where job_id = $1 and n > $2",
+					&[&cx.job.to_string(), &cx.n.to_string()],
+				)
+				.await?;
+			for r in later {
+				let get = |i: usize| r.get(i).cloned().flatten().unwrap_or_default();
+				let mut args: Value = serde_json::from_str(&get(1)).unwrap_or(Value::Null);
+				remap_node_id(&mut args, planned.0, id.0);
+				h.query(
+					"update lepis.job_step set args = $3::jsonb where job_id = $1 and n = $2::int",
+					&[&cx.job.to_string(), &get(0), &args.to_string()],
+				)
+				.await?;
+			}
+			tracing::info!(job = cx.job, "{name}: id {planned} was taken meanwhile; written as {id}");
+		}
+		Ok::<NodeId, OpError>(id)
+	}
+	.await;
+	match r {
+		Ok(id) => {
+			h.simple("commit").await?;
+			Ok(id)
+		}
+		Err(e) => {
+			let _ = h.simple("rollback").await;
+			Err(e)
+		}
+	}
+}
+
+/// A step's args with node `from` named `to` instead: every key that names a node (`id`, `node`,
+/// `to`, `source`, `standby_of`), each of `targets`, and the owner of each of a keyspace's `ranges`.
+pub fn remap_node_id(v: &mut Value, from: i32, to: i32) {
+	let is = |x: &Value| x.as_i64() == Some(i64::from(from));
+	match v {
+		Value::Object(m) => {
+			for (k, x) in m.iter_mut() {
+				match k.as_str() {
+					"id" | "node" | "to" | "source" | "standby_of" if is(x) => *x = json!(to),
+					"targets" => {
+						if let Value::Array(a) = x {
+							for e in a.iter_mut().filter(|e| is(e)) {
+								*e = json!(to);
+							}
+						}
+					}
+					"ranges" => {
+						if let Value::Array(a) = x {
+							for r in a.iter_mut() {
+								if let Some(n) = r.get_mut(2).filter(|n| is(n)) {
+									*n = json!(to);
+								}
+							}
+						}
+					}
+					_ => remap_node_id(x, from, to),
+				}
+			}
+		}
+		Value::Array(a) => {
+			for x in a.iter_mut() {
+				remap_node_id(x, from, to);
+			}
+		}
+		_ => {}
+	}
+}
+
 async fn node_insert(
 	cx: &mut StepCtx,
 	h: &mut Pg,
@@ -483,23 +702,38 @@ async fn node_insert(
 		},
 		dbname: spec.dbname.clone(),
 	};
+	// Another node of the cluster at this address is refused before anything there is touched.
+	let c = load_catalog(h).await?;
+	if let Some(e) = address_taken(&c, spec, Some(id)) {
+		return Err(e);
+	}
 	let mut pg = Pg::connect(&cx.app, &t).await?;
 	let v = version(&mut pg).await?;
 	if let Some(m) = crate::catalog::version_refusal(&pg.label, v) {
 		return Err(OpError::refused(Kind::NodeUnsuitable, m));
 	}
-	let labels = spec.address_labels();
-	h.simple(&format!(
-		"begin; insert into lepis.node (id, name, host, port, dbname, sslmode, kind, state, server_version_num, labels) \
-		values ({}, {}, {}, {}, {}, '{}', 'data', 'joining', {v}, {}::jsonb) on conflict (id) do nothing; \
-		select lepis.bump(); commit",
-		id.0,
-		quote_literal(&spec.name),
-		quote_literal(&spec.host),
-		spec.port,
-		quote_literal(&spec.dbname),
-		sslmode_name(spec.sslmode),
-		quote_literal(&labels.to_string()),
+	let labels = spec.node_labels();
+	write_node(cx, h, id, &spec.name, |id| {
+		format!(
+			"insert into lepis.node (id, name, host, port, dbname, sslmode, kind, state, server_version_num, labels) \
+			values ({}, {}, {}, {}, {}, '{}', 'data', 'joining', {v}, {}::jsonb) {REVIVE}; select lepis.bump()",
+			id.0,
+			quote_literal(&spec.name),
+			quote_literal(&spec.host),
+			spec.port,
+			quote_literal(&spec.dbname),
+			sslmode_name(spec.sslmode),
+			quote_literal(&labels.to_string()),
+		)
+	})
+	.await?;
+	// A node from another cluster: the markers and origins that cluster left vouch for nothing
+	// here. Made again at once, empty, so their absence always means "not Lepis's". After the row,
+	// so only a server this cluster has taken as this node is cleared.
+	pg.simple(&format!(
+		"{}; {}",
+		super::stream::CLEAR_NODE_TABLES_SQL,
+		super::stream::node_tables_sql()
 	))
 	.await?;
 	Ok(())
@@ -798,6 +1032,8 @@ async fn cleanup(cx: &mut StepCtx, h: &mut Pg, node: Option<NodeId>) -> Result<(
 
 /// Deletes the rows of `rel` matching `filter`, `CLEANUP_BATCH` at a time.
 pub async fn delete_batched(pg: &mut Pg, rel: &RelationName, filter: &str) -> Result<u64, OpError> {
+	// Rows a node no longer owns, or a clone's copy: Lepis's own deletes, not the customer's.
+	pg.own_writes().await?;
 	let t = qualified(rel);
 	let mut total = 0u64;
 	loop {

@@ -25,6 +25,13 @@ allow = [
 confidence-threshold = 0.9
 unused-allowed-license = "allow"
 
+# webpki 0.22 (through mysql_async, Pheme's MySQL source) states no license in its manifest; its LICENSE is
+# ISC, which cargo-deny reads at 0.85. Pinned to that file: a different text fails again.
+[[licenses.clarify]]
+crate = "webpki"
+expression = "ISC"
+license-files = [{ path = "LICENSE", hash = 0x001c7e6c }]
+
 # Known vulnerabilities and unmaintained crates, from the RustSec database.
 [advisories]
 unmaintained = "workspace"

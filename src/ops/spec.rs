@@ -28,7 +28,20 @@ pub struct NodeSpec {
 	pub site: Option<String>,
 	pub site_host: Option<String>,
 	pub site_port: Option<u16>,
+	/// What runs the node, in the words of whoever runs the nodes (in SnoutData Cloud, its pod's ref):
+	/// kept in `lepis.node.labels` as `pod` by `node.add`, `node.attach` and `node.failover`, and by
+	/// `node.readdress` as it was. A failover may keep the node's name, so the name alone cannot say
+	/// which server holds the node after one (`POD_LABEL`).
+	pub pod: Option<String>,
 }
+
+/// The label that names what runs a node (`NodeSpec::pod`).
+pub const POD_LABEL: &str = "pod";
+
+/// What this router does that an older one does not, listed by `/v1/status` (`features`), so whoever
+/// drives it sends only what it takes. `node_pod`: `pod` is kept as `labels.pod`, and `node.failover`
+/// may keep the node's name (an older router read a kept name as a failover already cut).
+pub const FEATURES: [&str; 1] = ["node_pod"];
 
 /// The labels that say how other nodes reach a node (`NodeSpec`'s addressing). A node's row
 /// keeps the ones its spec names; a re-address or a failover replaces all of them at once.
@@ -103,6 +116,16 @@ impl NodeSpec {
 			site: opt_str(v, "site"),
 			site_host: opt_str(v, "site_host"),
 			site_port: opt_port(v, "site_port")?,
+			pod: match opt_str(v, "pod") {
+				None => None,
+				Some(p) if valid_pod(&p) => Some(p),
+				Some(p) => {
+					return Err(OpError::refused(
+						Kind::BadRequest,
+						format!("pod {p}: letters, digits, '-' and '_', at most 63"),
+					));
+				}
+			},
 		})
 	}
 
@@ -117,10 +140,21 @@ impl NodeSpec {
 			("site", self.site.as_ref().map(|s| json!(s))),
 			("site_host", self.site_host.as_ref().map(|s| json!(s))),
 			("site_port", self.site_port.map(|p| json!(p))),
+			("pod", self.pod.as_ref().map(|p| json!(p))),
 		] {
 			if let Some(x) = x {
 				v[k] = x;
 			}
+		}
+		v
+	}
+
+	/// The labels a node's row is written with: its addressing (`address_labels`) and what runs it
+	/// (`POD_LABEL`), when named.
+	pub fn node_labels(&self) -> Value {
+		let mut v = self.address_labels();
+		if let Some(p) = &self.pod {
+			v[POD_LABEL] = json!(p);
 		}
 		v
 	}
@@ -282,6 +316,9 @@ pub enum Op {
 	NodeReaddress {
 		node: NodeRef,
 		spec: NodeSpec,
+		/// The witness epoch of the guard asking (`guard/readdress.rs`): one older than the node's
+		/// last readdress is refused. None: asked by a person.
+		epoch: Option<i64>,
 	},
 	/// One named marker in every node's WAL with no two-phase decision in between (`restore_point.rs`).
 	RestorePoint {
@@ -357,6 +394,24 @@ fn readdress_spec(v: &Value) -> Result<NodeSpec, OpError> {
 	w["name"] = json!("");
 	w["sslmode"] = json!("disable");
 	NodeSpec::from_json(&w)
+}
+
+/// `epoch`, if given: a whole number from 0 (a guard's witness epoch).
+fn readdress_epoch(v: &Value) -> Result<Option<i64>, OpError> {
+	match v.get("epoch") {
+		None | Some(Value::Null) => Ok(None),
+		Some(x) => super::i64_of(x)
+			.filter(|e| *e >= 0)
+			.map(Some)
+			.ok_or_else(|| OpError::refused(Kind::BadRequest, "epoch is a whole number from 0")),
+	}
+}
+
+fn valid_pod(p: &str) -> bool {
+	!p.is_empty()
+		&& p.len() <= 63
+		&& p.chars()
+			.all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 fn opt_str(v: &Value, k: &str) -> Option<String> {
@@ -521,6 +576,7 @@ impl Op {
 			"node.readdress" => Op::NodeReaddress {
 				node: node_ref(v, "node")?,
 				spec: readdress_spec(v)?,
+				epoch: readdress_epoch(v)?,
 			},
 			"restore_point" => Op::RestorePoint {
 				name: opt_str(v, "name"),
@@ -627,6 +683,7 @@ pub enum Step {
 	NodeReaddress {
 		node: NodeId,
 		spec: NodeSpec,
+		epoch: Option<i64>,
 	},
 	RestorePoint {
 		name: String,
@@ -694,8 +751,8 @@ impl Step {
 			Step::NodeFailover { node, spec, fenced } => {
 				json!({"node": node.0, "spec": spec.to_json(), "fenced": fenced})
 			}
-			Step::NodeReaddress { node, spec } => {
-				json!({"node": node.0, "spec": spec.to_json()})
+			Step::NodeReaddress { node, spec, epoch } => {
+				json!({"node": node.0, "spec": spec.to_json(), "epoch": epoch})
 			}
 			Step::RestorePoint { name } => json!({"name": name}),
 			Step::Dissolve => json!({}),
@@ -772,6 +829,7 @@ impl Step {
 			"node.readdress" => Step::NodeReaddress {
 				node: node("node")?,
 				spec: NodeSpec::from_json(a.get("spec").unwrap_or(&Value::Null))?,
+				epoch: a.get("epoch").and_then(super::i64_of),
 			},
 			"restore_point" => Step::RestorePoint {
 				name: s(a, "name")?,
@@ -828,6 +886,19 @@ mod tests {
 		let plain = NodeSpec::from_json(&json!({"name": "n2", "host": "h2", "sslmode": "disable"}))
 			.unwrap();
 		assert_eq!(plain.address_labels(), json!({}));
+		// What runs the node: kept with the row's labels, never one of its addressing labels.
+		let with_pod =
+			NodeSpec::from_json(&json!({"name": "n", "host": "h", "pod": "abc-1_x"})).unwrap();
+		assert_eq!(with_pod.address_labels(), json!({}));
+		assert_eq!(with_pod.node_labels(), json!({"pod": "abc-1_x"}));
+		assert_eq!(with_pod.to_json()["pod"], "abc-1_x");
+		assert!(plain.to_json().get("pod").is_none());
+		for bad in ["", "a b", "x'y", &"a".repeat(64)] {
+			assert!(
+				NodeSpec::from_json(&json!({"name": "n", "host": "h", "pod": bad})).is_err(),
+				"{bad:?}"
+			);
+		}
 		assert!(plain.to_json().get("site").is_none());
 		let full = NodeSpec::from_json(&json!({
 			"name": "n2", "host": "10.0.0.6", "port": 15434, "sslmode": "disable",
@@ -849,7 +920,8 @@ mod tests {
 	fn readdress_reads_its_body() {
 		let op = Op::from_json(&json!({"op": "node.readdress", "node": "n2", "host": "10.0.0.6", "port": 15434, "site": "10.0.0.6"})).unwrap();
 		match &op {
-			Op::NodeReaddress { node, spec } => {
+			Op::NodeReaddress { node, spec, epoch } => {
+				assert_eq!(*epoch, None);
 				assert_eq!(node, &NodeRef::Name("n2".into()));
 				assert_eq!(
 					(spec.host.as_str(), spec.port, spec.site.as_deref()),
@@ -870,8 +942,24 @@ mod tests {
 				&json!({"name": "", "host": "h", "port": 15434, "sslmode": "disable", "site": "s"}),
 			)
 			.unwrap(),
+			epoch: Some(7),
 		};
 		assert_eq!(Step::from_json(st.kind(), &st.args()).unwrap(), st);
+		// A guard's epoch rides along; a bad one is refused.
+		let guard = Op::from_json(
+			&json!({"op": "node.readdress", "node": 2, "host": "h", "port": 5432, "epoch": 3}),
+		)
+		.unwrap();
+		assert!(matches!(guard, Op::NodeReaddress { epoch: Some(3), .. }));
+		for bad in [json!(-1), json!("x"), json!(1.5)] {
+			assert!(
+				Op::from_json(
+					&json!({"op": "node.readdress", "node": 2, "host": "h", "port": 5432, "epoch": bad})
+				)
+				.is_err(),
+				"{bad}"
+			);
+		}
 	}
 
 	#[test]

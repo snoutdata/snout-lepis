@@ -223,6 +223,9 @@ async fn a_standby_takes_half_a_keyspace_by_promotion() {
 			if not exists (select from pg_roles where rolname = 'phys_app') then
 				create role phys_app login password 'app-pw';
 			end if;
+			if not exists (select from pg_roles where rolname = 'snout_pheme') then
+				create role snout_pheme login;
+			end if;
 		end $$;
 		create schema physx;
 		create table physx.ledger (acct bigint not null, id bigint not null, note text, primary key (acct, id));
@@ -268,6 +271,80 @@ async fn a_standby_takes_half_a_keyspace_by_promotion() {
 			"the standby did not replay the setup"
 		);
 		tokio::time::sleep(Duration::from_millis(200)).await;
+	}
+	// Pheme's slots (17 and later): `cdc_pheme_it` with failover on, synced to the standby as the
+	// copy's, and `cdc_pheme_kept`, one the standby made of its own. After the promotion the first
+	// is the target's own, made fresh; the second is kept as it was.
+	let slots = one(
+		&home,
+		"select current_setting('server_version_num')::int >= 170000",
+	)
+	.await == "t";
+	if slots {
+		// Each slot in a transaction of its own: none may follow a write.
+		for sql in [
+			"drop publication if exists lepis_it_pheme; create publication lepis_it_pheme",
+			"select pg_create_logical_replication_slot('cdc_pheme_it', 'pgoutput', false, false, true)",
+			"select pg_create_logical_replication_slot('cdc_pheme_kept', 'pgoutput')",
+		] {
+			home.batch_execute(sql)
+				.await
+				.expect("the primary's pheme slots");
+		}
+		// The standby's own starts once the primary logs a snapshot it can start from.
+		let made = {
+			let standby = standby.clone();
+			tokio::spawn(async move {
+				admin_of(&standby)
+					.await
+					.batch_execute(
+						"select pg_create_logical_replication_slot('cdc_pheme_kept', 'pgoutput')",
+					)
+					.await
+			})
+		};
+		let deadline = Instant::now() + Duration::from_secs(60);
+		while !made.is_finished() {
+			assert!(
+				Instant::now() < deadline,
+				"the standby made no slot of its own"
+			);
+			home.batch_execute("select pg_log_standby_snapshot()")
+				.await
+				.unwrap();
+			tokio::time::sleep(Duration::from_millis(200)).await;
+		}
+		made.await.unwrap().expect("a slot of the standby's own");
+		// The synced one: the primary's slot moved past where the standby's would start, then synced.
+		loop {
+			assert!(
+				Instant::now() < deadline,
+				"cdc_pheme_it never synced to the standby"
+			);
+			home.batch_execute(
+				"select pg_replication_slot_advance('cdc_pheme_it', pg_current_wal_lsn()); select pg_log_standby_snapshot()",
+			)
+			.await
+			.unwrap();
+			tokio::time::sleep(Duration::from_millis(500)).await;
+			let _ = sb.batch_execute("select pg_sync_replication_slots()").await;
+			if one(
+				&sb,
+				"select coalesce((select synced and not temporary from pg_replication_slots where slot_name = 'cdc_pheme_it'), false)",
+			)
+			.await == "t"
+			{
+				break;
+			}
+		}
+		assert_eq!(
+			one(
+				&sb,
+				"select synced from pg_replication_slots where slot_name = 'cdc_pheme_kept'"
+			)
+			.await,
+			"f"
+		);
 	}
 
 	let config: HashMap<String, String> = [
@@ -483,35 +560,159 @@ async fn a_standby_takes_half_a_keyspace_by_promotion() {
 	// brought here whole, is distributed onto it from the home's rows alone: the clone's copy emptied,
 	// every row once, each on its owner (failed with 23514 or TableHasRows until 2026-12-14).
 	assert_eq!(
-		one(&home, "select coalesce(labels->>'cloned_from', 'none') from lepis.node where id = 2").await,
+		one(
+			&home,
+			"select coalesce(labels->>'cloned_from', 'none') from lepis.node where id = 2"
+		)
+		.await,
 		"1"
 	);
-	assert_eq!(one(&sb, "select count(*) from physx.later").await, "1500", "the clone's copy");
+	assert_eq!(
+		one(&sb, "select count(*) from physx.later").await,
+		"1500",
+		"the clone's copy"
+	);
 	// A node promoted before the label was kept is known by its system identifier: the label goes, so
 	// that is what this distribute finds it by.
-	home.batch_execute("update lepis.node set labels = labels - 'cloned_from' where id = 2; select lepis.bump()")
-		.await
-		.unwrap();
+	home.batch_execute(
+		"update lepis.node set labels = labels - 'cloned_from' where id = 2; select lepis.bump()",
+	)
+	.await
+	.unwrap();
 	admin
 		.op(json!({"op": "table.distribute", "table": "physx.later", "column": "acct", "keyspace": "acct", "heap": heap}))
 		.await;
 	let (l1, l2) = (later_rows(&home).await, later_rows(&sb).await);
-	assert!(l1.iter().all(|(a, _)| owner(*a) == 1), "node 1 holds rows of physx.later it does not own");
-	assert!(l2.iter().all(|(a, _)| owner(*a) == 2), "node 2 holds rows of physx.later it does not own");
-	assert_eq!(l1.len() + l2.len(), 1500, "physx.later: {} + {}", l1.len(), l2.len());
+	assert!(
+		l1.iter().all(|(a, _)| owner(*a) == 1),
+		"node 1 holds rows of physx.later it does not own"
+	);
+	assert!(
+		l2.iter().all(|(a, _)| owner(*a) == 2),
+		"node 2 holds rows of physx.later it does not own"
+	);
+	assert_eq!(
+		l1.len() + l2.len(),
+		1500,
+		"physx.later: {} + {}",
+		l1.len(),
+		l2.len()
+	);
 
 	// The promoted node: its copy of the global table and of Lepis's catalog are gone, its
 	// fence refuses a key it does not own, and the old owner's fence refuses the moved keys.
 	assert_eq!(one(&sb, "select count(*) from physx.plans").await, "0");
 	assert_eq!(one(&home, "select count(*) from physx.plans").await, "2");
+	// Of schema lepis only lepis.marker and lepis.origin are left (the copy's subscriptions'
+	// origins), the markers with the rows of the move's markers that n2 wrote at its promotion
+	// (and the home has the same, for the rows that left it).
 	assert_eq!(
 		one(
 			&sb,
-			"select count(*) from pg_namespace where nspname = 'lepis'"
+			"select coalesce(string_agg(c.relname, ',' order by c.relname), '') from pg_class c \
+			join pg_namespace n on n.oid = c.relnamespace where n.nspname in ('lepis', 'lepis_settling') \
+			and c.relkind in ('r', 'v', 'S')"
 		)
 		.await,
-		"0"
+		"marker,origin"
 	);
+	// The settle made schema lepis again: snout_pheme reads both tables there, as before.
+	assert_eq!(
+		one(
+			&sb,
+			"select has_schema_privilege('snout_pheme', 'lepis', 'usage') \
+			and has_table_privilege('snout_pheme', 'lepis.marker', 'select') \
+			and has_table_privilege('snout_pheme', 'lepis.origin', 'select') \
+			and not has_table_privilege('snout_pheme', 'lepis.marker', 'insert')"
+		)
+		.await,
+		"t",
+		"snout_pheme lost its grants on the promoted node"
+	);
+	let marked = "select coalesce(string_agg(chunk || ':' || from_node || '>' || to_node || '@' || epoch, ',' order by chunk), '') \
+		from lepis.marker where prefix = 'lepis.move' and to_node = 'n2'";
+	let on_n2 = one(&sb, marked).await;
+	assert!(
+		on_n2.contains("acct#r"),
+		"no move marker row on n2: {on_n2:?}"
+	);
+	assert_eq!(
+		one(&home, marked).await,
+		on_n2,
+		"the two sides' marker rows differ"
+	);
+	assert_eq!(
+		one(
+			&sb,
+			"select count(*) from pg_class c, aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) a \
+			where c.oid = 'lepis.marker'::regclass and a.grantee = 0"
+		)
+		.await,
+		"0",
+		"PUBLIC may touch lepis.marker"
+	);
+	if slots {
+		// The promotion's switch point: where the target's own history starts.
+		let switch = one(
+			&sb,
+			"select split_part(pg_read_file('pg_wal/' || substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8) || '.history'), E'\\t', 2)",
+		)
+		.await;
+		assert!(switch.contains('/'), "no switch point: {switch:?}");
+		// The synced slot was replaced by a fresh one of the same name: unsynced, failover on, after
+		// the promotion, and its stream holds the cutover marker.
+		assert_eq!(
+			one(
+				&sb,
+				&format!(
+					"select synced::text || ',' || failover::text || ',' || (restart_lsn >= '{switch}')::text \
+					|| ',' || (confirmed_flush_lsn >= '{switch}')::text from pg_replication_slots where slot_name = 'cdc_pheme_it'"
+				)
+			)
+			.await,
+			"false,true,true,true",
+			"the target's cdc_pheme_it is not a fresh slot after its promotion at {switch}"
+		);
+		// Its copy's synchronized_standby_slots (a slot it has not) would hold every logical
+		// reader: cleared at the promotion.
+		assert_eq!(
+			one(&sb, "select current_setting('synchronized_standby_slots')").await,
+			"",
+			"the target kept its copy's synchronized_standby_slots"
+		);
+		let marker = one(
+			&sb,
+			"select count(*) from pg_logical_slot_peek_binary_changes('cdc_pheme_it', null, null, \
+			'proto_version', '1', 'publication_names', 'lepis_it_pheme', 'messages', 'true') \
+			where get_byte(data, 0) = 77 and position('lepis.move'::bytea in data) > 0",
+		)
+		.await;
+		assert_ne!(
+			marker, "0",
+			"the target's stream does not hold the cutover marker"
+		);
+		// The standby's own was kept: unsynced, where it was before the promotion.
+		assert_eq!(
+			one(
+				&sb,
+				&format!(
+					"select synced::text || ',' || (confirmed_flush_lsn < '{switch}')::text \
+					from pg_replication_slots where slot_name = 'cdc_pheme_kept'"
+				)
+			)
+			.await,
+			"false,true",
+			"the target's own unsynced slot was not kept"
+		);
+		// Nothing reads them: dropped, so they hold no WAL for the rest.
+		for c in [&sb, &home] {
+			c.batch_execute(
+				"select pg_drop_replication_slot(slot_name) from pg_replication_slots where slot_name like 'cdc\\_pheme\\_%'",
+			)
+			.await
+			.unwrap();
+		}
+	}
 	let moved = (1..10_000).find(|a| owner(*a) == 2).unwrap();
 	let kept = (1..10_000).find(|a| owner(*a) == 1).unwrap();
 	let e = home
@@ -542,7 +743,10 @@ async fn a_standby_takes_half_a_keyspace_by_promotion() {
 			let rep = admin_of(&replica).await;
 			assert_eq!(one(&rep, "select pg_is_in_recovery()").await, "t");
 			let (rh, rp) = replica.rsplit_once(':').unwrap();
-			let failover = json!({"op": "node.failover", "node": 2, "name": "n2r", "host": rh,
+			// It keeps the node's name (a change stream goes on reading it as node n2), and says the
+			// server that holds it now as `pod`. An older router read a kept name as a failover already
+			// cut and skipped the fence and the promotion; the fence's detail below is what says it did not.
+			let failover = json!({"op": "node.failover", "node": 2, "name": "n2", "pod": "n2r", "host": rh,
 				"port": rp.parse::<u16>().unwrap(), "dbname": "postgres", "sslmode": "disable"});
 			let (code, e) = admin
 				.call(
@@ -606,7 +810,23 @@ async fn a_standby_takes_half_a_keyspace_by_promotion() {
 				.unwrap();
 			assert_eq!(
 				(n2["name"].as_str(), n2["state"].as_str()),
-				(Some("n2r"), Some("active")),
+				(Some("n2"), Some("active")),
+				"{st}"
+			);
+			assert_eq!(
+				(
+					n2["labels"]["pod"].as_str(),
+					n2["labels"]["failed_over_from"].as_str()
+				),
+				(Some("n2r"), Some("n2")),
+				"{st}"
+			);
+			assert!(
+				st["features"]
+					.as_array()
+					.unwrap()
+					.iter()
+					.any(|f| f == "node_pod"),
 				"{st}"
 			);
 			assert!(ranges(&st, "acct").contains(&(upper.0, upper.1, 2)), "{st}");

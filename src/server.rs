@@ -79,7 +79,8 @@ impl App {
 			}
 			_ => (None, None),
 		};
-		let node_tls: crate::tls::SharedTls = Arc::new(std::sync::RwLock::new(tls::client_config(&config.home())?));
+		let node_tls: crate::tls::SharedTls =
+			Arc::new(std::sync::RwLock::new(tls::client_config(&config.home())?));
 		// A routing copy's node certificates, read now: one that is missing stops the router at
 		// start, not a client's statement later.
 		for (name, node) in &config.nodes.all() {
@@ -107,7 +108,10 @@ impl App {
 
 	/// The homes' TLS client configuration now.
 	pub fn node_tls(&self) -> Option<Arc<rustls::ClientConfig>> {
-		self.node_tls.read().unwrap_or_else(|e| e.into_inner()).clone()
+		self.node_tls
+			.read()
+			.unwrap_or_else(|e| e.into_inner())
+			.clone()
 	}
 
 	/// The catalog a new statement is routed with. A session takes one snapshot per batch, so a

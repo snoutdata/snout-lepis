@@ -390,7 +390,9 @@ async fn a_cluster_is_taken_apart_with_every_row_kept() {
 	for (_, a) in &nodes {
 		connect(a, "postgres", "x")
 			.await
-			.batch_execute("drop event trigger pgrst_ddl_watch; drop event trigger pgrst_drop_watch")
+			.batch_execute(
+				"drop event trigger pgrst_ddl_watch; drop event trigger pgrst_drop_watch",
+			)
 			.await
 			.unwrap();
 	}

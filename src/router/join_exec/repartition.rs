@@ -743,6 +743,7 @@ mod tests {
 			home: false,
 			state: crate::catalog::NodeState::Active,
 			server_version_num: Some(180_000),
+			pod: None,
 		};
 		let s = setup_sql("pw", &[&peer]);
 		assert!(s.contains("create role lepis_shuffle login nosuperuser noinherit"));

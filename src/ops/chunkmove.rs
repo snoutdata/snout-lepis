@@ -481,7 +481,9 @@ async fn copy_extras(src: &mut Pg, dst: &mut Pg, rel: &RelationName) -> Result<(
 	Ok(())
 }
 
-/// The chunk joins the shell unless it already has.
+/// The chunk joins the shell unless it already has, and in the same transaction is put in every
+/// publication of the shell with its identity (`chunk::mirror_sql`): a publication the shell
+/// joined while the chunk was being filled is seen here.
 async fn attach(pg: &mut Pg, shell: &RelationName, n: u32) -> Result<(), OpError> {
 	let c = qualified(&chunk::chunk_relation(shell, n));
 	let joined = pg
@@ -490,8 +492,12 @@ async fn attach(pg: &mut Pg, shell: &RelationName, n: u32) -> Result<(), OpError
 			&[&c, &qualified(shell)],
 		)
 		.await?;
+	let mirror = chunk::mirror_sql(shell, n);
 	if joined.as_deref() == Some("0") {
-		pg.simple(&chunk::attach_sql(shell, n)).await?;
+		pg.simple(&format!("{}; {mirror}", chunk::attach_sql(shell, n)))
+			.await?;
+	} else {
+		pg.simple(&mirror).await?;
 	}
 	Ok(())
 }
@@ -513,6 +519,7 @@ async fn prepare(cx: &mut StepCtx, h: &mut Pg, t: &TransferSpec) -> Result<(), O
 		return cx.save(h, json!({"phase": "noop"})).await;
 	}
 	let mut src = connect_node(&cx.app, &before, t.source).await?;
+	src.own_writes().await?;
 	let sv = version(&mut src).await?;
 	let ks = after.keyspaces[&w.keyspace].clone();
 	src.simple(MARK_SQL).await?;
@@ -607,6 +614,7 @@ async fn prepare(cx: &mut StepCtx, h: &mut Pg, t: &TransferSpec) -> Result<(), O
 	let mut targets = BTreeMap::new();
 	for &n in w.moves.keys() {
 		let mut pg = connect_node(&cx.app, &before, n).await?;
+		pg.own_writes().await?;
 		pg.simple(MARK_SQL).await?;
 		let tv = version(&mut pg).await?;
 		if !ready {
@@ -724,6 +732,10 @@ async fn prepare(cx: &mut StepCtx, h: &mut Pg, t: &TransferSpec) -> Result<(), O
 			.await?
 			.as_deref() != Some("0");
 		if has_sub {
+			// Enabled first: a refresh is refused on a disabled one (a step resumed between its
+			// create and its enable).
+			pg.simple(&super::stream::enable_subscription_sql(&name, cx.job))
+				.await?;
 			pg.simple(&format!(
 				"alter subscription {} refresh publication with (copy_data = true)",
 				quote_ident(&name)
@@ -733,13 +745,16 @@ async fn prepare(cx: &mut StepCtx, h: &mut Pg, t: &TransferSpec) -> Result<(), O
 			let info = super::pg::conninfo(&cx.app, &peer, peer_port, &source_node);
 			pg.simple(&format!(
 				"create subscription {n} connection {} publication {n} \
-				with (slot_name = {s}, create_slot = true, copy_data = true, enabled = true)",
+				with (slot_name = {s}, create_slot = true, copy_data = true, enabled = false)",
 				quote_literal(&info),
 				n = quote_ident(&name),
 				s = quote_literal(&name),
 			))
 			.await?;
 		}
+		// Its origin in `lepis.origin` before it applies a row, then enabled (`stream.rs`).
+		pg.simple(&super::stream::enable_subscription_sql(&name, cx.job))
+			.await?;
 	}
 	cx.save(
 		h,
@@ -768,6 +783,7 @@ async fn fill(
 		})
 		.unwrap_or_default();
 	let started = Instant::now();
+	src.own_writes().await?;
 	src.simple(COPYING).await?;
 	let mut rows: u64 = cx.get("filled_rows").and_then(Value::as_u64).unwrap_or(0);
 	for (i, rel) in w.tables.iter().enumerate() {
@@ -892,6 +908,7 @@ fn named_rows(by: &[KeyColumn], keys: &BTreeSet<Vec<String>>) -> String {
 /// can still meet a row whose unique value another row gave up further on: it is run again with more
 /// of the log, and with all of it the chunks are exactly the heap at that snapshot.
 async fn replay(cx: &StepCtx, pg: &mut Pg, w: &Work, c: &Catalog) -> Result<u64, OpError> {
+	pg.own_writes().await?;
 	pg.simple(COPYING).await?;
 	let mut limits = [Some(REPLAY_BATCH), Some(REPLAY_BATCH * 20), None]
 		.into_iter()
@@ -1146,6 +1163,29 @@ async fn cutover(cx: &mut StepCtx, h: &mut Pg, t: &TransferSpec) -> Result<Optio
 	}
 }
 
+/// One marker per chunk that changes node (a split's halves and a conversion's kept chunks stay).
+fn move_markers(
+	c: &Catalog,
+	keyspace: &str,
+	moves: &BTreeMap<NodeId, Vec<u32>>,
+	source: NodeId,
+	epoch: i64,
+) -> Result<Vec<super::stream::MoveMarker>, OpError> {
+	let mut out = Vec::new();
+	for (&to, nums) in moves {
+		for &n in nums {
+			out.push(super::stream::MoveMarker::new(
+				c,
+				format!("{keyspace}#{n}"),
+				source,
+				to,
+				epoch,
+			)?);
+		}
+	}
+	Ok(out)
+}
+
 /// The source's half of the seal, as SQL in the cutover's transaction: a conversion's heap
 /// becomes the shell and keeps its chunks; every moved chunk leaves its publication and is
 /// retired.
@@ -1163,6 +1203,9 @@ fn seal_sql(job: i64, step: i32, w: &Work) -> String {
 			));
 			for &n in &w.keep {
 				s.push_str(&chunk::attach_sql(rel, n));
+				s.push_str(";\n");
+				// In the shell's publications, in the cutover's transaction.
+				s.push_str(&chunk::mirror_sql(rel, n));
 				s.push_str(";\n");
 			}
 		}
@@ -1183,6 +1226,9 @@ fn seal_sql(job: i64, step: i32, w: &Work) -> String {
 			));
 			for &n in &w.keep {
 				s.push_str(&chunk::attach_sql(rel, n));
+				s.push_str(";\n");
+				// In the shell's publications, in the cutover's transaction.
+				s.push_str(&chunk::mirror_sql(rel, n));
 				s.push_str(";\n");
 			}
 		}
@@ -1217,6 +1263,10 @@ async fn try_cutover(
 	let c = load_catalog(h).await?;
 	let mut lock = connect_node(&cx.app, &c, t.source).await?;
 	let mut side = connect_node(&cx.app, &c, t.source).await?;
+	// The seal's TRUNCATE ONLY and the replays are Lepis's own writes; the markers are not.
+	lock.own_writes().await?;
+	side.own_writes().await?;
+	let mut marker = connect_node(&cx.app, &c, t.source).await?;
 	let mut snap_source = connect_node(&cx.app, &c, t.source).await?;
 	let mut watch = Vec::new();
 	let mut snaps = Vec::new();
@@ -1332,7 +1382,8 @@ async fn try_cutover(
 		pg.simple("begin isolation level repeatable read; select 1")
 			.await?;
 	}
-	// The targets' chunks join their shells (nothing routes there until the catalog says so).
+	// The targets' chunks join their shells (nothing routes there until the catalog says so),
+	// and every chunk of each table there is in the shell's publications.
 	for (n, pg) in watch.iter_mut() {
 		for rel in &w.tables {
 			for &num in &w.moves[n] {
@@ -1343,6 +1394,13 @@ async fn try_cutover(
 					)
 					.await;
 				}
+			}
+			if let Err(e) = pg.simple(&chunk::mirror_all_sql(rel)).await {
+				return give_up(
+					&mut lock,
+					format!("{n}: its chunks could not be put in their publications: {e}"),
+				)
+				.await;
 			}
 		}
 	}
@@ -1367,9 +1425,28 @@ async fn try_cutover(
 		)
 		.await;
 	}
-	let before = load_catalog(h).await?;
+	let mut before = load_catalog(h).await?;
 	let mut after = before.clone();
 	t.change.apply(&mut after)?;
+	// The move markers (`stream::mark_cutover`), on `marker` and `watch`: sessions with no origin.
+	let (keyspace, source) = (w.keyspace.clone(), t.source);
+	let moves = w.moves.clone();
+	let targets = watch.iter_mut().map(|(n, pg)| (*n, pg)).collect();
+	if let Err(e) = super::stream::mark_cutover(
+		cx,
+		h,
+		&mut before,
+		&mut after,
+		&t.change,
+		|c, _, epoch| move_markers(c, &keyspace, &moves, source, epoch),
+		(t.source, &mut marker),
+		targets,
+	)
+	.await
+	{
+		return give_up(&mut lock, format!("the move markers: {e}")).await;
+	}
+	marker.close().await;
 	let mark_cut = cx.save_sql(&json!({"phase": "cut"}));
 	let epoch = if same(&before, &after) {
 		h.simple(&format!("begin; {mark_cut} commit")).await?;
@@ -1441,6 +1518,8 @@ async fn seal_after_crash(cx: &mut StepCtx, h: &mut Pg, t: &TransferSpec) -> Res
 	let w = work(cx)?;
 	let c = load_catalog(h).await?;
 	let mut src = connect_node(&cx.app, &c, t.source).await?;
+	// The move's markers were written before its catalog write, so none is written again here.
+	src.own_writes().await?;
 	let first = w
 		.tables
 		.first()
@@ -1821,6 +1900,7 @@ mod tests {
 					home: i == 1,
 					state: NodeState::Active,
 					server_version_num: Some(180_000),
+					pod: None,
 				},
 			);
 		}

@@ -16,9 +16,9 @@ use serde_json::json;
 use super::Kind;
 use super::physical::{STANDBY_LABEL, standby_report};
 use super::spec::{NodeSpec, sslmode_name};
-use super::steps::{StepCtx, check_node, connect_node};
+use super::steps::{REVIVE, StepCtx, check_node, connect_node, write_node};
 use super::{OpError, Pg, Target, load_catalog};
-use crate::catalog::{Catalog, NodeId, quote_literal};
+use crate::catalog::{Catalog, NodeId, NodeState, quote_literal};
 use crate::server::App;
 
 pub fn target_of(app: &App, spec: &NodeSpec) -> Target {
@@ -40,8 +40,10 @@ pub async fn precheck(
 	c: &Catalog,
 	spec: &NodeSpec,
 	standby_of: NodeId,
+	id: NodeId,
 ) -> Result<serde_json::Value, OpError> {
-	if c.nodes.values().any(|n| n.name == spec.name) {
+	// Its own name again (an attach that failed, run again) is no other node's (`plan::new_node`).
+	if c.nodes.values().any(|n| n.name == spec.name && n.id != id) {
 		return Err(OpError::refused(
 			Kind::NodeNameTaken,
 			format!("a node named {} is already in the cluster", spec.name),
@@ -71,25 +73,31 @@ pub async fn run(
 	standby_of: NodeId,
 ) -> Result<(), OpError> {
 	let c = load_catalog(h).await?;
-	if !c.nodes.contains_key(&id) {
-		let report = precheck(&cx.app, &c, spec, standby_of).await?;
+	// Not written yet as this node (its id may have gone to another node meanwhile), or written
+	// by an attach that never got as far as active and was removed.
+	if c.nodes
+		.get(&id)
+		.is_none_or(|n| n.state == NodeState::Removed || n.name != spec.name)
+	{
+		let report = precheck(&cx.app, &c, spec, standby_of, id).await?;
 		let version = report["settings"]["server_version_num"]
 			.as_u64()
 			.unwrap_or(0);
-		let mut labels = spec.address_labels();
+		let mut labels = spec.node_labels();
 		labels[STANDBY_LABEL] = json!(standby_of.0);
-		h.simple(&format!(
-			"begin; insert into lepis.node (id, name, host, port, dbname, sslmode, kind, state, server_version_num, labels) \
-			values ({}, {}, {}, {}, {}, '{}', 'data', 'joining', {version}, {}::jsonb) on conflict (id) do nothing; \
-			select lepis.bump(); commit",
-			id.0,
-			quote_literal(&spec.name),
-			quote_literal(&spec.host),
-			spec.port,
-			quote_literal(&spec.dbname),
-			sslmode_name(spec.sslmode),
-			quote_literal(&labels.to_string()),
-		))
+		write_node(cx, h, id, &spec.name, |id| {
+			format!(
+				"insert into lepis.node (id, name, host, port, dbname, sslmode, kind, state, server_version_num, labels) \
+				values ({}, {}, {}, {}, {}, '{}', 'data', 'joining', {version}, {}::jsonb) {REVIVE}; select lepis.bump()",
+				id.0,
+				quote_literal(&spec.name),
+				quote_literal(&spec.host),
+				spec.port,
+				quote_literal(&spec.dbname),
+				sslmode_name(spec.sslmode),
+				quote_literal(&labels.to_string()),
+			)
+		})
 		.await?;
 		cx.save(h, json!({"attached": report})).await?;
 	}

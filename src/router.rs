@@ -814,7 +814,8 @@ impl Router {
 					Ok(stmts) => {
 						!stmts.is_empty()
 							&& stmts.iter().all(|st| {
-								st.tx.is_none() && st.session.is_none() && st.session_bound.is_none()
+								st.tx.is_none()
+									&& st.session.is_none() && st.session_bound.is_none()
 							})
 					}
 					Err(_) => false,
@@ -7391,7 +7392,10 @@ async fn newer_catalog(app: Arc<App>, epoch: i64) {
 
 /// Whether an error's text names, in quotes, a chunk table (`<t>_cNNN`) of one of the `chunked`
 /// tables, with its schema or without.
-fn names_chunk_of(text: &str, chunked: &std::collections::BTreeSet<crate::catalog::RelationName>) -> bool {
+fn names_chunk_of(
+	text: &str,
+	chunked: &std::collections::BTreeSet<crate::catalog::RelationName>,
+) -> bool {
 	text.split('"').any(|word| {
 		word.rsplit_once("_c").is_some_and(|(base, digits)| {
 			digits.len() >= 3
@@ -7659,7 +7663,10 @@ mod tests {
 		assert!(says("orders_c035"));
 		assert!(says("shop.orders_c1035"));
 		assert!(!says("shop.orders"));
-		assert!(!says("shop.orders_c35"), "a chunk has three digits at least");
+		assert!(
+			!says("shop.orders_c35"),
+			"a chunk has three digits at least"
+		);
 		assert!(!says("shop.returns_c035"), "not a chunked table");
 		assert!(!says("other.orders_c035"), "another schema's");
 	}
@@ -7740,6 +7747,7 @@ mod tests {
 				home: true,
 				state: NodeState::Active,
 				server_version_num: Some(180_000),
+				pod: None,
 			},
 		);
 		let (mut client, router_side) = tokio::io::duplex(1 << 16);
@@ -7825,6 +7833,7 @@ mod tests {
 				home: true,
 				state: NodeState::Active,
 				server_version_num: Some(180_000),
+				pod: None,
 			},
 		);
 		c.keyspaces.insert(

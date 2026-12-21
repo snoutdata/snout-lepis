@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Against real Postgres: a data node that is a guarded pair, whose guard tells the routers where it is. A
+# home, and the data node's primary and its synchronous standby (pg_basebackup -R, streaming as
+# `b`); tests/guard_node.rs runs the router, its admin API, a witness and both guards in process,
+# kills the primary's postmaster and its guard, and checks that the standby is promoted, its guard
+# re-addresses the node in the catalog, and writes go there, with no control plane.
+#
+#   bash scripts/it-guard-node.sh          postgres:19
+#   bash scripts/it-guard-node.sh 17       postgres:17
+#
+# The primary's postmaster is not its container's PID 1 (no exec), so the test can kill it as a
+# crash would. Everything is named lepis-gn-<pid>-* and removed after, by name.
+set -euo pipefail
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+stack="$(cd "$here/.." && pwd)"
+engine="${STACK_ENGINE:-docker}"
+major="${1:-19}"
+image="docker.io/library/postgres:$major"
+run="lepis-gn-$$"
+net="$run-net"
+home="$run-h"
+a="$run-a"
+b="$run-b"
+
+cleanup() {
+	if [ -n "${LEPIS_GN_LOGS:-}" ]; then
+		for c in "$a" "$b"; do
+			echo "--- $c" >&2
+			"$engine" logs "$c" 2>&1 | tail -n "$LEPIS_GN_LOGS" >&2 || true
+		done
+	fi
+	"$engine" rm -fv "$home" "$a" "$b" >/dev/null 2>&1 || true
+	"$engine" network rm "$net" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+# The settings a standby must match or exceed are given to both copies.
+settings=(-c password_encryption=scram-sha-256 -c wal_level=replica -c max_wal_senders=10
+	-c max_prepared_transactions=64 -c hot_standby=on)
+auth=(-e POSTGRES_PASSWORD=x -e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 -e POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256)
+
+ready() { # container
+	for _ in 1 2; do
+		until "$engine" exec "$1" psql -U postgres -Atc 'select 1' >/dev/null 2>&1; do
+			if ! "$engine" ps -q -f "name=$1" | grep -q .; then
+				"$engine" logs "$1" 2>&1 | tail -5 >&2
+				echo "$1 did not start" >&2
+				exit 1
+			fi
+			sleep 1
+		done
+		sleep 2
+	done
+}
+
+"$engine" network create "$net" >/dev/null
+"$engine" run -d --name "$home" --network "$net" "${auth[@]}" "$image" "${settings[@]}" >/dev/null
+"$engine" run -d --name "$a" --network "$net" "${auth[@]}" --entrypoint bash "$image" \
+	-c "docker-entrypoint.sh postgres ${settings[*]}; echo \"the primary exited \$?\"; sleep infinity" >/dev/null
+ready "$home"
+ready "$a"
+"$engine" exec "$a" bash -c 'echo "host replication postgres all scram-sha-256" >> "$PGDATA/pg_hba.conf"'
+"$engine" exec "$a" psql -U postgres -Atc 'select pg_reload_conf()' >/dev/null
+
+data=/var/lib/postgresql/standby
+"$engine" run -d --name "$b" --network "$net" -e PGPASSWORD=x --entrypoint bash "$image" -c "
+	set -e
+	mkdir -p $data && chown postgres:postgres $data && chmod 700 $data
+	gosu postgres pg_basebackup -h $a -U postgres -D $data -R -X stream -c fast
+	echo \"primary_conninfo = 'host=$a user=postgres password=x application_name=b'\" >> $data/postgresql.auto.conf
+	exec gosu postgres postgres -D $data ${settings[*]}" >/dev/null
+until [ "$("$engine" exec "$b" psql -U postgres -Atc 'select status from pg_stat_wal_receiver' 2>/dev/null || true)" = streaming ]; do
+	if ! "$engine" ps -q -f "name=$b" | grep -q .; then
+		"$engine" logs "$b" >&2 || true
+		echo "the standby did not start" >&2
+		exit 1
+	fi
+	sleep 1
+done
+echo "== $b streams from $a as b (postgres:$major)" >&2
+
+STACK_DEV_ARGS="--network $net -e LEPIS_GN_HOME=$home:5432 -e LEPIS_GN_A=$a:5432 -e LEPIS_GN_B=$b:5432 -e LEPIS_LOG" \
+	bash "$stack/scripts/dev.sh" cargo test -p snout-lepis --test guard_node -- --nocapture

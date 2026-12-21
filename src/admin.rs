@@ -26,6 +26,15 @@
 //! health sends `Authorization: Bearer <token>`). When the router has a certificate
 //! (`LEPIS_TLS_CERT`), the admin port is HTTPS with it; a non-loopback address without one is
 //! refused, so the token never crosses a network in the clear.
+//!
+//! `LEPIS_READDRESS_TOKEN` (optional, at least 16 characters, not the admin token): the secret of
+//! the per-node readdress tokens. A node's token is `readdress_token_for(secret, node id)`, the
+//! hex of HMAC-SHA256 keyed by the secret over the node's `lepis.node` id in decimal; it may only write a
+//! `node.readdress` job for that node (`POST /v1/jobs`) and read a `node.readdress` job of that
+//! node (`GET /v1/jobs/<id>`): any other call is refused (403), and a job of another node is as
+//! if the token were wrong (401). A data node's guard holds its node's token, never the secret or
+//! the admin token (`guard/readdress.rs`). Its write carries `epoch` (400 without), and a token not
+//! shaped as one (64 lowercase hex) is refused before the home is asked.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -37,7 +46,7 @@ use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tokio_rustls::TlsAcceptor;
 
-use crate::catalog::quote_literal;
+use crate::catalog::{Catalog, NodeId, quote_literal};
 use crate::ops::Kind;
 use crate::ops::advisor::{self, AdviceSettings};
 use crate::ops::engine;
@@ -55,6 +64,136 @@ const READ_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct AdminSettings {
 	pub addr: SocketAddr,
 	pub token: String,
+	/// `LEPIS_READDRESS_TOKEN`: allowed `node.readdress` alone.
+	pub readdress_token: Option<String>,
+}
+
+/// The tokens the admin API takes: the admin token, for everything, and the readdress token.
+#[derive(Clone, Debug, Default)]
+pub struct Tokens {
+	pub admin: String,
+	pub readdress: Option<String>,
+}
+
+impl From<String> for Tokens {
+	fn from(admin: String) -> Tokens {
+		Tokens {
+			admin,
+			readdress: None,
+		}
+	}
+}
+
+/// What a token presented may do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scope {
+	All,
+	Readdress,
+}
+
+/// The admin token's scope, or a readdress token's to be bound to its node once the request is
+/// read (any other token of a readdress token's shape presented while a readdress secret is set;
+/// the secret itself is no node's token).
+fn scope_of(tokens: &Tokens, presented: &str) -> Option<Scope> {
+	if constant_time_eq(presented.as_bytes(), tokens.admin.as_bytes()) {
+		return Some(Scope::All);
+	}
+	match &tokens.readdress {
+		Some(t)
+			if readdress_shaped(presented)
+				&& !constant_time_eq(presented.as_bytes(), t.as_bytes()) =>
+		{
+			Some(Scope::Readdress)
+		}
+		_ => None,
+	}
+}
+
+/// A node's readdress token: hex HMAC-SHA256 keyed by `LEPIS_READDRESS_TOKEN` over its id in decimal
+/// (what its guard names it by, and what the host that makes the guard knows).
+pub fn readdress_token_for(secret: &str, node_id: &str) -> String {
+	crate::scram::hmac(secret.as_bytes(), node_id.as_bytes())
+		.iter()
+		.map(|b| format!("{b:02x}"))
+		.collect()
+}
+
+/// What a node's readdress token is keyed over: its id in decimal ("2"), never `NodeId`'s display
+/// ("node 2"). The host (`lepisNodeReaddressToken`) and the guard's config use the same.
+pub fn readdress_key(id: NodeId) -> String {
+	id.0.to_string()
+}
+
+/// Whether `presented` has a readdress token's shape (64 lowercase hex), checked before the home is
+/// asked anything.
+fn readdress_shaped(presented: &str) -> bool {
+	presented.len() == 64
+		&& presented
+			.bytes()
+			.all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The node a `node.readdress` request (a job's args, or a body) names in `c`, as `readdress_key`.
+fn readdress_node_in(c: &Catalog, body: &Value) -> Option<String> {
+	let Ok(Op::NodeReaddress { node, .. }) = Op::from_json(body) else {
+		return None;
+	};
+	node.resolve(c)
+		.ok()
+		.filter(|id| c.nodes.contains_key(id))
+		.map(readdress_key)
+}
+
+/// The node a `node.readdress` request names, read from the catalog.
+async fn readdress_node(h: &mut Pg, body: &Value) -> Result<Option<String>, OpError> {
+	let c = load_catalog(h).await?;
+	Ok(readdress_node_in(&c, body))
+}
+
+/// Whether `presented` is the readdress token of some node of the catalog the router holds:
+/// checked before the home is dialled, so a token of no node opens nothing there.
+fn readdress_known(app: &App, secret: &str, presented: &str) -> bool {
+	app.catalog().is_some_and(|c| {
+		c.nodes.keys().any(|id| {
+			constant_time_eq(
+				presented.as_bytes(),
+				readdress_token_for(secret, &readdress_key(*id)).as_bytes(),
+			)
+		})
+	})
+}
+
+/// Whether `presented` is the readdress token of the node `body` names.
+async fn readdress_bound(h: &mut Pg, secret: &str, presented: &str, body: &Value) -> bool {
+	match readdress_node(h, body).await {
+		Ok(Some(id)) => constant_time_eq(
+			presented.as_bytes(),
+			readdress_token_for(secret, &id).as_bytes(),
+		),
+		_ => false,
+	}
+}
+
+fn wrong_token() -> (u16, Value) {
+	(
+		401,
+		error_body(
+			"unauthorized",
+			"unauthorized",
+			"send Authorization: Bearer <LEPIS_ADMIN_TOKEN>",
+		),
+	)
+}
+
+/// Whether the readdress token may make this call (a job it reads is checked once read).
+fn readdress_allows(method: &str, segments: &[&str], body: &Value) -> bool {
+	match (method, segments) {
+		("POST", ["v1", "jobs"]) => {
+			body.get("op").and_then(Value::as_str) == Some("node.readdress")
+		}
+		("GET", ["v1", "jobs", _]) => true,
+		_ => false,
+	}
 }
 
 impl AdminSettings {
@@ -72,7 +211,20 @@ impl AdminSettings {
 		if token.len() < 16 {
 			return Err("LEPIS_ADMIN_TOKEN must be at least 16 characters".into());
 		}
-		Ok(Some(AdminSettings { addr, token }))
+		let readdress_token = get("LEPIS_READDRESS_TOKEN");
+		if let Some(t) = &readdress_token {
+			if t.len() < 16 {
+				return Err("LEPIS_READDRESS_TOKEN must be at least 16 characters".into());
+			}
+			if *t == token {
+				return Err("LEPIS_READDRESS_TOKEN must not be LEPIS_ADMIN_TOKEN".into());
+			}
+		}
+		Ok(Some(AdminSettings {
+			addr,
+			token,
+			readdress_token,
+		}))
 	}
 }
 
@@ -88,7 +240,11 @@ pub fn spawn(app: &Arc<App>) {
 			tokio::spawn(async move {
 				match TcpListener::bind(s.addr).await {
 					Ok(l) => {
-						if let Err(e) = serve_admin(app, l, s.token, kick).await {
+						let tokens = Tokens {
+							admin: s.token,
+							readdress: s.readdress_token,
+						};
+						if let Err(e) = serve_admin_tokens(app, l, tokens, kick).await {
 							tracing::error!("admin API: {e}");
 						}
 					}
@@ -107,6 +263,16 @@ pub async fn serve_admin(
 	token: String,
 	kick: Arc<Notify>,
 ) -> std::io::Result<()> {
+	serve_admin_tokens(app, listener, token.into(), kick).await
+}
+
+/// `serve_admin` with the readdress token as well.
+pub async fn serve_admin_tokens(
+	app: Arc<App>,
+	listener: TcpListener,
+	tokens: Tokens,
+	kick: Arc<Notify>,
+) -> std::io::Result<()> {
 	let local = listener.local_addr()?;
 	let tls = match (&app.config.tls_cert, &app.config.tls_key) {
 		(Some(c), Some(k)) => {
@@ -123,7 +289,7 @@ pub async fn serve_admin(
 		)));
 	}
 	tracing::info!(%local, tls = tls.is_some(), "snout-lepis admin API listening");
-	let token = Arc::new(token);
+	let token = Arc::new(tokens);
 	loop {
 		let (tcp, _) = listener.accept().await?;
 		let (app, token, kick, tls) = (app.clone(), token.clone(), kick.clone(), tls.clone());
@@ -216,7 +382,7 @@ pub(crate) async fn read_request<S: AsyncRead + Unpin>(
 async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
 	mut s: S,
 	app: &Arc<App>,
-	token: &str,
+	token: &Tokens,
 	kick: &Arc<Notify>,
 ) {
 	let (status, body) = match tokio::time::timeout(READ_TIMEOUT, read_request(&mut s)).await {
@@ -277,7 +443,7 @@ fn op_error(e: OpError) -> (u16, Value) {
 	(status, body)
 }
 
-async fn handle(req: Request, app: &Arc<App>, token: &str, kick: &Arc<Notify>) -> (u16, Value) {
+async fn handle(req: Request, app: &Arc<App>, token: &Tokens, kick: &Arc<Notify>) -> (u16, Value) {
 	let path = req
 		.path
 		.split('?')
@@ -292,16 +458,9 @@ async fn handle(req: Request, app: &Arc<App>, token: &str, kick: &Arc<Notify>) -
 		.as_deref()
 		.and_then(|a| a.strip_prefix("Bearer "))
 		.unwrap_or_default();
-	if !constant_time_eq(presented.as_bytes(), token.as_bytes()) {
-		return (
-			401,
-			error_body(
-				"unauthorized",
-				"unauthorized",
-				"send Authorization: Bearer <LEPIS_ADMIN_TOKEN>",
-			),
-		);
-	}
+	let Some(scope) = scope_of(token, presented) else {
+		return wrong_token();
+	};
 	let body: Value = if req.body.is_empty() {
 		json!({})
 	} else {
@@ -319,11 +478,52 @@ async fn handle(req: Request, app: &Arc<App>, token: &str, kick: &Arc<Notify>) -
 			}
 		}
 	};
+	let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+	// What a readdress token may not do is refused before the home is asked anything.
+	if scope == Scope::Readdress {
+		if !readdress_allows(&req.method, &segments, &body) {
+			return (
+				403,
+				error_body(
+					"forbidden",
+					"forbidden",
+					"a readdress token writes and reads its node's node.readdress jobs only",
+				),
+			);
+		}
+		// A guard always sends its witness epoch: without it a stale guard's request could not be
+		// told from a fresh one.
+		if req.method == "POST" && body.get("epoch").is_none_or(Value::is_null) {
+			return (
+				400,
+				error_body(
+					"bad_request",
+					"bad_request",
+					"a node.readdress sent with a readdress token carries epoch",
+				),
+			);
+		}
+	}
+	if scope == Scope::Readdress
+		&& !readdress_known(
+			app,
+			token.readdress.as_deref().unwrap_or_default(),
+			presented,
+		) {
+		return wrong_token();
+	}
 	let mut h = match Pg::connect(app, &Target::home(app)).await {
 		Ok(h) => h,
 		Err(e) => return op_error(e),
 	};
-	let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+	if scope == Scope::Readdress {
+		// A write names its node in the body; a read's job is checked once read.
+		let secret = token.readdress.as_deref().unwrap_or_default();
+		if req.method == "POST" && !readdress_bound(&mut h, secret, presented, &body).await {
+			h.close().await;
+			return wrong_token();
+		}
+	}
 	let result = match (req.method.as_str(), segments.as_slice()) {
 		("GET", ["v1", "status"]) => status(&mut h).await.map(|v| (200, v)),
 		("GET", ["v1", "ops"]) => Ok((
@@ -349,7 +549,11 @@ async fn handle(req: Request, app: &Arc<App>, token: &str, kick: &Arc<Notify>) -
 		("POST", ["v1", "plan"]) => match plan_op(app, &mut h, &body).await {
 			Ok(v) => Ok((200, v)),
 			Err(e) => {
-				let op = body.get("op").and_then(Value::as_str).unwrap_or("?").to_string();
+				let op = body
+					.get("op")
+					.and_then(Value::as_str)
+					.unwrap_or("?")
+					.to_string();
 				if engine::ensure_jobs_schema(&mut h).await.unwrap_or(false) {
 					engine::record_refusal(&mut h, &op, &body, &e).await;
 				}
@@ -392,8 +596,31 @@ async fn handle(req: Request, app: &Arc<App>, token: &str, kick: &Arc<Notify>) -
 		("GET", ["v1", "jobs"]) => engine::list(&mut h, 50)
 			.await
 			.map(|v| (200, json!({"jobs": v}))),
-		("GET", ["v1", "jobs", id]) => match id.parse() {
-			Ok(id) => engine::show(&mut h, id).await.map(|v| (200, v)),
+		("GET", ["v1", "jobs", id]) => match id.parse::<i64>() {
+			Ok(id) => match engine::show(&mut h, id).await {
+				// A readdress token sees its own node's node.readdress jobs, and nothing else.
+				Ok(v) if scope == Scope::Readdress => {
+					let secret = token.readdress.as_deref().unwrap_or_default();
+					if v["op"] != "node.readdress"
+						|| !readdress_bound(&mut h, secret, presented, &v["args"]).await
+					{
+						h.close().await;
+						return wrong_token();
+					}
+					Ok((200, v))
+				}
+				// One it may not see and one that is not there are told apart for nobody but the
+				// admin token.
+				Err(_) if scope == Scope::Readdress => {
+					h.close().await;
+					return wrong_token();
+				}
+				other => other.map(|v| (200, v)),
+			},
+			Err(_) if scope == Scope::Readdress => {
+				h.close().await;
+				return wrong_token();
+			}
 			Err(_) => {
 				return (
 					404,
@@ -540,6 +767,7 @@ pub async fn status(h: &mut Pg) -> Result<Value, OpError> {
 	}
 	Ok(json!({
 		"catalog": true,
+		"features": crate::ops::spec::FEATURES,
 		"epoch": c.epoch,
 		"settings": Settings::from_json(&settings, &Value::Null).to_json(),
 		"advice_settings": AdviceSettings::from_json(&settings).to_json(),
@@ -653,6 +881,130 @@ pub async fn set_settings(h: &mut Pg, patch: &Value) -> Result<(), OpError> {
 mod tests {
 	use super::*;
 
+	/// The host's own code makes a data node's readdress token (`lepisNodeReaddressToken`, the built
+	/// `packages/snoutpod`), and this router checks it (`readdress_bound`): the two agree for the node's catalog
+	/// id, and a token made for another number (a row's ordinal, 508 before 2026-12-21) is refused. Run on purpose,
+	/// with node and the host built: `cargo test -p snout-lepis -- --ignored the_hosts_node_token`.
+	#[test]
+	#[ignore]
+	fn the_hosts_node_token_is_the_one_the_router_checks() {
+		let dist = concat!(
+			env!("CARGO_MANIFEST_DIR"),
+			"/../../snoutpod/dist/host/lepis.js"
+		);
+		assert!(
+			std::path::Path::new(dist).exists(),
+			"build packages/snoutpod first (npm run -s build): {dist}"
+		);
+		let script = format!(
+			"import('{dist}').then((m) => console.log([m.lepisReaddressToken('pw'), m.lepisNodeReaddressToken('pw', 2), m.lepisNodeReaddressToken('pw', 9)].join(' ')))"
+		);
+		let out = std::process::Command::new("node")
+			.args(["--input-type=module", "-e", &script])
+			.output()
+			.expect("node");
+		assert!(
+			out.status.success(),
+			"{}",
+			String::from_utf8_lossy(&out.stderr)
+		);
+		let text = String::from_utf8(out.stdout).unwrap();
+		let [secret, node_2, ordinal_9]: [&str; 3] = text
+			.split_whitespace()
+			.collect::<Vec<_>>()
+			.try_into()
+			.unwrap();
+		let id = crate::catalog::NodeId(2);
+		assert_eq!(readdress_token_for(secret, &readdress_key(id)), node_2);
+		assert_ne!(readdress_token_for(secret, &readdress_key(id)), ordinal_9);
+	}
+
+	#[test]
+	fn the_readdress_token_writes_and_reads_node_readdress_alone() {
+		let tokens = Tokens {
+			admin: "admin-token-of-sixteen".into(),
+			readdress: Some("readdress-token-sixteen".into()),
+		};
+		assert_eq!(
+			scope_of(&tokens, "admin-token-of-sixteen"),
+			Some(Scope::All)
+		);
+		// The secret itself is no node's token; any other is bound to its node once read.
+		assert_eq!(scope_of(&tokens, "readdress-token-sixteen"), None);
+		// The key is what `readdress_node_in` feeds it for node 2 of a catalog: "2", the host's.
+		let c = crate::ops::tests::cat(3, 2);
+		let key = readdress_node_in(
+			&c,
+			&json!({"op": "node.readdress", "node": 2, "host": "b", "port": 5432, "epoch": 1}),
+		)
+		.expect("node 2 named");
+		assert_eq!(key, "2", "the host keys it over the id in decimal");
+		let by_name = readdress_node_in(
+			&c,
+			&json!({"op": "node.readdress", "node": c.nodes[&NodeId(2)].name, "host": "b", "port": 5432}),
+		);
+		assert_eq!(by_name.as_deref(), Some("2"), "named by name, keyed by id");
+		assert_eq!(
+			readdress_node_in(
+				&c,
+				&json!({"op": "node.readdress", "node": 99, "host": "b", "port": 5432})
+			),
+			None
+		);
+		// The host's vector (snoutpod `lepis.test.ts`: `lepisNodeReaddressToken('pw', 2)`, keyed by
+		// `lepisReaddressToken('pw')`), over the key the router feeds it.
+		assert_eq!(
+			readdress_token_for(
+				"79c70dd5923d80ea73216525688f4b82f7acc2fb400741bd8cc5cb222fd5b3d2",
+				&key
+			),
+			"0a2553350cd5c9371c1bce1ffe6088668074fcbeb6213238915d5043a41e1c1b"
+		);
+		let n2 = readdress_token_for("readdress-token-sixteen", &key);
+		assert_eq!(scope_of(&tokens, &n2), Some(Scope::Readdress));
+		// A token of any other shape is refused before the home is asked.
+		for bad in [
+			"x",
+			"Bearer",
+			&n2.to_uppercase(),
+			&n2[..63],
+			&format!("{n2}0"),
+		] {
+			assert_eq!(scope_of(&tokens, bad), None, "{bad}");
+		}
+		assert_eq!(n2.len(), 64);
+		assert_ne!(n2, readdress_token_for("readdress-token-sixteen", "3"));
+		assert_ne!(n2, readdress_token_for("another-secret-of-16", "2"));
+		assert_eq!(scope_of(&tokens, ""), None);
+		assert_eq!(
+			scope_of(&Tokens::from("admin-token-of-sixteen".to_string()), ""),
+			None,
+			"no readdress token: an empty one is not it"
+		);
+		let readdress = json!({"op": "node.readdress", "node": 2, "host": "b", "port": 5432});
+		assert!(readdress_allows("POST", &["v1", "jobs"], &readdress));
+		assert!(readdress_allows("GET", &["v1", "jobs", "7"], &Value::Null));
+		for (m, path, body) in [
+			(
+				"POST",
+				&["v1", "jobs"][..],
+				json!({"op": "node.remove", "node": 2}),
+			),
+			("POST", &["v1", "jobs"][..], json!({})),
+			("POST", &["v1", "plan"][..], readdress.clone()),
+			("GET", &["v1", "jobs"][..], Value::Null),
+			("GET", &["v1", "status"][..], Value::Null),
+			("POST", &["v1", "jobs", "7", "cancel"][..], Value::Null),
+			(
+				"POST",
+				&["v1", "settings"][..],
+				json!({"pool_mode": "session"}),
+			),
+		] {
+			assert!(!readdress_allows(m, path, &body), "{m} {path:?}");
+		}
+	}
+
 	#[test]
 	fn router_settings_are_strings_and_the_rest_numbers() {
 		for ok in [
@@ -688,7 +1040,10 @@ mod tests {
 		);
 		// Transaction pooling unless the cluster chose session.
 		assert_eq!(router_settings_json(&json!({}))["pool_mode"], "transaction");
-		assert_eq!(router_settings_json(&json!({"pool_mode": "session"}))["pool_mode"], "session");
+		assert_eq!(
+			router_settings_json(&json!({"pool_mode": "session"}))["pool_mode"],
+			"session"
+		);
 		let shown = router_settings_json(
 			&json!({"read_replicas": {"n2": {"host": "h", "port": 6432, "sslmode": "require"}}}),
 		);

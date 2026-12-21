@@ -14,6 +14,10 @@
 //! | `POST /v1/clusters/<id>/moved` | the operator | `{"to": "host:port"}`, once frozen and taken over there: every call is answered with it |
 //! | `POST /v1/clusters/<id>/thaw` | the operator | a move given up before the pair was taken over elsewhere: the freeze ends |
 //!
+//! A cluster's id is one name, or two joined by `/` for a pair of a project's data node
+//! (`<project ref>/<node ref>`), sent in a path as `%2F` (`encodeURIComponent`) and kept in the
+//! file `<project ref>%2F<node ref>.json`.
+//!
 //! `PUT` with `"adopt": {"epoch", "primary", "standby", "eligible", "accept_loss"}` (a frozen state
 //! read from the witness the pair moves from) takes the pair over at that state instead of epoch 1;
 //! its lease starts at its first call.
@@ -89,6 +93,27 @@ impl WitnessConfig {
 	}
 }
 
+/// A cluster's id as a URL path segment and a file name carry it: the `/` of a pair that is a data
+/// node's (`<project ref>/<node ref>`, a data node's own pair) as `%2F`.
+pub fn encoded_id(id: &str) -> String {
+	id.replace('/', "%2F")
+}
+
+/// The id a path segment or a file name carries (`%2F` read as `/`), if it is one: one name, or two
+/// joined by `/`, each of 1-64 letters, digits, `-` or `_`. Every cluster is its own: its epoch, its
+/// lease, its token and its file, so a project's witness holds its home's pair and one per data node.
+pub fn decoded_id(raw: &str) -> Option<String> {
+	let id = raw.replace("%2F", "/").replace("%2f", "/");
+	let name = |p: &str| {
+		!p.is_empty()
+			&& p.len() <= 64
+			&& p.bytes()
+				.all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+	};
+	let parts: Vec<&str> = id.split('/').collect();
+	(parts.len() <= 2 && parts.iter().all(|p| name(p))).then_some(id)
+}
+
 struct Entry {
 	cluster: Cluster,
 	token_sha256: String,
@@ -125,8 +150,10 @@ impl Witness {
 			let (Some(cluster), Some(token)) = (cluster, token) else {
 				return Err(format!("{}: not a witness state file", path.display()));
 			};
+			// A pair of a data node (`<project>/<node>`) is kept as `<project>%2F<node>.json`.
+			let id = decoded_id(id).unwrap_or_else(|| id.to_string());
 			clusters.insert(
-				id.to_string(),
+				id,
 				Entry {
 					cluster,
 					token_sha256: token.to_string(),
@@ -148,8 +175,9 @@ impl Witness {
 
 	fn persist(&self, id: &str, e: &Entry) -> Result<(), String> {
 		let body = json!({"cluster": e.cluster.to_json(), "token_sha256": e.token_sha256});
-		let path = self.dir.join(format!("{id}.json"));
-		let tmp = self.dir.join(format!(".{id}.json.tmp"));
+		let file = encoded_id(id);
+		let path = self.dir.join(format!("{file}.json"));
+		let tmp = self.dir.join(format!(".{file}.json.tmp"));
 		let write = || -> std::io::Result<()> {
 			use std::io::Write;
 			let mut f = std::fs::File::create(&tmp)?;
@@ -183,15 +211,14 @@ impl Witness {
 		let Some(rest) = path.strip_prefix("/v1/clusters/") else {
 			return error(404, "no such path");
 		};
-		let (id, verb) = rest.split_once('/').unwrap_or((rest, ""));
-		if id.is_empty()
-			|| id.len() > 64
-			|| !id
-				.bytes()
-				.all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-		{
-			return error(400, "a cluster id is 1-64 letters, digits, - or _");
-		}
+		let (raw, verb) = rest.split_once('/').unwrap_or((rest, ""));
+		let Some(id) = decoded_id(raw) else {
+			return error(
+				400,
+				"a cluster id is one name, or two joined by / (sent as %2F), of 1-64 letters, digits, - or _",
+			);
+		};
+		let id = id.as_str();
 		let presented = authorization
 			.and_then(|a| a.strip_prefix("Bearer "))
 			.unwrap_or_default();
@@ -593,6 +620,150 @@ mod tests {
 			state["lease_left_ms"].as_u64().unwrap() > 1_000,
 			"a restart holds the lease a term"
 		);
+		std::fs::remove_dir_all(&d).unwrap();
+	}
+
+	#[test]
+	fn a_witness_holds_the_homes_pair_and_one_per_data_node_each_its_own() {
+		let d = dir("pairs");
+		let w = Witness::open(&d, OP).unwrap();
+		let op = format!("Bearer {OP}");
+		let home = "a19x3mjw9p0j1";
+		let nodes = [
+			"a19x3mjw9p0j1%2Fb2k4m6p8r0t1v",
+			"a19x3mjw9p0j1%2Fc3l5n7q9s1u2w",
+		];
+		let token = |i: usize| format!("{TOKEN}-{i}");
+		let put = |w: &Witness, id: &str, body: Value| {
+			w.handle(
+				"PUT",
+				&format!("/v1/clusters/{id}"),
+				Some(&op),
+				body.to_string().as_bytes(),
+			)
+		};
+		assert_eq!(
+			put(
+				&w,
+				home,
+				json!({"primary": "a", "standby": "b", "lease_ms": 2_000, "token": token(0)})
+			)
+			.0,
+			201
+		);
+		// One node's pair taken over at epoch 5 (its main the other copy), the other new at 1.
+		assert_eq!(
+			put(
+				&w,
+				nodes[0],
+				json!({"primary": "b", "standby": "a", "lease_ms": 3_000, "token": token(1),
+				"adopt": {"epoch": 5, "primary": "b", "standby": "a", "eligible": false}})
+			)
+			.0,
+			201
+		);
+		assert_eq!(
+			put(
+				&w,
+				nodes[1],
+				json!({"primary": "a", "standby": "b", "lease_ms": 2_000, "token": token(2)})
+			)
+			.0,
+			201
+		);
+		// Sent with a lowercase escape, it is the same pair.
+		assert_eq!(
+			put(
+				&w,
+				&nodes[1].replace("%2F", "%2f"),
+				json!({"primary": "a", "token": token(2)})
+			)
+			.0,
+			409
+		);
+		let renew = |w: &Witness, id: &str, t: &str, copy: &str, epoch: u64| {
+			w.handle(
+				"POST",
+				&format!("/v1/clusters/{id}/call"),
+				Some(&format!("Bearer {t}")),
+				Call::Renew {
+					copy: copy.into(),
+					epoch,
+				}
+				.to_json()
+				.to_string()
+				.as_bytes(),
+			)
+		};
+		// Each pair's token is its own, and each its own epoch and primary.
+		assert_eq!(renew(&w, nodes[0], &token(0), "b", 5).0, 401);
+		assert_eq!(renew(&w, nodes[0], &token(1), "b", 5).1["answer"], "lease");
+		assert_eq!(renew(&w, home, &token(0), "a", 1).1["answer"], "lease");
+		assert_eq!(renew(&w, nodes[1], &token(2), "a", 1).1["answer"], "lease");
+		assert_eq!(
+			renew(&w, nodes[1], &token(2), "a", 5).1["answer"],
+			"refused"
+		);
+		// A change to one pair leaves the others as they were.
+		assert_eq!(
+			w.handle(
+				"POST",
+				&format!("/v1/clusters/{}/standby", nodes[1]),
+				Some(&op),
+				br#"{"standby": null}"#
+			)
+			.0,
+			200
+		);
+		drop(w);
+		let w = Witness::open(&d, OP).unwrap();
+		let state = |id: &str| {
+			w.handle("GET", &format!("/v1/clusters/{id}"), Some(&op), b"")
+				.1
+		};
+		let (h, n0, n1) = (state(home), state(nodes[0]), state(nodes[1]));
+		assert_eq!(
+			(h["epoch"].as_u64(), h["standby"].as_str()),
+			(Some(1), Some("b"))
+		);
+		assert_eq!(
+			(
+				n0["epoch"].as_u64(),
+				n0["primary"].as_str(),
+				n0["lease_ms"].as_u64()
+			),
+			(Some(5), Some("b"), Some(3_000))
+		);
+		assert_eq!(
+			(n1["epoch"].as_u64(), n1["standby"].as_str()),
+			(Some(1), None)
+		);
+		// Each in a file of its own, the slash escaped, and nothing else in the directory.
+		let mut files: Vec<String> = std::fs::read_dir(&d)
+			.unwrap()
+			.map(|f| f.unwrap().file_name().to_string_lossy().into_owned())
+			.collect();
+		files.sort();
+		assert_eq!(
+			files,
+			[
+				format!("{home}%2Fb2k4m6p8r0t1v.json"),
+				format!("{home}%2Fc3l5n7q9s1u2w.json"),
+				format!("{home}.json"),
+			]
+		);
+		for bad in ["a%2Fb%2Fc", "a%2F", "%2Fb", "a%20b", "a.b"] {
+			assert_eq!(
+				w.handle("GET", &format!("/v1/clusters/{bad}"), Some(&op), b"")
+					.0,
+				400,
+				"{bad}"
+			);
+		}
+		assert_eq!(encoded_id("p/n"), "p%2Fn");
+		assert_eq!(decoded_id("p%2Fn").as_deref(), Some("p/n"));
+		assert_eq!(decoded_id("p/n").as_deref(), Some("p/n"));
+		assert_eq!(decoded_id(&"x".repeat(65)), None);
 		std::fs::remove_dir_all(&d).unwrap();
 	}
 

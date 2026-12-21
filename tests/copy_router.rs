@@ -507,7 +507,11 @@ async fn a_sharded_projects_copy_routes_by_the_addresses_it_was_given() {
 		.expect_err("n2 before the file names it");
 	assert_eq!(sqlstate(&e), "55000", "{e:?}");
 	// n2 added, and a second home that takes no writes (nothing listens there): the one in use stays.
-	std::fs::write(&targets, format!("# pins 1\nhome {home}\nhome 127.0.0.1:9\nnode n2 {front}\n")).expect("targets");
+	std::fs::write(
+		&targets,
+		format!("# pins 1\nhome {home}\nhome 127.0.0.1:9\nnode n2 {front}\n"),
+	)
+	.expect("targets");
 	let mut row = None;
 	for _ in 0..40 {
 		tokio::time::sleep(Duration::from_millis(250)).await;
@@ -533,8 +537,14 @@ async fn a_sharded_projects_copy_routes_by_the_addresses_it_was_given() {
 	// A file that does not parse changes nothing.
 	std::fs::write(&targets, "relay nowhere\n").expect("targets");
 	tokio::time::sleep(Duration::from_millis(1500)).await;
-	client.query_one("select 1", &[]).await.expect("the home, after a bad file");
-	assert!(!followed.is_finished(), "the copy's router (targets file) stopped");
+	client
+		.query_one("select 1", &[])
+		.await
+		.expect("the home, after a bad file");
+	assert!(
+		!followed.is_finished(),
+		"the copy's router (targets file) stopped"
+	);
 	followed.abort();
 	drop(client);
 	drop(db);

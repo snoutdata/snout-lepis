@@ -9,7 +9,9 @@
 //! - a commit is only ever acknowledged by the witness's primary of that moment;
 //! - whenever the witness holds a standby eligible, that standby has every acknowledged commit, so
 //!   a grant can never lose one (checked every tick, and at each handover and replacement);
-//! - with nothing broken, a write is acknowledged again (no copy is left fenced for good).
+//! - with nothing broken, a write is acknowledged again (no copy is left fenced for good);
+//! - a guard tells the catalog its copy is the node's (N4, `readdress::due`) only while the witness
+//!   holds it the primary at its epoch, and once healed the catalog names the witness's primary.
 //!
 //! Three copies (`a`, `b`, `c`): two in the pair, the third a spare a replacement brings in. Two
 //! witnesses: a pair may be moved from one to the other. An operator stands in for the control
@@ -24,6 +26,7 @@
 
 use super::decide::{Action, Change, Memory, Postgres, StandbySeen, SyncNames, decide};
 use super::old;
+use super::readdress;
 use super::run::{GuardState, in_tick_order};
 use super::witness::{Answer, Call, Cluster, Moving, Request, RequestKind};
 use serde_json::{Value, json};
@@ -280,6 +283,10 @@ struct World {
 	checked: Option<(String, u64, u64)>,
 	checked_upto: usize,
 	trace: Vec<String>,
+	/// The copies the catalog was told to name, in the order the jobs were written (and run); the
+	/// node starts at `a`. And the epoch each guard knows the catalog names its copy at.
+	catalog: Vec<usize>,
+	named: [Option<u64>; N],
 }
 
 fn index(name: &str) -> usize {
@@ -353,6 +360,8 @@ impl World {
 			checked: None,
 			checked_upto: 0,
 			trace: Vec::new(),
+			catalog: vec![0],
+			named: [None; N],
 		}
 	}
 
@@ -416,6 +425,8 @@ impl World {
 	/// The guard started (again), its version reading the state file: one it cannot read keeps it
 	/// down (an old guard on a copy a new one demoted, or left mid-step: it refuses to start).
 	fn restart_guard(&mut self, i: usize) {
+		// A new guard knows nothing of the catalog: it asks again once it holds the lease.
+		self.named[i] = None;
 		let c = &mut self.copies[i];
 		let sync_from = matches!(c.sync, Sync::Named(_)).then_some(c.wal.len() as u64);
 		// A redirect is followed in memory only: the definition's witness again.
@@ -818,12 +829,35 @@ impl World {
 				self.copies[i].sent = None;
 			}
 			self.persist(i);
+			self.readdress(i, pg);
 			// The archive is guarded in the tick that fences, never a tick later.
 			let c = &self.copies[i];
 			if c.role == Role::Primary && c.sync == Sync::Fenced && !c.archive_fenced {
 				self.fail(format!("{} fenced with its archive open", NAMES[i]));
 			}
 		}
+	}
+
+	/// The end of a new guard's tick on a data node's copy (`run.rs`): told the catalog when due,
+	/// with the reading the tick began with. A job is written only by the witness's primary.
+	fn readdress(&mut self, i: usize, pg: Postgres) {
+		let c = &self.copies[i];
+		if c.old || !readdress::due(&pg, &c.mem, self.now, T, self.named[i]) {
+			return;
+		}
+		let epoch = c.mem.epoch;
+		let pair = self.pair();
+		if pair.primary != NAMES[i] || pair.epoch != epoch {
+			self.fail(format!(
+				"{} told the catalog at epoch {epoch}, while the witness holds {} the primary at {}",
+				NAMES[i], pair.primary, pair.epoch
+			));
+		}
+		if self.catalog.last() != Some(&i) {
+			self.catalog.push(i);
+			self.log(format!("the catalog names {} (epoch {epoch})", NAMES[i]));
+		}
+		self.named[i] = Some(epoch);
 	}
 
 	fn fence(&mut self, i: usize) {
@@ -1441,6 +1475,14 @@ impl World {
 		if self.acked.len() <= before {
 			self.fail(format!("{what}: nothing commits once everything is back"));
 		}
+		// An old image does not tell the catalog (it predates N4); a new one has by now.
+		if !self.copies[p].old && self.catalog.last() != Some(&p) {
+			self.fail(format!(
+				"{what}: the catalog names {}, not the primary {}",
+				NAMES[*self.catalog.last().expect("starts with a")],
+				NAMES[p]
+			));
+		}
 	}
 }
 
@@ -1514,6 +1556,10 @@ fn a_dead_primary_is_replaced_within_two_leases() {
 	w.until(2 * T + 1_000, "promoted", |w| {
 		w.copies[1].role == Role::Primary
 	});
+	// A data node's: the catalog follows within a tick or two, and once.
+	w.until(1_000, "the catalog naming b", |w| w.catalog == [0, 1]);
+	w.run_for(T);
+	assert_eq!(w.catalog, [0, 1]);
 }
 
 #[test]

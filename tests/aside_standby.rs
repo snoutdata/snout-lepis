@@ -15,7 +15,9 @@ fn env(key: &str) -> Option<String> {
 
 /// A plain startup packet for `postgres` on `postgres`, and every byte the router answers until it closes.
 async fn answer(router: std::net::SocketAddr) -> Vec<u8> {
-	let mut s = tokio::net::TcpStream::connect(router).await.expect("connect");
+	let mut s = tokio::net::TcpStream::connect(router)
+		.await
+		.expect("connect");
 	let mut body = Vec::new();
 	body.extend_from_slice(&196608u32.to_be_bytes());
 	for (k, v) in [("user", "postgres"), ("database", "postgres")] {
@@ -60,5 +62,10 @@ async fn a_login_on_a_router_whose_home_is_a_standby_is_closed_before_a_word() {
 	tokio::spawn(server::serve(app, listener));
 	tokio::time::sleep(Duration::from_secs(4)).await;
 	let said = answer(router).await;
-	assert!(said.is_empty(), "the router answered {} bytes: {:?}", said.len(), String::from_utf8_lossy(&said));
+	assert!(
+		said.is_empty(),
+		"the router answered {} bytes: {:?}",
+		said.len(),
+		String::from_utf8_lossy(&said)
+	);
 }

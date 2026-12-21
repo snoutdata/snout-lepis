@@ -99,8 +99,7 @@ impl VerifierSource {
 					return Ok(value.and_then(|v| Verifier::parse(&v).ok()));
 				}
 				// The lookup itself refused; a connection the server ended (57P01) is made again below.
-				Err(e @ backend::BackendError::Refused(_))
-					if !matches!(&e, backend::BackendError::Refused(m) if crate::follow::ended_by_the_server(m)) =>
+				Err(e @ backend::BackendError::Refused(_)) if !matches!(&e, backend::BackendError::Refused(m) if crate::follow::ended_by_the_server(m)) =>
 				{
 					return Err(VerifierError::Refused(format!(
 						"the verifier query failed: {e}"

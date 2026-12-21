@@ -223,7 +223,9 @@ async fn prepare(cx: &mut StepCtx, h: &mut Pg, t: &TransferSpec) -> Result<(), O
 				if p.managed {
 					// Rows of the slice on a node that does not own them are old copies.
 					stale.push((rel.clone(), p.slice_target.clone()));
-				} else if super::steps::distributing(&before, rel) && super::steps::cloned(h, n, &mut src, pg).await? {
+				} else if super::steps::distributing(&before, rel)
+					&& super::steps::cloned(h, n, &mut src, pg).await?
+				{
 					// A node cloned from another: its copy of a table distributed now from global is the
 					// home's as of the clone, never its own (Joel, 2026-12-14).
 					stale.push((rel.clone(), "true".to_string()));
@@ -304,13 +306,16 @@ async fn prepare(cx: &mut StepCtx, h: &mut Pg, t: &TransferSpec) -> Result<(), O
 			let info = super::pg::conninfo(&cx.app, &peer, peer_port, source_node);
 			pg.simple(&format!(
 				"create subscription {n} connection {} publication {n} \
-				with (slot_name = {s}, create_slot = true, copy_data = true, enabled = true)",
+				with (slot_name = {s}, create_slot = true, copy_data = true, enabled = false)",
 				quote_literal(&info),
 				n = quote_ident(&name),
 				s = quote_literal(&name),
 			))
 			.await?;
 		}
+		// Its origin in `lepis.origin` before it applies a row, then enabled (`stream.rs`).
+		pg.simple(&super::stream::enable_subscription_sql(&name, cx.job))
+			.await?;
 	}
 	cx.save(
 		h,
@@ -610,10 +615,27 @@ async fn try_cutover(
 			s.max_write_pause.as_millis()
 		)));
 	}
-	// The catalog, and phase `cut`, in one transaction on the home node.
-	let before = load_catalog(h).await?;
+	// The catalog, and phase `cut`, in one transaction on the home node; first the move markers
+	// (`stream::mark_cutover`), on `side` and `watch`: sessions with no origin.
+	let mut before = load_catalog(h).await?;
 	let mut after = before.clone();
 	t.change.apply(&mut after)?;
+	let targets = watch.iter_mut().map(|(n, pg)| (*n, pg)).collect();
+	if let Err(e) = super::stream::mark_cutover(
+		cx,
+		h,
+		&mut before,
+		&mut after,
+		&t.change,
+		|b, a, epoch| super::stream::slice_markers(b, a, t.source, &t.targets, &t.tables, epoch),
+		(t.source, &mut side),
+		targets,
+	)
+	.await
+	{
+		let _ = lock.simple("rollback").await;
+		return Ok(Attempt::Retry(format!("the move markers: {e}")));
+	}
 	let mark_cut = cx.save_sql(&json!({"phase": "cut"}));
 	let epoch = if same(&before, &after) {
 		h.simple(&format!("begin; {mark_cut} commit")).await?;

@@ -79,6 +79,7 @@ impl Replica {
 			home: false,
 			state: of.state,
 			server_version_num: of.server_version_num,
+			pod: None,
 		}
 	}
 }

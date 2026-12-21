@@ -43,6 +43,7 @@ fn catalog() -> Catalog {
 				home: id.0 == 1,
 				state: NodeState::Active,
 				server_version_num: Some(180_000),
+				pod: None,
 			},
 		);
 	}

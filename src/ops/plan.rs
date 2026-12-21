@@ -310,13 +310,12 @@ pub async fn expand(app: &Arc<App>, c: &Catalog, op: &Op) -> Result<Vec<Step>, O
 		.ok_or_else(|| OpError::refused(Kind::CatalogInvalid, "the catalog has no home node"))?;
 	Ok(match op {
 		Op::NodeAdd(spec) => {
-			node_add(
-				app,
-				c,
-				spec,
-				c.nodes.keys().map(|n| n.0).max().unwrap_or(0) + 1,
-			)
-			.await?
+			let hist = node_history(app).await?;
+			let id = match new_node(c, spec, &hist)? {
+				Some(again) => again.0,
+				None => next_node_id(c, hist.high),
+			};
+			node_add(app, c, spec, id).await?
 		}
 		Op::NodeDrain { node, to } => {
 			let node = node.resolve(c)?;
@@ -841,9 +840,11 @@ pub async fn expand(app: &Arc<App>, c: &Catalog, op: &Op) -> Result<Vec<Step>, O
 		}],
 		Op::NodeAttach { spec, standby_of } => {
 			let standby_of = standby_of.resolve(c)?;
-			super::attach::precheck(app, c, spec, standby_of).await?;
+			let hist = node_history(app).await?;
+			let id = new_node(c, spec, &hist)?.unwrap_or(NodeId(next_node_id(c, hist.high)));
+			super::attach::precheck(app, c, spec, standby_of, id).await?;
 			vec![Step::NodeAttach {
-				id: NodeId(c.nodes.keys().map(|n| n.0).max().unwrap_or(0) + 1),
+				id,
 				spec: spec.clone(),
 				standby_of,
 			}]
@@ -857,12 +858,13 @@ pub async fn expand(app: &Arc<App>, c: &Catalog, op: &Op) -> Result<Vec<Step>, O
 				fenced: *fenced,
 			}]
 		}
-		Op::NodeReaddress { node, spec } => {
+		Op::NodeReaddress { node, spec, epoch } => {
 			let node = node.resolve(c)?;
-			super::readdress::precheck(app, c, node, spec).await?;
+			super::readdress::precheck(app, c, node, spec, *epoch).await?;
 			vec![Step::NodeReaddress {
 				node,
 				spec: spec.clone(),
+				epoch: *epoch,
 			}]
 		}
 		Op::RestorePoint { name } => {
@@ -911,17 +913,130 @@ pub fn only_home(c: &Catalog, home: NodeId) -> Result<(), OpError> {
 	))
 }
 
+/// The cluster's node history (`lepis.node_history`): the highest id a node has had, the names
+/// nodes had while active, and the names an unfinished job is adding a node under. Nothing for a
+/// catalog its jobs schema has not reached yet.
+pub struct NodeHistory {
+	pub high: i32,
+	pub retired: Vec<String>,
+	pub busy: Vec<String>,
+}
+
+pub async fn node_history(app: &App) -> Result<NodeHistory, OpError> {
+	let mut h = Pg::connect(app, &Target::home(app)).await?;
+	let r = async {
+		let busy = h
+			.query(
+				"select distinct s.args->'spec'->>'name' from lepis.job_step s join lepis.job j on j.id = s.job_id \
+				where j.state in ('pending', 'running', 'cancelling') and s.kind in ('node.insert', 'node.attach')",
+				&[],
+			)
+			.await?
+			.into_iter()
+			.filter_map(|r| r.first().cloned().flatten())
+			.collect();
+		if h.value(
+			"select (to_regclass('lepis.node_history') is not null)::text",
+			&[],
+		)
+		.await?
+		.as_deref()
+			!= Some("true")
+		{
+			return Ok(NodeHistory {
+				high: 0,
+				retired: Vec::new(),
+				busy,
+			});
+		}
+		let high = h
+			.value(
+				"select coalesce(max(id), 0)::text from lepis.node_history",
+				&[],
+			)
+			.await?
+			.and_then(|v| v.parse().ok())
+			.unwrap_or(0);
+		let retired = h
+			.query(
+				"select distinct name from lepis.node_history where active_at is not null order by 1",
+				&[],
+			)
+			.await?
+			.into_iter()
+			.filter_map(|r| r.first().cloned().flatten())
+			.collect();
+		Ok(NodeHistory {
+			high,
+			retired,
+			busy,
+		})
+	}
+	.await;
+	h.close().await;
+	r
+}
+
+/// A new node's id: above every id a node of the cluster has had (`high`, from the history), never
+/// the highest of the nodes left, so a removed node's id is never given again. A proposal: the
+/// insert takes it in its own transaction (`steps::write_node`).
+pub fn next_node_id(c: &Catalog, high: i32) -> i32 {
+	c.nodes.keys().map(|n| n.0).max().unwrap_or(0).max(high) + 1
+}
+
+/// The node `spec` names. `Some(id)`: a node of that name at that address that never got as far as
+/// active, whose add or attach failed or was cancelled (no job still writing it), so this is that
+/// add run again: its id again. `None`: a new node. Refused when another node has the name (one
+/// still being added, or the same name at another address, included), or a node had it while
+/// active (`retired`): a change stream keys a node's log and records by its name, so a name is
+/// never used for a second node.
+pub fn new_node(
+	c: &Catalog,
+	spec: &NodeSpec,
+	hist: &NodeHistory,
+) -> Result<Option<NodeId>, OpError> {
+	let name = &spec.name;
+	let once = hist.retired.iter().any(|r| r == name);
+	let taken = |why: String| Err(OpError::refused(Kind::NodeNameTaken, why));
+	if hist.busy.contains(name) {
+		return taken(format!(
+			"{name} is being added by a job not finished; wait for it, or cancel it"
+		));
+	}
+	match c.nodes.values().find(|n| &n.name == name) {
+		Some(n) if !once && matches!(n.state, NodeState::Joining | NodeState::Removed) => {
+			if (n.host.as_str(), n.port, n.dbname.as_str())
+				!= (spec.host.as_str(), spec.port, spec.dbname.as_str())
+			{
+				return taken(format!(
+					"a node named {name} ({}) was being added at {}:{}/{}; only that add run again may use the name",
+					n.id, n.host, n.port, n.dbname
+				));
+			}
+			Ok(Some(n.id))
+		}
+		Some(n) if n.state != NodeState::Removed => taken(format!(
+			"a node named {name} is already in the cluster ({})",
+			n.id
+		)),
+		_ if once => Err(OpError::refused(
+			Kind::NodeNameRetired,
+			format!(
+				"a node of this cluster was named {name} before; a name is never given to a second node (a change stream keeps each node's changes under its name), so choose another"
+			),
+		)),
+		_ => Ok(None),
+	}
+}
+
 async fn node_add(
 	app: &Arc<App>,
 	c: &Catalog,
 	spec: &NodeSpec,
 	id: i32,
 ) -> Result<Vec<Step>, OpError> {
-	if c.nodes.values().any(|n| n.name == spec.name) {
-		return Err(OpError::refused(
-			Kind::NodeNameTaken,
-			format!("a node named {} is already in the cluster", spec.name),
-		));
+	if let Some(e) = super::steps::address_taken(c, spec, Some(NodeId(id))) {
+		return Err(e);
 	}
 	// Refused now, with the setting to change, rather than when the job reaches it.
 	let t = Target {
@@ -1128,9 +1243,23 @@ async fn scale(
 	}
 	let mut steps = Vec::new();
 	if !add.is_empty() {
-		let first = c.nodes.keys().map(|n| n.0).max().unwrap_or(0) + 1;
+		let hist = node_history(app).await?;
+		let mut fresh = next_node_id(c, hist.high);
 		let mut after = c.clone();
-		for (next, spec) in (first..).zip(add) {
+		for (i, spec) in add.iter().enumerate() {
+			if add[..i].iter().any(|s| s.name == spec.name) {
+				return Err(OpError::refused(
+					Kind::NodeNameTaken,
+					format!("{} is named twice", spec.name),
+				));
+			}
+			let next = match new_node(c, spec, &hist)? {
+				Some(again) => again.0,
+				None => {
+					fresh += 1;
+					fresh - 1
+				}
+			};
 			steps.extend(node_add(app, c, spec, next).await?);
 			after.nodes.insert(
 				NodeId(next),
@@ -1144,6 +1273,7 @@ async fn scale(
 					home: false,
 					state: NodeState::Active,
 					server_version_num: None,
+					pod: None,
 				},
 			);
 		}
@@ -1475,7 +1605,10 @@ async fn read_room(app: &Arc<App>, c: &Catalog, n: NodeId) -> Result<Room, OpErr
 			.and_then(|v| v.trim().parse::<f64>().ok())
 	};
 	let wal = match pg
-		.value("select coalesce(sum(size), 0)::text from pg_ls_waldir()", &[])
+		.value(
+			"select coalesce(sum(size), 0)::text from pg_ls_waldir()",
+			&[],
+		)
 		.await
 	{
 		Ok(v) => v.and_then(|v| v.parse::<f64>().ok()),
@@ -1483,9 +1616,7 @@ async fn read_room(app: &Arc<App>, c: &Catalog, n: NodeId) -> Result<Room, OpErr
 		Err(_) => None,
 	};
 	Ok(Room {
-		limit_bytes: num(0)
-			.filter(|mb| *mb > 0.0)
-			.map(|mb| mb * 1024.0 * 1024.0),
+		limit_bytes: num(0).filter(|mb| *mb > 0.0).map(|mb| mb * 1024.0 * 1024.0),
 		used_bytes: num(1).unwrap_or(0.0),
 		wal_bytes: wal.or(num(2)).unwrap_or(0.0),
 	})
@@ -1522,6 +1653,7 @@ async fn room_check(
 					home: false,
 					state: NodeState::Joining,
 					server_version_num: None,
+					pod: None,
 				},
 			);
 		}
@@ -1562,7 +1694,11 @@ async fn room_check(
 			Step::Catalog(Change::NodeState {
 				node,
 				state: NodeState::Draining,
-			}) => Some(c.nodes.get(node).map_or(node.to_string(), |n| n.name.clone())),
+			}) => Some(
+				c.nodes
+					.get(node)
+					.map_or(node.to_string(), |n| n.name.clone()),
+			),
 			_ => None,
 		})
 		.collect();
@@ -1610,7 +1746,10 @@ async fn room_check(
 					format!(
 						"{name} has no room for this: about {} would arrive, which with room to work in needs {} free, and it has {} free of its {} disk. Nothing was moved; {keeps}",
 						human_bytes(bytes),
-						human_bytes((room.used_bytes + room.wal_bytes + bytes) * ROOM_MARGIN - room.used_bytes - room.wal_bytes),
+						human_bytes(
+							(room.used_bytes + room.wal_bytes + bytes) * ROOM_MARGIN
+								- room.used_bytes - room.wal_bytes
+						),
 						human_bytes(free),
 						human_bytes(limit),
 					),
@@ -1640,6 +1779,18 @@ pub async fn plan(
 		}
 		_ => (expand(app, &c, op).await?, None),
 	};
+	// Nothing moves onto a node that is leaving (draining, removed, or a node.remove not done).
+	let targets: Vec<NodeId> = steps
+		.iter()
+		.filter_map(|s| match s {
+			Step::Transfer(t) => Some(t.targets.clone()),
+			_ => None,
+		})
+		.flatten()
+		.collect();
+	if !targets.is_empty() {
+		super::stream::refuse_removing_targets(h, &c, &targets).await?;
+	}
 	let mut summary = summarize(app, &c, op, &steps, settings).await?;
 	summary["room"] = room_check(app, &c, &steps, &mut summary).await?;
 	if let Some(choices) = choices {
@@ -1660,6 +1811,138 @@ pub async fn plan(
 mod tests {
 	use super::*;
 	use crate::ops::tests::cat;
+
+	#[test]
+	fn a_node_name_is_never_given_twice_and_an_id_never_again() {
+		let mut c = cat(3, 3);
+		let n3 = c.nodes[&NodeId(3)].name.clone();
+		let hist = |retired: &[&str], busy: &[&str]| NodeHistory {
+			high: 0,
+			retired: retired.iter().map(|s| s.to_string()).collect(),
+			busy: busy.iter().map(|s| s.to_string()).collect(),
+		};
+		let spec = |name: &str, host: &str| {
+			NodeSpec::from_json(
+				&json!({"name": name, "host": host, "port": 5432, "dbname": "postgres"}),
+			)
+			.unwrap()
+		};
+		// Above every id the cluster has had, not the highest of the nodes left.
+		assert_eq!(next_node_id(&c, 0), 4);
+		assert_eq!(next_node_id(&c, 9), 10);
+		c.nodes.remove(&NodeId(3));
+		assert_eq!(
+			next_node_id(&c, 3),
+			4,
+			"a removed node's id is not given again"
+		);
+		// A new name: a new node.
+		assert_eq!(
+			new_node(&c, &spec("fresh", "h"), &hist(&[], &[])).unwrap(),
+			None
+		);
+		// Another node's name, or one a node had while active, is refused.
+		let n2 = c.nodes[&NodeId(2)].name.clone();
+		assert_eq!(
+			new_node(&c, &spec(&n2, "h"), &hist(&[], &[]))
+				.unwrap_err()
+				.kind,
+			Some(Kind::NodeNameTaken)
+		);
+		assert_eq!(
+			new_node(&c, &spec(&n3, "h"), &hist(&[&n3], &[]))
+				.unwrap_err()
+				.kind,
+			Some(Kind::NodeNameRetired)
+		);
+		// One that never got as far as active (joining, or removed so), whose add stopped, is that
+		// add run again at the same address; still being added, or elsewhere, it is refused.
+		let mut stopped = c.nodes[&NodeId(2)].clone();
+		stopped.id = NodeId(7);
+		stopped.name = "stopped".into();
+		stopped.host = "here".into();
+		stopped.port = 5432;
+		stopped.dbname = "postgres".into();
+		stopped.state = NodeState::Joining;
+		c.nodes.insert(NodeId(7), stopped);
+		assert_eq!(
+			new_node(&c, &spec("stopped", "here"), &hist(&[], &[])).unwrap(),
+			Some(NodeId(7))
+		);
+		assert_eq!(
+			new_node(&c, &spec("stopped", "here"), &hist(&[], &["stopped"]))
+				.unwrap_err()
+				.kind,
+			Some(Kind::NodeNameTaken),
+			"its add is still running"
+		);
+		assert_eq!(
+			new_node(&c, &spec("stopped", "elsewhere"), &hist(&[], &[]))
+				.unwrap_err()
+				.kind,
+			Some(Kind::NodeNameTaken),
+			"another address"
+		);
+		c.nodes.get_mut(&NodeId(7)).unwrap().state = NodeState::Removed;
+		assert_eq!(
+			new_node(&c, &spec("stopped", "here"), &hist(&[], &[])).unwrap(),
+			Some(NodeId(7))
+		);
+		assert_eq!(
+			new_node(&c, &spec("stopped", "here"), &hist(&["stopped"], &[]))
+				.unwrap_err()
+				.kind,
+			Some(Kind::NodeNameRetired),
+			"removed after it was active"
+		);
+	}
+
+	#[test]
+	fn a_node_id_taken_meanwhile_is_written_into_the_later_steps() {
+		let (from, to) = (NodeId(4), NodeId(6));
+		let t = TransferSpec {
+			source: NodeId(1),
+			targets: vec![NodeId(2), from],
+			tables: vec![],
+			change: Change::Many(vec![
+				Change::RangeOwner {
+					keyspace: "k".into(),
+					lo: 0,
+					hi: 9,
+					to: from,
+				},
+				Change::NodeState {
+					node: from,
+					state: NodeState::Active,
+				},
+			]),
+		};
+		for step in [
+			Step::RolesSync { node: from },
+			Step::Transfer(t),
+			Step::Catalog(Change::NodeState {
+				node: from,
+				state: NodeState::Active,
+			}),
+		] {
+			let mut a = step.args();
+			super::super::steps::remap_node_id(&mut a, from.0, to.0);
+			let text = a.to_string();
+			assert!(
+				!text.contains(&format!(":{}", from.0)) && !text.contains(&format!(",{}]", from.0)),
+				"{text}"
+			);
+			assert!(text.contains(&format!("{}", to.0)), "{text}");
+			Step::from_json(step.kind(), &a).expect("still a step");
+		}
+		// Keys that name a node change; a bound written as text does not.
+		let mut a = json!({"source": 1, "lo": "1", "ranges": [["0", "9", 1]]});
+		super::super::steps::remap_node_id(&mut a, 1, 6);
+		assert_eq!(
+			a,
+			json!({"source": 6, "lo": "1", "ranges": [["0", "9", 6]]})
+		);
+	}
 
 	fn loads(ranges: &[Range]) -> BTreeMap<NodeId, u128> {
 		let mut m = BTreeMap::new();

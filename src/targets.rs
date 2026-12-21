@@ -22,7 +22,8 @@ pub fn reload(app: &App) -> Result<bool, String> {
 	}
 	let (homes, nodes) = targets.parse(&text).map_err(|e| e.0)?;
 	// Every certificate loads before anything is swapped: a half-written pin keeps the old targets.
-	let tls = crate::tls::client_config(&homes[0]).map_err(|e| format!("home {}: {e}", homes[0]))?;
+	let tls =
+		crate::tls::client_config(&homes[0]).map_err(|e| format!("home {}: {e}", homes[0]))?;
 	for (name, node) in &nodes {
 		crate::tls::client_config(node).map_err(|e| format!("node {name}: {e}"))?;
 	}

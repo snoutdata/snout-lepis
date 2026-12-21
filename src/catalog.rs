@@ -45,6 +45,10 @@ pub struct Node {
 	pub home: bool,
 	pub state: NodeState,
 	pub server_version_num: Option<u32>,
+	/// What runs it, in the words of whoever runs the nodes (`labels.pod`, `ops::spec::POD_LABEL`): a
+	/// routing copy's router finds the address it was given for the node by it (`Config::address_of`),
+	/// since a failover may keep the node's name while another server holds it.
+	pub pod: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -463,6 +467,7 @@ impl Catalog {
 					home: col(r, 6)? == "home",
 					state,
 					server_version_num: r.get(8).cloned().flatten().and_then(|v| v.parse().ok()),
+					pod: r.get(9).cloned().flatten().filter(|p| !p.is_empty()),
 				},
 			);
 		}
@@ -567,8 +572,7 @@ impl Catalog {
 }
 
 pub const LOAD_EPOCH: &str = "select epoch from lepis.cluster where id = 1";
-pub const LOAD_NODES: &str =
-	"select id, name, host, port, dbname, sslmode, kind, state, server_version_num from lepis.node";
+pub const LOAD_NODES: &str = "select id, name, host, port, dbname, sslmode, kind, state, server_version_num, labels->>'pod' from lepis.node";
 pub const LOAD_KEYSPACES: &str =
 	"select name, strategy, key_type, seed, second_key_type from lepis.keyspace";
 pub const LOAD_RANGES: &str = "select keyspace, lo, hi, node_id from lepis.range";
@@ -739,6 +743,7 @@ mod tests {
 			home,
 			state: NodeState::Active,
 			server_version_num: Some(180_000),
+			pod: None,
 		}
 	}
 

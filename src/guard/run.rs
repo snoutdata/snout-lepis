@@ -48,6 +48,8 @@ use tokio_rustls::TlsConnector;
 use super::decide::{
 	Action, Change, FENCED_NAME, Memory, Postgres, StandbySeen, SyncNames, decide,
 };
+use super::readdress::{self, Readdress, ReaddressConfig};
+use super::serve::{decoded_id, encoded_id};
 use super::witness::{Answer, Call, RequestKind};
 use crate::backend::{self, Backend};
 use crate::config::{NodeAddress, SslMode};
@@ -82,9 +84,12 @@ pub struct GuardConfig {
 	pub on_promote: Option<String>,
 	pub on_fence: Option<String>,
 	pub on_demoted: Option<String>,
+	/// A data node's copy: the catalog is told when this copy holds the primary's place (N4,
+	/// `readdress.rs`). None: the home's copy, as before.
+	pub readdress: Option<ReaddressConfig>,
 }
 
-fn address(
+pub(super) fn address(
 	get: &dyn Fn(&str) -> Option<String>,
 	key: &str,
 	default: Option<&str>,
@@ -168,9 +173,15 @@ impl GuardConfig {
 				));
 			}
 		}
+		let cluster = need("LEPIS_GUARD_CLUSTER")?;
+		if decoded_id(&cluster).as_deref() != Some(cluster.as_str()) {
+			return Err(format!(
+				"LEPIS_GUARD_CLUSTER: {cluster:?} (one name, or two joined by /, of 1-64 letters, digits, - or _)"
+			));
+		}
 		Ok(GuardConfig {
 			witness: address(&get, "LEPIS_GUARD_WITNESS", None, 7445)?,
-			cluster: need("LEPIS_GUARD_CLUSTER")?,
+			cluster,
 			token: need("LEPIS_GUARD_TOKEN")?,
 			copy,
 			peer,
@@ -187,6 +198,7 @@ impl GuardConfig {
 			on_promote: get("LEPIS_GUARD_ON_PROMOTE"),
 			on_fence: get("LEPIS_GUARD_ON_FENCE"),
 			on_demoted: get("LEPIS_GUARD_ON_DEMOTED"),
+			readdress: ReaddressConfig::from_get(&get)?,
 		})
 	}
 }
@@ -424,6 +436,25 @@ pub fn unfence_archive_command(command: &str) -> &str {
 	rest[bound..]
 		.strip_prefix(ARCHIVE_GUARD_TAIL)
 		.unwrap_or(command)
+}
+
+/// What a fence does to `command` (`fenced_archive`): its guarded form and bound, None when nothing
+/// archives or the guard is on already.
+pub fn fenced_archive_of(
+	command: &str,
+	context: Option<&str>,
+	flush_walfile: Option<&str>,
+) -> Result<Option<(String, String)>, String> {
+	if unfence_archive_command(command).trim().is_empty() || archive_is_fenced(command) {
+		return Ok(None);
+	}
+	if context != Some("sighup") {
+		return Err(format!(
+			"archive_command takes {context:?} here, not a reload: left as it is"
+		));
+	}
+	let bound = archive_bound(flush_walfile);
+	Ok(Some((fence_archive_command(command, &bound), bound)))
 }
 
 pub fn archive_is_fenced(command: &str) -> bool {
@@ -743,8 +774,8 @@ async fn push_left_timeline(
 	Ok((pushed, failed))
 }
 
-/// One HTTP/1.1 request to the witness, read to the close.
-async fn http(
+/// One HTTP/1.1 request (to the witness, or a router's admin API), read to the close.
+pub(super) async fn http(
 	at: &NodeAddress,
 	tls: Option<&Arc<rustls::ClientConfig>>,
 	request: String,
@@ -841,6 +872,9 @@ fn status_json(g: &Guard, pg: &Postgres, now: u64) -> Value {
 		// and the step of a change asked of the pair it is at, if any.
 		"witness": g.witness.to_string(),
 		"build": super::BUILD,
+		// A data node's copy: whether the catalog names it at this epoch (`named`), is being asked
+		// to (`asking`), or neither (`idle`). Absent for the home's.
+		"readdress": g.readdress.as_ref().map(|r| r.state(g.mem.epoch)),
 		"change": g.mem.change.as_ref().map(|c| match c {
 			Change::Fencing { .. } => "handover-fencing",
 			Change::HandoverSent { .. } => "handover-sent",
@@ -912,6 +946,8 @@ struct Guard {
 	asked_at: u64,
 	timeouts_set: bool,
 	last_error: Option<String>,
+	/// A data node's copy: telling the catalog it holds the primary's place (`readdress.rs`).
+	readdress: Option<Readdress>,
 }
 
 impl Guard {
@@ -1192,7 +1228,7 @@ impl Guard {
 		let body = call.to_json().to_string();
 		let request = format!(
 			"POST /v1/clusters/{}/call HTTP/1.1\r\nhost: {}\r\nauthorization: Bearer {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-			self.cfg.cluster,
+			encoded_id(&self.cfg.cluster),
 			self.witness.host,
 			self.cfg.token,
 			body.len()
@@ -1312,11 +1348,28 @@ impl Guard {
 
 	async fn fence(&mut self) -> Result<(), String> {
 		self.names_generation += 1;
-		self.set(&[
-			("synchronous_standby_names", Some(FENCED_NAME.into())),
-			("default_transaction_read_only", Some("on".into())),
-		])
-		.await?;
+		// The archive is fenced in the same reload, before any session is ended: a primary that says
+		// `lepis_fenced` with its archive still open is what the pod's archive gate cannot tell apart from
+		// a fenced one, and ending the sessions ends the gate's own question too. A reading that fails
+		// does not hold the fence back: `FenceArchive` fences the archive in the same tick.
+		let archive = match self.fenced_archive().await {
+			Ok(a) => a,
+			Err(m) => {
+				tracing::warn!(error = %m, "the archive is fenced after the fence, not with it");
+				None
+			}
+		};
+		let mut settings = vec![
+			("synchronous_standby_names", Some(FENCED_NAME.to_string())),
+			("default_transaction_read_only", Some("on".to_string())),
+		];
+		if let Some((command, _)) = &archive {
+			settings.push(("archive_command", Some(command.clone())));
+		}
+		self.set(&settings).await?;
+		if let Some((_, bound)) = archive {
+			tracing::warn!(%bound, "the archive fenced with it: only segments before the standby's last flush");
+		}
 		// More than once: a login begun before the settings reached every process is not in the first
 		// look, and would stay on a copy that only refuses its writes.
 		for wait in FENCE_ENDS {
@@ -1409,13 +1462,39 @@ impl Guard {
 		if matches!(&retry, Ok(r) if r.first().and_then(|r| r[0].as_deref()) == Some(PROMOTE_RETRY))
 			&& let Err(m) = self.set(&[("wal_retrieve_retry_interval", None)]).await
 		{
-			self.trouble(format!("wal_retrieve_retry_interval could not be put back: {m}"));
+			self.trouble(format!(
+				"wal_retrieve_retry_interval could not be put back: {m}"
+			));
 		}
 	}
 
 	/// `archive_command` set by a reload, never a restart: refused unless Postgres says a reload
 	/// applies it (`sighup`, as it has since 8.3). An error leaves everything else as it was, the
 	/// fence included, and the next tick reads the command again and tries again.
+	/// The archive_command a fence gives this copy now, with its bound (the WAL file holding the standby's
+	/// last flush, `archive_bound`); None when there is nothing to fence: nothing archives, or its guard is
+	/// on already. An error when archive_command would take a restart here (never, since Postgres 13).
+	async fn fenced_archive(&mut self) -> Result<Option<(String, String)>, String> {
+		let flush = self
+			.last_flush
+			.map(|l| format!("{:X}/{:X}", l >> 32, l & 0xffff_ffff))
+			.unwrap_or_default();
+		let r = self
+			.rows(
+				concat!(
+					"SELECT ",
+					archive_command_sql!(),
+					", (SELECT context FROM pg_settings WHERE name = 'archive_command'), \
+					 CASE WHEN $1 = '' THEN NULL ELSE pg_walfile_name($1::pg_lsn) END"
+				),
+				&[&flush],
+			)
+			.await?;
+		let row = r.first().ok_or("no row")?;
+		let (command, context) = (row[0].clone().unwrap_or_default(), row[1].clone());
+		fenced_archive_of(&command, context.as_deref(), row[2].as_deref())
+	}
+
 	async fn set_archive(&mut self, command: &str, context: Option<&str>) -> Result<(), String> {
 		// Nothing archives (or archiving went off since the reading): nothing to guard or open.
 		if unfence_archive_command(command).trim().is_empty() {
@@ -1639,31 +1718,16 @@ impl Guard {
 				self.settle_sent();
 			}
 			Action::EndStreams => self.end_streams().await?,
+			// The fence sets it itself (`fence`); this is for a fence whose reading failed, a copy found fenced
+			// with its archive open (a restart between the two before this), and a demoted copy.
 			Action::FenceArchive => {
-				let flush = self
-					.last_flush
-					.map(|l| format!("{:X}/{:X}", l >> 32, l & 0xffff_ffff))
-					.unwrap_or_default();
-				let r = self
-					.rows(
-						concat!(
-							"SELECT ",
-							archive_command_sql!(),
-							", (SELECT context FROM pg_settings WHERE name = 'archive_command'), \
-							 CASE WHEN $1 = '' THEN NULL ELSE pg_walfile_name($1::pg_lsn) END"
-						),
-						&[&flush],
-					)
-					.await?;
-				let row = r.first().ok_or("no row")?;
-				let (command, context) = (row[0].clone().unwrap_or_default(), row[1].clone());
-				let bound = archive_bound(row[2].as_deref());
-				self.set_archive(&fence_archive_command(&command, &bound), context.as_deref())
-					.await?;
-				tracing::warn!(
-					%bound,
-					"the archive fenced too: only segments before the standby's last flush"
-				);
+				if let Some((command, bound)) = self.fenced_archive().await? {
+					self.set(&[("archive_command", Some(command))]).await?;
+					tracing::warn!(
+						%bound,
+						"the archive fenced too: only segments before the standby's last flush"
+					);
+				}
 			}
 			Action::UnfenceArchive => {
 				let (command, context) = self.archive_command().await?;
@@ -1907,6 +1971,15 @@ impl Guard {
 		if !failed && self.last_error.is_some() && !matches!(pg, Postgres::Down) {
 			self.last_error = None;
 		}
+		// After this tick's calls, so a promotion or a renewal in it counts; with the tick's own
+		// reading of the copy (a fence decided in it has also ended the lease or begun a handover).
+		let end = self.now();
+		if let Some(r) = self.readdress.as_mut() {
+			let due = readdress::due(&pg, &self.mem, end, self.lease_ms, r.named());
+			if let Some(m) = r.tick(due, self.mem.epoch, end, self.lease_ms / 4).await {
+				self.trouble(m);
+			}
+		}
 		self.write_status(&pg, now);
 	}
 }
@@ -1929,7 +2002,9 @@ pub async fn run_guard(cfg: GuardConfig) -> Result<(), String> {
 			Arc::new(c)
 		}))
 	};
+	let readdress = cfg.readdress.clone().map(Readdress::new).transpose()?;
 	let mut g = Guard {
+		readdress,
 		witness_tls: tls_for(&cfg.witness, b"http/1.1")?,
 		lease_ms: cfg.lease_ms,
 		cfg,
@@ -1957,7 +2032,7 @@ pub async fn run_guard(cfg: GuardConfig) -> Result<(), String> {
 		timeouts_set: false,
 		last_error: None,
 	};
-	tracing::info!(copy = %g.cfg.copy, cluster = %g.cfg.cluster, epoch, witness = %g.witness, change = ?g.mem.change, "snout-lepis guard starting");
+	tracing::info!(copy = %g.cfg.copy, cluster = %g.cfg.cluster, epoch, witness = %g.witness, change = ?g.mem.change, node = ?g.cfg.readdress.as_ref().map(|r| r.node), "snout-lepis guard starting");
 	let now = g.now();
 	let pg = g.facts(now).await;
 	// A guard stopped between a promotion's reload and its end left RESTORE_GUARD on: off it comes.
@@ -2016,9 +2091,20 @@ mod tests {
 			("LEPIS_GUARD_PEER", "oregon"),
 			("LEPIS_GUARD_COPY", FENCED_NAME),
 			("LEPIS_GUARD_PG_SSLMODE", "prefer"),
+			("LEPIS_GUARD_CLUSTER", "p/n/x"),
+			("LEPIS_GUARD_CLUSTER", "p%2Fn"),
+			("LEPIS_GUARD_CLUSTER", "p n"),
 		] {
 			assert!(GuardConfig::from_map(&env(&[bad])).is_err(), "{bad:?}");
 		}
+		// A data node's pair: `<project ref>/<node ref>`, sent to the witness as `%2F`.
+		let node = GuardConfig::from_map(&env(&[(
+			"LEPIS_GUARD_CLUSTER",
+			"a19x3mjw9p0j1/b2k4m6p8r0t1v",
+		)]))
+		.expect("a data node's pair name");
+		assert_eq!(encoded_id(&node.cluster), "a19x3mjw9p0j1%2Fb2k4m6p8r0t1v");
+		assert!(c.readdress.is_none(), "the home's guard tells no catalog");
 		let mut missing = env(&[]);
 		missing.remove("LEPIS_GUARD_TOKEN");
 		assert!(GuardConfig::from_map(&missing).is_err());
@@ -2235,6 +2321,35 @@ mod tests {
 		assert_eq!(twice.matches("case").count(), 1);
 		assert_eq!(plain_restore_command(GET), GET);
 		assert_eq!(plain_restore_command(""), "");
+	}
+
+	#[test]
+	fn a_fence_guards_the_archive_once_and_only_where_something_archives() {
+		let bound = "000000030000001B000000D2";
+		let (command, b) = fenced_archive_of(PUSH, Some("sighup"), Some(bound))
+			.unwrap()
+			.unwrap();
+		assert_eq!(
+			(command.as_str(), b.as_str()),
+			(fence_archive_command(PUSH, bound).as_str(), bound)
+		);
+		// Already guarded (the fence set it, then FenceArchive in the same tick): nothing to set again.
+		assert_eq!(
+			fenced_archive_of(&command, Some("sighup"), Some(bound)),
+			Ok(None)
+		);
+		// Nothing archives: nothing to guard.
+		assert_eq!(fenced_archive_of("", Some("sighup"), Some(bound)), Ok(None));
+		// No flush ever seen: bound 0, nothing more is archived.
+		assert_eq!(
+			fenced_archive_of(PUSH, Some("sighup"), None)
+				.unwrap()
+				.unwrap()
+				.1,
+			"0"
+		);
+		// Not a reload here: refused, and the fence goes on without it.
+		assert!(fenced_archive_of(PUSH, Some("postmaster"), Some(bound)).is_err());
 	}
 
 	#[test]
@@ -2484,6 +2599,7 @@ mod tests {
 			asked_at: 0,
 			timeouts_set: false,
 			last_error: None,
+			readdress: None,
 		};
 		let v = status_json(
 			&g,

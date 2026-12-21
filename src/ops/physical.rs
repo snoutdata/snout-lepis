@@ -513,7 +513,34 @@ async fn try_cutover(
 	dst.simple("set synchronous_commit = local").await?;
 	super::failover::clear_sync_wait(&mut dst).await?;
 	let promote_done = t0.elapsed();
-	// Jobs run on the home node (Phase 7); a copy of them here would run twice.
+	// Its change streams start here, before the markers (`fresh_stream_slots`).
+	fresh_stream_slots(&mut side, &mut dst).await?;
+	// The move markers (`stream::mark_cutover`): both nodes keep serving, so a row of the slice
+	// written on the source before the pause and on the target after it needs them. On `side`
+	// and `dst` before `dst` writes as Lepis; before the catalog write, which starts from `before`.
+	let change = Change::Many(vec![
+		t.change.clone(),
+		Change::NodeState {
+			node: target,
+			state: NodeState::Active,
+		},
+	]);
+	let mut before = load_catalog(h).await?;
+	let mut next = before.clone();
+	change.apply(&mut next)?;
+	super::stream::mark_cutover(
+		cx,
+		h,
+		&mut before,
+		&mut next,
+		&change,
+		|b, a, epoch| super::stream::slice_markers(b, a, t.source, &[target], &t.tables, epoch),
+		(t.source, &mut side),
+		vec![(target, &mut dst)],
+	)
+	.await?;
+	// Jobs run on the home node (Phase 7); a copy of them here would run twice. Lepis's own write.
+	dst.own_writes().await?;
 	dst.simple(
 		"do $$ begin if to_regclass('cron.job') is not null then delete from cron.job; end if; end $$",
 	)
@@ -534,18 +561,8 @@ async fn try_cutover(
 	}
 	let sealed = t0.elapsed();
 
-	// The catalog, the target active and no longer a standby, and phase `cut`, in one home
-	// transaction. From here on the job only ever finishes.
-	let before = load_catalog(h).await?;
-	let mut next = before.clone();
-	Change::Many(vec![
-		t.change.clone(),
-		Change::NodeState {
-			node: target,
-			state: NodeState::Active,
-		},
-	])
-	.apply(&mut next)?;
+	// The catalog (`before` and `next` from the markers above), the target active and no longer a
+	// standby, and phase `cut`, in one home transaction. From here on the job only ever finishes.
 	let extra = format!(
 		"update lepis.node set labels = (labels - '{STANDBY_LABEL}') || case when labels ? '{STANDBY_LABEL}' \
 		then jsonb_build_object('{CLONED_LABEL}', labels -> '{STANDBY_LABEL}') else '{{}}'::jsonb end where id = {};\n{}",
@@ -626,8 +643,116 @@ async fn resume_promoting(
 		return cx.save(h, json!({"phase": "synced"})).await;
 	}
 	super::failover::clear_sync_wait(&mut dst).await?;
+	let mut src = connect_node(&cx.app, &c, t.source).await?;
+	fresh_stream_slots(&mut src, &mut dst).await?;
+	src.close().await;
 	cx.save(h, json!({"phase": "fallback"})).await
 }
+
+/// Pheme's change-stream slots (`cdc_pheme_*`) on a target just promoted from a copy of its source.
+/// A slot synced from the source holds the source's position: read on the target it would hand
+/// over the source's own history as the target's changes, a second copy of every row. Each synced
+/// one is dropped, and each the source holds is made on the target if it has none of that name
+/// (`pgoutput`, failover on), so the target's stream starts after the promotion and holds the
+/// cutover marker. A slot already made on the target since the promotion (by Pheme's reader, which
+/// makes none while it is in recovery) is its own and kept; nothing unsynced is ever dropped.
+pub(crate) async fn fresh_stream_slots(src: &mut Pg, dst: &mut Pg) -> Result<(), OpError> {
+	const PHEME: &str = "slot_name like 'cdc\\_pheme\\_%' and slot_type = 'logical'";
+	let v17 = dst
+		.value(
+			"select current_setting('server_version_num')::int >= 170000",
+			&[],
+		)
+		.await?
+		.as_deref()
+		== Some("t");
+	if v17 {
+		let synced = dst
+			.query(
+				&format!(
+					"select slot_name::text from pg_replication_slots where {PHEME} and synced"
+				),
+				&[],
+			)
+			.await?;
+		for name in synced.iter().filter_map(|r| r.first().cloned().flatten()) {
+			// A reader on it is reading the source's history: it is ended, and comes back to the
+			// fresh slot.
+			dst.query(
+				"select pg_terminate_backend(active_pid) from pg_replication_slots \
+				where slot_name = $1 and active_pid is not null",
+				&[&name],
+			)
+			.await?;
+			let mut tries = 0;
+			loop {
+				match dst
+					.query(
+						"select pg_drop_replication_slot(slot_name) from pg_replication_slots \
+						where slot_name = $1 and synced",
+						&[&name],
+					)
+					.await
+				{
+					Ok(_) => break,
+					// Still held by the reader being ended (55006, object in use).
+					Err(e) if e.code.as_deref() == Some("55006") && tries < 50 => {
+						tries += 1;
+						tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+					}
+					Err(e) => return Err(e),
+				}
+			}
+			tracing::info!(slot = %name, "{}: dropped a change stream slot synced from its source", dst.label);
+		}
+	}
+	let wanted = src
+		.query(
+			// A first copy's temporary slot is its session's alone.
+			&format!(
+				"select slot_name::text from pg_replication_slots where {PHEME} and not temporary order by 1"
+			),
+			&[],
+		)
+		.await?;
+	let create = if v17 {
+		"select 1 from pg_create_logical_replication_slot($1, 'pgoutput', false, false, true)"
+	} else {
+		"select 1 from pg_create_logical_replication_slot($1, 'pgoutput')"
+	};
+	// A slot waits for every transaction open when it starts, a prepared one the copy carried
+	// too, and this runs inside the source's write pause: bounded, so a slot that cannot start
+	// fails the step (finished by `resume_promoting`) instead of holding the pause.
+	dst.simple(&format!("set statement_timeout = '{SLOT_TIMEOUT}'"))
+		.await?;
+	let r = async {
+		for name in wanted.iter().filter_map(|r| r.first().cloned().flatten()) {
+			match dst.query(create, &[&name]).await {
+				Ok(_) => {
+					tracing::info!(slot = %name, "{}: made its change stream slot after the promotion", dst.label);
+				}
+				// Made already (by the reader, after the promotion): it is the target's own.
+				Err(e) if e.code.as_deref() == Some("42710") => {}
+				Err(e) if e.code.as_deref() == Some("57014") => {
+					return Err(OpError::new(format!(
+						"{}: the change stream slot {name} did not start within {SLOT_TIMEOUT} (a transaction open there, a prepared one?)",
+						dst.label
+					)));
+				}
+				Err(e) => return Err(e),
+			}
+		}
+		Ok(())
+	}
+	.await;
+	let reset = dst.simple("reset statement_timeout").await;
+	r?;
+	reset?;
+	Ok(())
+}
+
+/// The longest a change-stream slot may wait to start on a promoted target (`fresh_stream_slots`).
+pub const SLOT_TIMEOUT: &str = "10s";
 
 /// The target was promoted but the catalog never changed: it is an ordinary writable node now,
 /// holding a copy of the source that may be behind for the moving slice. The logical path's
@@ -817,11 +942,43 @@ async fn settle(cx: &mut StepCtx, h: &mut Pg, target: NodeId) -> Result<(), OpEr
 		}
 	}
 	if c.home().map(|n| n.id) != Some(target) {
-		dst.simple("drop schema if exists lepis_move cascade; drop schema if exists lepis cascade")
-			.await?;
+		let name = c
+			.nodes
+			.get(&target)
+			.map(|n| n.name.clone())
+			.unwrap_or_default();
+		dst.own_writes().await?;
+		dst.simple(&settle_schema_sql(&name)).await?;
 	}
 	cx.save(h, json!({"phase": "settled", "target_fences": fenced}))
 		.await
+}
+
+/// The source's copies of Lepis's schemas gone from a node that is not the home, all but
+/// `lepis.marker` (`stream.rs`), which keeps the rows of the markers this node wrote or took
+/// (the move's own, written at its promotion): a reader checks a marker against them; and
+/// `lepis.origin`, whose subscriptions the copy has too.
+pub fn settle_schema_sql(node: &str) -> String {
+	let name = crate::catalog::quote_literal(node);
+	format!(
+		"{}; drop schema if exists lepis_move cascade; drop schema if exists lepis_settling cascade; \
+		do $lepis_settle$ begin \
+			if to_regnamespace('lepis') is not null then \
+				alter schema lepis rename to lepis_settling; \
+				create schema lepis; \
+				if to_regclass('lepis_settling.marker') is not null then \
+					alter table lepis_settling.marker set schema lepis; \
+					delete from lepis.marker where from_node <> {name} and to_node <> {name}; \
+				end if; \
+				if to_regclass('lepis_settling.origin') is not null then \
+					alter table lepis_settling.origin set schema lepis; \
+				end if; \
+				drop schema lepis_settling cascade; \
+			end if; \
+		end $lepis_settle$; {}",
+		super::stream::NODE_TABLES_LOCK,
+		super::stream::node_tables_sql()
+	)
 }
 
 fn sharded(c: &Catalog) -> Vec<RelationName> {

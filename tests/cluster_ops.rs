@@ -338,8 +338,9 @@ async fn ops_under_load(chunked: bool) {
 	let home = connect(&b.home, "postgres", "x").await;
 	for (_, a) in &nodes {
 		let admin = connect(a, "postgres", "x").await;
+		// The marker rows an earlier run left (the heap run before the chunked one) go too.
 		admin
-			.batch_execute("drop schema if exists opsx cascade")
+			.batch_execute("drop schema if exists opsx cascade; drop table if exists lepis.marker")
 			.await
 			.unwrap();
 	}
@@ -472,6 +473,56 @@ async fn ops_under_load(chunked: bool) {
 		.op(json!({"op": "keyspace.create", "name": "acct", "key_type": "bigint", "seed": 4242, "ranges": 2, "nodes": [1, 2]}))
 		.await;
 
+	// A node.add at the address of a node already in the cluster is refused, before anything
+	// there is touched.
+	let (h2, p2) = b.data[0].rsplit_once(':').unwrap();
+	let (code, e) = admin
+		.call(
+			"POST",
+			"/v1/plan",
+			Some(&json!({"op": "node.add", "name": "n9", "host": h2, "port": p2.parse::<u16>().unwrap(), "dbname": "postgres", "sslmode": "disable"})),
+		)
+		.await;
+	assert_eq!(
+		(code, e["error"]["kind"].as_str()),
+		(409, Some("node_name_taken")),
+		"{e}"
+	);
+	// The leader made the stream tables on every node (its reconcile), with the transaction id.
+	for (_, a) in &nodes {
+		let c = connect(a, "postgres", "x").await;
+		let deadline = Instant::now() + Duration::from_secs(30);
+		loop {
+			let n: i64 = c
+				.query_one(
+					"select count(*) from pg_attribute where not attisdropped and attnum > 0 and \
+					((attrelid = to_regclass('lepis.marker') and attname = 'xid') \
+					or (attrelid = to_regclass('lepis.origin') and attname = 'name'))",
+					&[],
+				)
+				.await
+				.unwrap()
+				.get(0);
+			let trigger: i64 = c
+				.query_one(
+					"select count(*) from pg_event_trigger where evtname = 'lepis_mirror_publications'",
+					&[],
+				)
+				.await
+				.unwrap()
+				.get(0);
+			// The home too: a node like the others (the publication trigger with the tables).
+			if n == 2 && trigger == 1 {
+				break;
+			}
+			assert!(
+				Instant::now() < deadline,
+				"{a} has no lepis.marker, lepis.origin or publication trigger"
+			);
+			tokio::time::sleep(Duration::from_millis(200)).await;
+		}
+	}
+
 	// The load, through Lepis, for the rest of the test.
 	let stop = Arc::new(AtomicBool::new(false));
 	let next = Arc::new(AtomicI64::new(1_000_000));
@@ -517,6 +568,15 @@ async fn ops_under_load(chunked: bool) {
 	);
 	let upper = r.iter().find(|x| x.1 == hi2).unwrap().0;
 
+	// A publication made on node 3 itself (not through Lepis), after its chunks were made: the
+	// next move onto node 3 puts every chunk there in it (a chunk is published where it lives).
+	let n3 = connect(&b.data[1], "postgres", "x").await;
+	if chunked {
+		n3.batch_execute("create publication cdc_it_pub for table opsx.ledger")
+			.await
+			.unwrap();
+	}
+
 	// Node 1's range moves to node 3.
 	let (lo1, _, _) = *r.iter().find(|x| x.2 == 1).unwrap();
 	jobs.push(
@@ -526,6 +586,163 @@ async fn ops_under_load(chunked: bool) {
 			)
 			.await,
 	);
+	if chunked {
+		let (chunks, published): (i64, i64) = {
+			let r = n3
+				.query_one(
+					"select count(*), count(*) filter (where exists (select from pg_publication_rel pr \
+						join pg_publication p on p.oid = pr.prpubid where p.pubname = 'cdc_it_pub' and pr.prrelid = i.inhrelid)) \
+					from pg_inherits i where i.inhparent = 'opsx.ledger'::regclass",
+					&[],
+				)
+				.await
+				.unwrap();
+			(r.get(0), r.get(1))
+		};
+		assert!(chunks > 0, "node 3 has no chunk of opsx.ledger");
+		assert_eq!(
+			published, chunks,
+			"a chunk on node 3 is not in the shell's publication"
+		);
+		n3.batch_execute("drop publication cdc_it_pub")
+			.await
+			.unwrap();
+		// A shell put in a publication outside Lepis's DDL path (a reader's own) brings its chunks
+		// in the same statement, and takes them out with it (the node's event trigger).
+		// ONLY: Postgres adds the shell alone, so what puts the chunks there is Lepis's.
+		let in_pub = |p: &str| {
+			format!(
+				"select count(*) filter (where exists (select from pg_publication_rel pr \
+				join pg_publication p on p.oid = pr.prpubid where p.pubname = '{p}' and pr.prrelid = i.inhrelid)) \
+				from pg_inherits i where i.inhparent = 'opsx.ledger'::regclass"
+			)
+		};
+		let count = |sql: String| {
+			let n3 = &n3;
+			async move { n3.query_one(&sql, &[]).await.unwrap().get::<_, i64>(0) }
+		};
+		// A publication of the shell made while Lepis's own mirror runs (its flag set) is left as
+		// it is by the trigger: it mirrors only the publication changed.
+		n3.batch_execute(
+			"set lepis.mirroring = 'on'; create publication cdc_it_other for table only opsx.ledger; reset lepis.mirroring",
+		)
+		.await
+		.unwrap();
+		assert_eq!(count(in_pub("cdc_it_other")).await, 0);
+		n3.batch_execute(
+			"create publication cdc_it_late; alter publication cdc_it_late add table only opsx.ledger",
+		)
+		.await
+		.unwrap();
+		assert_eq!(
+			count(in_pub("cdc_it_late")).await,
+			chunks,
+			"the chunks did not join the publication with their shell"
+		);
+		assert_eq!(
+			count(in_pub("cdc_it_other")).await,
+			0,
+			"the trigger changed a publication nobody altered"
+		);
+		n3.batch_execute("alter publication cdc_it_late drop table only opsx.ledger")
+			.await
+			.unwrap();
+		assert_eq!(
+			count(in_pub("cdc_it_late")).await,
+			0,
+			"the chunks did not leave the publication with their shell"
+		);
+		// A chunk another session holds: the customer's statement is neither blocked past the
+		// trigger's lock wait nor failed; the chunks wait for the reconcile.
+		let chunk: String = n3
+			.query_one(
+				"select i.inhrelid::regclass::text from pg_inherits i where i.inhparent = 'opsx.ledger'::regclass order by 1 limit 1",
+				&[],
+			)
+			.await
+			.unwrap()
+			.get(0);
+		let locker = connect(&b.data[1], "postgres", "x").await;
+		locker
+			.batch_execute(&format!(
+				"begin; lock table {chunk} in access exclusive mode"
+			))
+			.await
+			.unwrap();
+		let t = Instant::now();
+		n3.batch_execute("alter publication cdc_it_late add table only opsx.ledger")
+			.await
+			.expect("the customer's statement failed because of the trigger");
+		assert!(
+			t.elapsed() < Duration::from_secs(5),
+			"blocked {:?}",
+			t.elapsed()
+		);
+		let shell: i64 = n3
+			.query_one(
+				"select count(*) from pg_publication_rel r join pg_publication p on p.oid = r.prpubid \
+				where p.pubname = 'cdc_it_late' and r.prrelid = 'opsx.ledger'::regclass",
+				&[],
+			)
+			.await
+			.unwrap()
+			.get(0);
+		assert_eq!(shell, 1, "the customer's change did not stand");
+		locker.batch_execute("rollback").await.unwrap();
+		n3.batch_execute("drop publication cdc_it_late; drop publication cdc_it_other")
+			.await
+			.unwrap();
+	}
+	// Both sides wrote a lepis.marker row for each move marker, the same rows, in a table PUBLIC
+	// may not touch.
+	let marked = "select coalesce(string_agg(chunk || ':' || from_node || '>' || to_node || '@' || epoch, ',' order by chunk, epoch), '') \
+		from lepis.marker where prefix = 'lepis.move' and from_node = 'n1' and to_node = 'n3'";
+	let on_n3: String = n3.query_one(marked, &[]).await.unwrap().get(0);
+	assert!(on_n3.contains("acct#"), "no marker row on n3: {on_n3:?}");
+	let on_n1: String = home.query_one(marked, &[]).await.unwrap().get(0);
+	assert_eq!(on_n1, on_n3, "the two sides' marker rows differ");
+	let public: i64 = n3
+		.query_one(
+			"select count(*) from pg_class c, aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) a \
+			where c.oid = 'lepis.marker'::regclass and a.grantee = 0",
+			&[],
+		)
+		.await
+		.unwrap()
+		.get(0);
+	assert_eq!(public, 0, "PUBLIC may touch lepis.marker");
+	// Each side's rows of the move were written by one transaction, the messages' own.
+	let xids: i64 = n3
+		.query_one(
+			"select count(distinct xid) from lepis.marker where prefix = 'lepis.move' \
+			and from_node = 'n1' and to_node = 'n3' and epoch = (select max(epoch) from lepis.marker \
+				where prefix = 'lepis.move' and from_node = 'n1' and to_node = 'n3')",
+			&[],
+		)
+		.await
+		.unwrap()
+		.get(0);
+	assert_eq!(
+		xids, 1,
+		"n3's marker rows of one move in more than one transaction"
+	);
+	// The move's subscriptions on node 3 are gone, and their origins are still named in
+	// lepis.origin, under its job, in a table PUBLIC may not touch either.
+	let moved_job = jobs.last().unwrap()["id"].as_i64().unwrap();
+	let r = n3
+		.query_one(
+			"select (select count(*) from lepis.origin where job = $1 and name ~ '^pg_[0-9]+$'), \
+			(select count(*) from pg_subscription where subname like 'lepis\\_j%'), \
+			(select count(*) from pg_class c, aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) a \
+				where c.oid = 'lepis.origin'::regclass and a.grantee = 0)",
+			&[&moved_job],
+		)
+		.await
+		.unwrap();
+	let (origins, subs, public): (i64, i64, i64) = (r.get(0), r.get(1), r.get(2));
+	assert!(origins > 0, "no lepis.origin row for job {moved_job} on n3");
+	assert_eq!(subs, 0, "a move's subscription is left on n3");
+	assert_eq!(public, 0, "PUBLIC may touch lepis.origin");
 
 	// The two halves of the split come back together (the upper half moves to node 2 first).
 	jobs.push(
@@ -561,7 +778,100 @@ async fn ops_under_load(chunked: bool) {
 
 	// Node 3 gives everything back (every keyspace, the pin included) and leaves.
 	jobs.push(admin.op(json!({"op": "node.drain", "node": 3})).await);
-	jobs.push(admin.op(json!({"op": "node.remove", "node": 3})).await);
+	// A change stream's slot on node 3 that has not confirmed its last change holds the removal
+	// (the retire message, read past by every stream), with no time limit; once it confirms, the node goes and so does the slot.
+	n3.batch_execute("select pg_create_logical_replication_slot('cdc_it', 'test_decoding')")
+		.await
+		.unwrap();
+	let id = admin.start(json!({"op": "node.remove", "node": 3})).await;
+	let deadline = Instant::now() + Duration::from_secs(60);
+	let held = loop {
+		let (_, j) = admin.call("GET", &format!("/v1/jobs/{id}"), None).await;
+		if let Some(w) = j["steps"][0]["detail"]["waiting_for_streams"].as_str() {
+			break w.to_string();
+		}
+		assert!(Instant::now() < deadline, "the removal never waited: {j:#}");
+		tokio::time::sleep(Duration::from_millis(200)).await;
+	};
+	assert!(held.contains("cdc_it"), "{held}");
+	// Nothing moves onto the node being removed.
+	let st = admin.status().await;
+	let (lo, _, _) = ranges(&st, "acct")[0];
+	let (code, e) = admin
+		.call(
+			"POST",
+			"/v1/plan",
+			Some(
+				&json!({"op": "range.move", "keyspace": "acct", "range": lo.to_string(), "to": 3}),
+			),
+		)
+		.await;
+	assert_eq!(
+		(code, e["error"]["kind"].as_str()),
+		(409, Some("node_unsuitable")),
+		"{e}"
+	);
+	// The waiting removal does not hold up the queue: a later job runs and finishes meanwhile.
+	let later = admin
+		.start(json!({"op": "restore_point", "name": "it_while_waiting"}))
+		.await;
+	let lj = admin.wait(later).await;
+	assert_eq!(
+		lj["state"], "done",
+		"a job after the waiting removal: {lj:#}"
+	);
+	tokio::time::sleep(Duration::from_secs(6)).await;
+	let (_, j) = admin.call("GET", &format!("/v1/jobs/{id}"), None).await;
+	assert_eq!(
+		j["state"], "running",
+		"the removal went ahead of its stream: {j:#}"
+	);
+	assert!(
+		ranges(&admin.status().await, "acct")
+			.iter()
+			.all(|r| r.2 != 3),
+		"node 3 still owns rows"
+	);
+	n3.batch_execute("select pg_replication_slot_advance('cdc_it', pg_current_wal_lsn())")
+		.await
+		.unwrap();
+	let j = admin.wait(id).await;
+	assert_eq!(j["state"], "done", "{j:#}");
+	assert_eq!(
+		j["steps"][0]["detail"]["slots_dropped_3"],
+		json!(["cdc_it"]),
+		"{j:#}"
+	);
+	// Where it confirmed when it was dropped, kept with the job, at or past the retire position.
+	let detail = &j["steps"][0]["detail"];
+	let at = detail["slots_confirmed_3"]["cdc_it"]
+		.as_str()
+		.unwrap_or_default()
+		.to_string();
+	let retire = detail["retire_lsn_3"]
+		.as_str()
+		.unwrap_or_default()
+		.to_string();
+	let past: bool = n3
+		.query_one(
+			"select $1::text::pg_lsn >= $2::text::pg_lsn",
+			&[&at, &retire],
+		)
+		.await
+		.unwrap()
+		.get(0);
+	assert!(past, "cdc_it dropped at {at}, retire {retire}: {j:#}");
+	let left: i64 = n3
+		.query_one(
+			"select count(*) from pg_replication_slots where slot_name = 'cdc_it'",
+			&[],
+		)
+		.await
+		.unwrap()
+		.get(0);
+	assert_eq!(left, 0, "the confirmed slot was left on the removed node");
+	eprintln!("node.remove        job {id}: waited for cdc_it, then removed n3 and dropped it");
+	jobs.push(j);
 	// The same server joins again as a new node, and the keyspaces spread onto it.
 	let (h3, p3) = b.data[1].rsplit_once(':').unwrap();
 	jobs.push(
@@ -574,6 +884,22 @@ async fn ops_under_load(chunked: bool) {
 		ranges(&st, "acct").iter().any(|r| r.2 == 4),
 		"{:?}",
 		ranges(&st, "acct")
+	);
+	// Joining again, the server's rows from when it was n3 were cleared; what is there now is n4's.
+	let n4 = connect(&b.data[1], "postgres", "x").await;
+	let r = n4
+		.query_one(
+			"select (select count(*) from lepis.marker where 'n3' in (from_node, to_node)), \
+			(select count(*) from lepis.origin where job = $1)",
+			&[&moved_job],
+		)
+		.await
+		.unwrap();
+	let (old_markers, old_origins): (i64, i64) = (r.get(0), r.get(1));
+	assert_eq!(
+		(old_markers, old_origins),
+		(0, 0),
+		"node.add left the rows of the server's earlier membership"
 	);
 
 	// A move cancelled at once: rolled back before its cutover, or finished after it.
@@ -735,6 +1061,492 @@ async fn ops_under_load(chunked: bool) {
 			.iter()
 			.any(|r| r["current"] == true),
 		"{st:#}"
+	);
+
+	// A hold (lepis.hold) stops the table going home, its dechunk too, while later jobs run; once
+	// it is gone the job starts; a new hold lets the step under way finish and holds the next, with
+	// lepis.moving() false while it waits and true otherwise from its first move through its last
+	// moving step (the dechunk on chunks).
+	home.batch_execute(
+		"insert into lepis.hold (holder, reason, expires_at) values ('it', 'the test', now() + interval '10 minutes')",
+	)
+	.await
+	.unwrap();
+	let id = admin
+		.start(json!({"op": "table.global", "table": "opsx.ledger"}))
+		.await;
+	let deadline = Instant::now() + Duration::from_secs(60);
+	loop {
+		let (_, j) = admin.call("GET", &format!("/v1/jobs/{id}"), None).await;
+		if j["steps"][0]["detail"]["held"].is_string() {
+			break;
+		}
+		assert!(Instant::now() < deadline, "the move was not held: {j:#}");
+		tokio::time::sleep(Duration::from_millis(200)).await;
+	}
+	let later = admin
+		.start(json!({"op": "restore_point", "name": "it_while_held"}))
+		.await;
+	assert_eq!(
+		admin.wait(later).await["state"],
+		"done",
+		"a job after the held one"
+	);
+	let (_, j) = admin.call("GET", &format!("/v1/jobs/{id}"), None).await;
+	assert_eq!(j["state"], "running", "{j:#}");
+	assert!(
+		j["steps"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.all(|s| s["started_at"].is_null()),
+		"a held step started: {j:#}"
+	);
+	async fn moving_of(c: &Client, id: i64) -> (String, String) {
+		let r = c
+			.query_one(
+				"select lepis.moving()::text, (select string_agg(kind || ':' || state \
+					|| case when detail ? 'held' then ':held' else '' end \
+					|| case when started_at is not null then ':started' else '' end, ',' order by n) \
+				from lepis.job_step where job_id = $1)",
+				&[&id],
+			)
+			.await
+			.unwrap();
+		(r.get::<_, String>(0), r.get::<_, String>(1))
+	}
+	let moving = |c| moving_of(c, id);
+	assert_eq!(
+		moving(&home).await.0,
+		"false",
+		"moving() while the only job is held"
+	);
+	home.batch_execute("delete from lepis.hold where holder = 'it'")
+		.await
+		.unwrap();
+	let mut rehold = false;
+	let mut released = false;
+	let mut pending_at_rehold = 0;
+	let mut seen_between = 0;
+	let mut seen_held = 0;
+	let pending_moves = |steps: &str| {
+		steps
+			.split(',')
+			.filter(|s| {
+				(s.starts_with("transfer:") || s.starts_with("dechunk:"))
+					&& s.contains(":pending")
+					&& !s.contains(":started")
+			})
+			.count()
+	};
+	let deadline = Instant::now() + Duration::from_secs(300);
+	loop {
+		let (m, steps) = moving(&home).await;
+		let started = steps.contains("transfer:done") || steps.contains("transfer:running");
+		if started && !rehold {
+			// A new hold while the job runs: the step under way finishes, the next waits.
+			home.batch_execute(
+				"insert into lepis.hold (holder, reason, expires_at) values ('it', 'again', now() + interval '10 minutes')",
+			)
+			.await
+			.unwrap();
+			rehold = true;
+			pending_at_rehold = pending_moves(&moving(&home).await.1);
+		}
+		let held_now = steps.contains(":held");
+		if rehold && !released {
+			assert_eq!(
+				pending_moves(&steps),
+				pending_at_rehold,
+				"a moving step started under the hold: {steps}"
+			);
+		}
+		if held_now {
+			// Waiting on the hold, the job is not moving: the holder goes on.
+			assert_eq!(
+				m, "false",
+				"moving() true while the job waits on the hold: {steps}"
+			);
+			seen_held += 1;
+			if rehold && !released {
+				home.batch_execute("delete from lepis.hold where holder = 'it'")
+					.await
+					.unwrap();
+				released = true;
+			}
+		}
+		// A move done and one of its job's moving steps (a later move, the dechunk) still to do.
+		let moving_open = steps.split(',').any(|s| {
+			(s.starts_with("transfer:") || s.starts_with("dechunk:")) && !s.contains(":done")
+		});
+		if steps.contains("transfer:done") && moving_open && !held_now {
+			assert_eq!(
+				m, "true",
+				"moving() false between a move and its job's last moving step: {steps}"
+			);
+			seen_between += 1;
+		}
+		let (_, j) = admin.call("GET", &format!("/v1/jobs/{id}"), None).await;
+		if j["state"] != "running" && j["state"] != "pending" {
+			assert_eq!(j["state"], "done", "{j:#}");
+			if chunked {
+				assert_eq!(
+					j["steps"].as_array().unwrap().last().unwrap()["kind"],
+					"dechunk",
+					"{j:#}"
+				);
+			}
+			break;
+		}
+		assert!(
+			Instant::now() < deadline,
+			"table.global did not finish: {j:#}"
+		);
+		tokio::time::sleep(Duration::from_millis(50)).await;
+	}
+	assert!(rehold, "the job never started");
+	eprintln!(
+		"table.global       job {id}: held, started, held again at its next moving step ({seen_held} samples held, {seen_between} moving between)"
+	);
+	assert_eq!(moving(&home).await.0, "false", "moving() after the job");
+	// A hold lasts an hour from its last write at most, whatever its holder wrote.
+	home.batch_execute(
+		"insert into lepis.hold (holder, reason, expires_at) values ('it', 'far ahead', now() + interval '10 days') \
+		on conflict (holder) do update set expires_at = excluded.expires_at",
+	)
+	.await
+	.unwrap();
+	let capped: bool = home
+		.query_one(
+			"select expires_at <= now() + interval '1 hour' from lepis.hold where holder = 'it'",
+			&[],
+		)
+		.await
+		.unwrap()
+		.get(0);
+	assert!(capped, "a hold far ahead was kept as written");
+	home.batch_execute("delete from lepis.hold where holder = 'it'")
+		.await
+		.unwrap();
+
+	// The runner's pick, in a transaction nothing else sees: a parked job that has begun keeps a
+	// later job off its tables, and not off others; one not begun keeps nobody off.
+	home.batch_execute(
+		"begin;
+		create temp table it_jobs (a bigint, b bigint, c bigint) on commit drop;
+		with a as (insert into lepis.job (op, args, state) values ('range.move', '{}', 'running') returning id),
+			b as (insert into lepis.job (op, args) select 'range.move', '{}' from a returning id),
+			c as (insert into lepis.job (op, args) select 'range.move', '{}' from b returning id)
+			insert into it_jobs select (select id from a), (select id from b), (select id from c);
+		insert into lepis.job_step (job_id, n, kind, args, state)
+			select a, 1, 'transfer', '{\"tables\": [\"opsx.ledger\"]}'::jsonb, 'done' from it_jobs union all
+			select a, 2, 'transfer', '{\"tables\": [\"opsx.ledger\"]}'::jsonb, 'pending' from it_jobs union all
+			select b, 1, 'dechunk', '{\"table\": \"opsx.ledger\"}'::jsonb, 'pending' from it_jobs union all
+			select c, 1, 'transfer', '{\"tables\": [\"opsx.other\"]}'::jsonb, 'pending' from it_jobs;",
+	)
+	.await
+	.unwrap();
+	let ids = home
+		.query_one("select a, b, c from it_jobs", &[])
+		.await
+		.unwrap();
+	let (ja, jb, jc): (i64, i64, i64) = (ids.get(0), ids.get(1), ids.get(2));
+	let pick = |skip: Vec<i64>| {
+		let home = &home;
+		async move {
+			let sql = lepis::ops::engine::next_job_sql(&skip);
+			// Only the three: any other job still about is not this check's.
+			let sql = sql.replace(
+				"where state in",
+				&format!("where j.id in ({ja}, {jb}, {jc}) and state in"),
+			);
+			home.simple_query(&sql)
+				.await
+				.unwrap()
+				.into_iter()
+				.find_map(|m| match m {
+					SimpleQueryMessage::Row(r) => r.get(0).map(|v| v.parse::<i64>().unwrap()),
+					_ => None,
+				})
+				.unwrap_or(-1)
+		}
+	};
+	assert_eq!(
+		pick(vec![ja]).await,
+		jc,
+		"a later job on a begun parked job's table ran first"
+	);
+	home.batch_execute(&format!(
+		"update lepis.job_step set state = 'pending' where job_id = {ja}"
+	))
+	.await
+	.unwrap();
+	assert_eq!(
+		pick(vec![ja]).await,
+		jb,
+		"a parked job not begun keeps nobody off"
+	);
+	// A keyspace a begun parked job's catalog step names (a catalog-only split) keeps another
+	// job's step on it off; and an older job waits on a newer one begun and parked.
+	home.batch_execute(&format!(
+		"update lepis.job_step set state = 'done' where job_id = {ja} and n = 1;
+		update lepis.job_step set kind = 'catalog', args = '{{\"split\": {{\"keyspace\": \"it_ks\", \"lo\": \"0\", \"at\": \"5\"}}}}' where job_id = {ja} and n = 2;
+		update lepis.job_step set kind = 'catalog', args = '{{\"merge\": {{\"keyspace\": \"it_ks\", \"a\": \"0\", \"b\": \"5\"}}}}' where job_id = {jb}"
+	))
+	.await
+	.unwrap();
+	assert_eq!(
+		pick(vec![ja]).await,
+		jc,
+		"a job on a begun parked job's keyspace ran first"
+	);
+	home.batch_execute(&format!(
+		"update lepis.job_step set state = 'pending', args = '{{\"split\": {{\"keyspace\": \"it_ks2\", \"lo\": \"0\", \"at\": \"5\"}}}}' where job_id = {ja};
+		update lepis.job set state = 'running' where id = {jc};
+		update lepis.job_step set state = 'done' where job_id = {jc};
+		insert into lepis.job_step (job_id, n, kind, args, state)
+			values ({jc}, 2, 'catalog', '{{\"split\": {{\"keyspace\": \"it_ks2\", \"lo\": \"5\", \"at\": \"7\"}}}}', 'pending')"
+	))
+	.await
+	.unwrap();
+	assert_eq!(
+		pick(vec![jc]).await,
+		jb,
+		"an older job ran between the steps of a newer one begun and parked"
+	);
+	home.batch_execute(&format!(
+		"delete from lepis.job_step where job_id = {jc} and n = 2"
+	))
+	.await
+	.unwrap();
+	// A removal's retire position is forgotten at resume for a node not removed yet (its rerun
+	// writes one after what it came to own), and kept for one removed (its slots still to drop).
+	let removed: Option<i32> = home
+		.query_one(
+			"select min(id) from lepis.node where state = 'removed'",
+			&[],
+		)
+		.await
+		.unwrap()
+		.get(0);
+	let gone = removed.unwrap_or(-7);
+	home.batch_execute(&format!(
+		"update lepis.job set state = 'failed' where id = {jc};
+		insert into lepis.job_step (job_id, n, kind, args, state, detail) values ({jc}, 2, 'catalog', '{{}}', 'failed',
+			jsonb_build_object('retire_lsn_1', '0/1', 'retire_lsn_{gone}', '0/2', 'retiring', jsonb_build_array(1, {gone}), 'error', 'x'))"
+	))
+	.await
+	.unwrap();
+	home.execute(lepis::ops::engine::RESUME_SQL, &[&jc])
+		.await
+		.unwrap();
+	let keys: String = home
+		.query_one(
+			&format!("select string_agg(k, ',' order by k) from lepis.job_step, jsonb_object_keys(detail) k where job_id = {jc} and n = 2"),
+			&[],
+		)
+		.await
+		.unwrap()
+		.get(0);
+	let want = if removed.is_some() {
+		format!("retire_lsn_{gone},retiring")
+	} else {
+		"retiring".to_string()
+	};
+	assert_eq!(keys, want, "what resume kept of the removal's detail");
+	home.batch_execute("rollback").await.unwrap();
+
+	node_ids_and_names(&b, &admin, &home).await;
+}
+
+/// Node ids and names (`lepis.node_history`, `plan::new_node`). A second database on node 2's
+/// server is a node of its own: an add stopped after its row was written is the same node when run
+/// again with its name; once that node was active and is removed, its name is never given again;
+/// and a catalog from before the history gets it from the nodes it has, the next id above them.
+async fn node_ids_and_names(b: &Bed, admin: &Admin, home: &Client) {
+	let (h2, p2) = b.data[0].rsplit_once(':').unwrap();
+	let p2: u16 = p2.parse().unwrap();
+	let n2 = connect(&b.data[0], "postgres", "x").await;
+	n2.batch_execute("drop database if exists lepis_extra")
+		.await
+		.unwrap();
+	n2.batch_execute("create database lepis_extra")
+		.await
+		.unwrap();
+	let add = |name: &str| json!({"op": "node.add", "name": name, "host": h2, "port": p2, "dbname": "lepis_extra", "sslmode": "disable"});
+	let id_of = |name: &'static str| async move {
+		let r = home
+			.query_opt("select id, state from lepis.node where name = $1", &[&name])
+			.await
+			.unwrap();
+		r.map(|r| (r.get::<_, i32>(0), r.get::<_, String>(1)))
+	};
+	// Stopped at its reference copy (held), after its row was written, and cancelled.
+	home.batch_execute(
+		"insert into lepis.hold (holder, reason, expires_at) values ('it-add', 'the test', now() + interval '10 minutes')",
+	)
+	.await
+	.unwrap();
+	let first = admin.start(add("n7")).await;
+	let deadline = Instant::now() + Duration::from_secs(60);
+	loop {
+		let (_, j) = admin.call("GET", &format!("/v1/jobs/{first}"), None).await;
+		if j["steps"]
+			.as_array()
+			.is_some_and(|s| s.iter().any(|s| s["detail"]["held"].is_string()))
+		{
+			break;
+		}
+		assert!(Instant::now() < deadline, "the add was never held: {j:#}");
+		tokio::time::sleep(Duration::from_millis(100)).await;
+	}
+	let (code, c) = admin
+		.call("POST", &format!("/v1/jobs/{first}/cancel"), None)
+		.await;
+	assert_eq!(code, 200, "{c}");
+	assert_eq!(admin.wait(first).await["state"], "cancelled");
+	home.batch_execute("delete from lepis.hold where holder = 'it-add'")
+		.await
+		.unwrap();
+	let (stopped, state) = id_of("n7").await.expect("the stopped add's row");
+	assert_eq!(state, "joining");
+	// Run again with its name: the same node, its own id.
+	let again = admin.start(add("n7")).await;
+	let j = admin.wait(again).await;
+	assert_eq!(j["state"], "done", "the add run again: {j:#}");
+	assert_eq!(id_of("n7").await, Some((stopped, "active".to_string())));
+	// Active, then removed: its name is never given to another node.
+	let j = admin
+		.wait(
+			admin
+				.start(json!({"op": "node.remove", "node": "n7"}))
+				.await,
+		)
+		.await;
+	assert_eq!(j["state"], "done", "{j:#}");
+	let (code, e) = admin.call("POST", "/v1/plan", Some(&add("n7"))).await;
+	assert_eq!(
+		(code, e["error"]["kind"].as_str()),
+		(409, Some("node_name_retired")),
+		"{e}"
+	);
+	// A new node's id is above every id the cluster has had, a removed node's row gone too.
+	let insert_id = |plan: &Value| {
+		plan["steps"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|s| s["kind"] == "node.insert")
+			.and_then(|s| s["args"]["id"].as_i64())
+	};
+	let highest: i32 = home
+		.query_one("select max(id) from lepis.node", &[])
+		.await
+		.unwrap()
+		.get(0);
+	assert_eq!(highest, stopped, "n7 was the highest");
+	home.batch_execute(&format!(
+		"delete from lepis.node where id = {stopped}; select lepis.bump()"
+	))
+	.await
+	.unwrap();
+	let (code, plan) = admin.call("POST", "/v1/plan", Some(&add("n8"))).await;
+	assert_eq!(code, 200, "{plan}");
+	assert_eq!(insert_id(&plan), Some(i64::from(stopped) + 1), "{plan:#}");
+	// A catalog from before the history: its jobs schema made again, seeded from the nodes it has
+	// (n7's row and name are gone with it: names removed before cannot be known).
+	home.batch_execute(
+		"drop table lepis.node_history; drop function lepis.node_remember() cascade",
+	)
+	.await
+	.unwrap();
+	home.batch_execute(lepis::ops::JOBS_SQL).await.unwrap();
+	let (seeded, max): (i32, i32) = {
+		let r = home
+			.query_one(
+				"select (select max(id) from lepis.node_history), (select max(id) from lepis.node)",
+				&[],
+			)
+			.await
+			.unwrap();
+		(r.get(0), r.get(1))
+	};
+	assert_eq!(
+		seeded, max,
+		"the history was not seeded from the catalog's nodes"
+	);
+	let (code, plan) = admin.call("POST", "/v1/plan", Some(&add("n8"))).await;
+	assert_eq!(code, 200, "{plan}");
+	assert_eq!(insert_id(&plan), Some(i64::from(max) + 1), "{plan:#}");
+	// Two adds planned before either wrote its row: the second takes the next id when it writes,
+	// and its later steps follow. The history is locked here so the first waits at its write.
+	for db in ["lepis_extra2", "lepis_extra3"] {
+		n2.batch_execute(&format!("drop database if exists {db}"))
+			.await
+			.unwrap();
+		n2.batch_execute(&format!("create database {db}"))
+			.await
+			.unwrap();
+	}
+	let at = |name: &str, db: &str| json!({"op": "node.add", "name": name, "host": h2, "port": p2, "dbname": db, "sslmode": "disable"});
+	let locker = connect(&b.home, "postgres", "x").await;
+	locker
+		.batch_execute("begin; lock table lepis.node_history in share mode")
+		.await
+		.unwrap();
+	let one = admin.start(at("n8", "lepis_extra2")).await;
+	let deadline = Instant::now() + Duration::from_secs(60);
+	loop {
+		let (_, j) = admin.call("GET", &format!("/v1/jobs/{one}"), None).await;
+		if j["steps"].as_array().is_some_and(|s| {
+			s.iter()
+				.any(|s| s["kind"] == "node.insert" && s["state"] == "running")
+		}) {
+			break;
+		}
+		assert!(
+			Instant::now() < deadline,
+			"n8's insert never started: {j:#}"
+		);
+		tokio::time::sleep(Duration::from_millis(50)).await;
+	}
+	// The same name while its add is running is refused.
+	let (code, e) = admin
+		.call("POST", "/v1/plan", Some(&at("n8", "lepis_extra2")))
+		.await;
+	assert_eq!(
+		(code, e["error"]["kind"].as_str()),
+		(409, Some("node_name_taken")),
+		"{e}"
+	);
+	let two = admin.start(at("n9", "lepis_extra3")).await;
+	let (_, j2) = admin.call("GET", &format!("/v1/jobs/{two}"), None).await;
+	let planned = j2["steps"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|s| s["kind"] == "node.insert")
+		.and_then(|s| s["args"]["id"].as_i64())
+		.unwrap();
+	locker.batch_execute("commit").await.unwrap();
+	for id in [one, two] {
+		let j = admin.wait(id).await;
+		assert_eq!(j["state"], "done", "{j:#}");
+	}
+	let (i8, _) = id_of("n8").await.unwrap();
+	let (i9, s9) = id_of("n9").await.unwrap();
+	assert_eq!(i64::from(i8), planned, "both were planned with one id");
+	assert_ne!(i8, i9, "two nodes with one id");
+	assert_eq!(s9, "active", "n9's later steps did not follow its new id");
+	for n in ["n8", "n9"] {
+		let j = admin
+			.wait(admin.start(json!({"op": "node.remove", "node": n})).await)
+			.await;
+		assert_eq!(j["state"], "done", "{j:#}");
+	}
+	eprintln!(
+		"node ids and names: n7 stopped and run again as node {stopped}, its name refused once removed, the next id {}; n8 and n9 planned as {planned}, written as {i8} and {i9}",
+		max + 1
 	);
 }
 
