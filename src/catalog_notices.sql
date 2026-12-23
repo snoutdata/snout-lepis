@@ -14,6 +14,12 @@ create table if not exists lepis.schema_change (
 create or replace function lepis.note_schema_change() returns event_trigger
 	language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
 begin
+	-- A node without the catalog: a physical copy settling into a node (`settle_schema_sql` renames the home's
+	-- `lepis` it came with, which fires this trigger, and makes a new one without `lepis.node`), whose own
+	-- schema changes the data API's triggers on it say.
+	if to_regclass('lepis.node') is null then
+		return;
+	end if;
 	-- One node: the triggers are on and have said it already.
 	if (select count(*) from lepis.node where state in ('active', 'draining')) < 2 then
 		return;

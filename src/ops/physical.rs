@@ -954,6 +954,10 @@ async fn settle(cx: &mut StepCtx, h: &mut Pg, target: NodeId) -> Result<(), OpEr
 		.await
 }
 
+/// The home's data API notice triggers (`catalog_notices.sql`) go first: they have no work on a node, the
+/// rename below fires them, and the function a node came with may be one that reads `lepis.node` by name
+/// (the shard stream drill, 2026-12-23: a second node added by a physical split failed here).
+///
 /// The source's copies of Lepis's schemas gone from a node that is not the home, all but
 /// `lepis.marker` (`stream.rs`), which keeps the rows of the markers this node wrote or took
 /// (the move's own, written at its promotion): a reader checks a marker against them; and
@@ -962,6 +966,7 @@ pub fn settle_schema_sql(node: &str) -> String {
 	let name = crate::catalog::quote_literal(node);
 	format!(
 		"{}; drop schema if exists lepis_move cascade; drop schema if exists lepis_settling cascade; \
+		drop event trigger if exists lepis_note_change; drop event trigger if exists lepis_note_drop; \
 		do $lepis_settle$ begin \
 			if to_regnamespace('lepis') is not null then \
 				alter schema lepis rename to lepis_settling; \
