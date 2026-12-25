@@ -67,28 +67,35 @@ async fn read_only(address: &str, on: bool) {
 	}
 }
 
+/// How long one try may take: a login waits up to 30 s for a copy that takes writes (`follow::HOLD`).
+/// Without it a try nobody answered held this test, and the servers, for 8 hours (2026-12-25).
+const ANSWERED_WITHIN: Duration = Duration::from_secs(40);
+
 /// One write on a login of its own, as a driver makes it: a session that ended under it is opened
-/// again; a refusal of the write itself is the error.
+/// again (08007: ended while its commit waited, and its temp table with it); a refusal of the write
+/// itself is the error, and so is no answer at all.
 async fn write_once(router: std::net::SocketAddr) -> Result<(), String> {
 	let began = std::time::Instant::now();
 	let mut trail = Vec::new();
 	for _ in 0..20 {
-		let opened = tokio_postgres::Config::new()
-			.host(router.ip().to_string())
-			.port(router.port())
-			.user("postgres")
-			.password("x")
-			.dbname("postgres")
-			.connect(NoTls)
-			.await;
-		let sql = "create temp table held (n int); insert into held values (1)";
-		trail.push(format!("opened {:?} {:?}", opened.is_ok(), began.elapsed()));
-		let done = match opened {
-			Ok((c, conn)) => {
-				tokio::spawn(conn);
-				c.batch_execute(sql).await
-			}
-			Err(e) => Err(e),
+		let done = tokio::time::timeout(ANSWERED_WITHIN, async {
+			let opened = tokio_postgres::Config::new()
+				.host(router.ip().to_string())
+				.port(router.port())
+				.user("postgres")
+				.password("x")
+				.dbname("postgres")
+				.connect(NoTls)
+				.await;
+			let sql = "create temp table held (n int); insert into held values (1)";
+			trail.push(format!("opened {:?} {:?}", opened.is_ok(), began.elapsed()));
+			let (c, conn) = opened?;
+			tokio::spawn(conn);
+			c.batch_execute(sql).await
+		})
+		.await;
+		let Ok(done) = done else {
+			return Err(format!("no answer within {ANSWERED_WITHIN:?}: {trail:?}"));
 		};
 		match done {
 			Ok(()) => {
@@ -97,7 +104,10 @@ async fn write_once(router: std::net::SocketAddr) -> Result<(), String> {
 				}
 				return Ok(());
 			}
-			Err(e) if e.code().is_none_or(|c| c.code() == "57P01") => {
+			Err(e)
+				if e.code()
+					.is_none_or(|c| matches!(c.code(), "57P01" | "08007")) =>
+			{
 				trail.push(format!("{e:?} {:?}", began.elapsed()));
 				tokio::time::sleep(Duration::from_millis(20)).await;
 			}
@@ -105,6 +115,21 @@ async fn write_once(router: std::net::SocketAddr) -> Result<(), String> {
 		}
 	}
 	Err("twenty sessions ended under it".into())
+}
+
+/// How many of the router's catalog connections stay on `address`: the follower's own question to each
+/// copy, once a second, has the same name and is gone at once.
+async fn catalog_watchers(address: &str) -> i64 {
+	direct(address)
+		.await
+		.query_one(
+			"select count(*) from pg_stat_activity where application_name = 'snout-lepis catalog' \
+			 and backend_start < clock_timestamp() - interval '3 seconds'",
+			&[],
+		)
+		.await
+		.expect("activity")
+		.get(0)
 }
 
 /// Which server a fresh session through the router lands on, by its own address.
@@ -233,9 +258,22 @@ async fn the_router_uses_the_copy_that_takes_writes_and_follows_when_it_moves() 
 	read_only(&b, true).await;
 	tokio::time::sleep(Duration::from_secs(4)).await;
 	read_only(&a, false).await;
-	let (longest, met) = writer.await.expect("the writers");
-	let back = lands_on(&router).await;
+	let wrote = tokio::time::timeout(Duration::from_secs(90), writer).await;
+	let back = tokio::time::timeout(ANSWERED_WITHIN, lands_on(&router)).await;
+	// The old home goes on running, fenced: the catalog is not watched there any more.
+	tokio::time::sleep(Duration::from_secs(4)).await;
+	let watchers = (catalog_watchers(&b).await, catalog_watchers(&a).await);
+	// Before anything is judged: a fence left on holds what waits for it.
 	read_only(&b, false).await;
+	let (longest, met) = wrote
+		.expect("the writers are still waiting")
+		.expect("the writers");
+	let back = back.expect("no session through the router");
+	assert_eq!(
+		watchers,
+		(0, 1),
+		"catalog connections on the old home and the new"
+	);
 	// Only one whose session had begun and was not ended yet, in the milliseconds of the fence itself.
 	assert!(met <= 1, "{met} writes refused");
 	assert!(

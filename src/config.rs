@@ -64,6 +64,8 @@ pub struct NodeAddress {
 pub struct Homes {
 	list: Arc<RwLock<Vec<NodeAddress>>>,
 	current: Arc<RwLock<usize>>,
+	/// Told whenever the home may be another one (`left`).
+	changed: Arc<tokio::sync::watch::Sender<()>>,
 }
 
 impl Homes {
@@ -72,6 +74,22 @@ impl Homes {
 		Homes {
 			list: Arc::new(RwLock::new(list)),
 			current: Arc::new(RwLock::new(0)),
+			changed: Arc::new(tokio::sync::watch::channel(()).0),
+		}
+	}
+
+	/// Whether the home in use is another one than `home`.
+	pub fn is_other(&self, home: &NodeAddress) -> bool {
+		let now = self.current();
+		now.host != home.host || now.port != home.port
+	}
+
+	/// Waits until the home in use is another one than `home`.
+	pub async fn left(&self, home: &NodeAddress) {
+		let mut changed = self.changed.subscribe();
+		while !self.is_other(home) {
+			// Its sender lives as long as `self`.
+			let _ = changed.changed().await;
 		}
 	}
 
@@ -90,6 +108,7 @@ impl Homes {
 	pub fn set(&self, i: usize) {
 		if i < self.list.read().unwrap_or_else(|e| e.into_inner()).len() {
 			*self.current.write().unwrap_or_else(|e| e.into_inner()) = i;
+			self.changed.send_replace(());
 		}
 	}
 
@@ -105,6 +124,8 @@ impl Homes {
 			.unwrap_or(0);
 		*held = list;
 		*self.current.write().unwrap_or_else(|e| e.into_inner()) = at;
+		drop(held);
+		self.changed.send_replace(());
 	}
 
 	pub fn index(&self) -> usize {

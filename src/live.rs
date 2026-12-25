@@ -163,6 +163,25 @@ async fn service_conn_to(app: &App, node: &crate::config::NodeAddress) -> Result
 	.map_err(|e| format!("service login to {node}: {e}"))
 }
 
+/// SQL: whether this copy is not the primary, or is one no longer: in recovery, or fenced by its guard
+/// (L21). Its catalog stands still from then on while another copy's moves, so what it answers never
+/// counts as heard from the home (`Freshness::heard`).
+macro_rules! aside_sql {
+	() => {
+		"(pg_is_in_recovery() or current_setting('synchronous_standby_names') = 'lepis_fenced')"
+	};
+}
+
+/// Whether the node on `b` stands aside now.
+async fn stands_aside(b: &mut Conn) -> Result<bool, String> {
+	let rows = one(b, concat!("select ", aside_sql!())).await?;
+	Ok(rows
+		.first()
+		.and_then(|r| r.first().cloned().flatten())
+		.as_deref()
+		!= Some("f"))
+}
+
 /// What a copy of the home says of writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Says {
@@ -180,8 +199,11 @@ pub(crate) async fn says(app: &App, node: &crate::config::NodeAddress) -> Result
 	let mut b = service_conn_to(app, node).await?;
 	let rows = one(
 		&mut b,
-		"select pg_is_in_recovery() or current_setting('synchronous_standby_names') = 'lepis_fenced', \
-		 current_setting('default_transaction_read_only')",
+		concat!(
+			"select ",
+			aside_sql!(),
+			", current_setting('default_transaction_read_only')"
+		),
 	)
 	.await?;
 	let _ = b.get_mut().shutdown().await;
@@ -281,9 +303,12 @@ pub async fn load(app: &Arc<App>) -> Result<(), String> {
 	let mut b = service_conn(app).await?;
 	let sent = Instant::now();
 	let c = answered("reading the catalog", read(&mut b)).await??;
+	let aside = answered("reading the catalog", stands_aside(&mut b)).await??;
 	let _ = b.get_mut().write_all(&wire::terminate().encode()).await;
 	app.set_catalog(c);
-	app.freshness.heard(sent);
+	if !aside {
+		app.freshness.heard(sent);
+	}
 	Ok(())
 }
 
@@ -292,7 +317,18 @@ pub async fn watch(app: Arc<App>) {
 	let id = crate::ops::engine::runner_id();
 	loop {
 		crate::follow::look(&app).await;
-		if let Err(e) = watch_once(&app, &id).await {
+		let home = app.config.home();
+		let watched = tokio::select! {
+			biased;
+			// The copy watched so far may go on running, fenced; this router's row and its next catalog
+			// are on the new home, and a cutover there waits for no router without a row.
+			() = app.config.homes.left(&home) => {
+				tracing::info!(from = %home, to = %app.config.home(), "the home moved: the catalog is watched there");
+				continue;
+			}
+			watched = watch_once(&app, &home, &id) => watched,
+		};
+		if let Err(e) = watched {
 			tracing::warn!("catalog watch: {e}; reconnecting");
 		}
 		// A fence ends this connection before it ends anything else here.
@@ -301,8 +337,12 @@ pub async fn watch(app: Arc<App>) {
 	}
 }
 
-async fn watch_once(app: &Arc<App>, id: &str) -> Result<(), String> {
-	let mut b = service_conn(app).await?;
+async fn watch_once(
+	app: &Arc<App>,
+	home: &crate::config::NodeAddress,
+	id: &str,
+) -> Result<(), String> {
+	let mut b = service_conn_to(app, home).await?;
 	answered("listening", one(&mut b, "listen lepis_epoch")).await??;
 	let mut last_read = tokio::time::Instant::now();
 	let mut notified = true;
@@ -330,7 +370,9 @@ async fn watch_once(app: &Arc<App>, id: &str) -> Result<(), String> {
 			);
 			app.set_catalog(fresh);
 		}
-		app.freshness.heard(sent);
+		if !answered("reading the catalog", stands_aside(&mut b)).await?? {
+			app.freshness.heard(sent);
+		}
 		// Other routers' rows are the home's router's to remove; a copy's acks its own alone.
 		let mut moved = app.config.catalog != CatalogMode::Route
 			&& answered("forgetting gone routers", forget_gone_routers(&mut b)).await?;
@@ -376,6 +418,13 @@ pub(crate) async fn wait(b: &mut Conn) -> Result<bool, String> {
 	}
 }
 
+/// `catalog::LOAD_EPOCH`, and whether the copy that answers stands aside.
+const EPOCH_AND_ASIDE: &str = concat!(
+	"select epoch, ",
+	aside_sql!(),
+	" from lepis.cluster where id = 1"
+);
+
 /// Writes this router's heartbeat with the epoch it routes by. Returns whether the catalog moved
 /// meanwhile, by a notification or by the epoch the heartbeat reads back being another, so the
 /// caller reads the catalog again instead of waiting. A cluster with no catalog has nothing to ack.
@@ -401,9 +450,9 @@ async fn heartbeat(app: &App, b: &mut Conn, id: &str, epoch: i64) -> bool {
 		Err(e) => {
 			// The home answered, but not with the epoch: a heartbeat that could not write its row
 			// (its lock timed out, or the role may not write) reads the epoch without it, so a home
-			// that answers keeps the catalog routed by.
+			// that answers keeps the catalog routed by. A copy that stands aside is no home.
 			tracing::debug!("router heartbeat: {e}");
-			match exchange(b, catalog::LOAD_EPOCH, &mut notified).await {
+			match exchange(b, EPOCH_AND_ASIDE, &mut notified).await {
 				Ok(rows) => rows,
 				Err(e) => {
 					tracing::debug!("router heartbeat, the epoch: {e}");
@@ -416,8 +465,12 @@ async fn heartbeat(app: &App, b: &mut Conn, id: &str, epoch: i64) -> bool {
 		.first()
 		.and_then(|r| r.first().cloned().flatten())
 		.and_then(|v| v.parse::<i64>().ok());
+	let aside = rows
+		.first()
+		.and_then(|r| r.get(1).cloned().flatten())
+		.is_some_and(|v| v != "f");
 	let moved = notified || now.is_some_and(|e| e != epoch);
-	if !moved && now.is_some() {
+	if !moved && now.is_some() && !aside {
 		app.freshness.heard(sent);
 	}
 	moved
@@ -481,5 +534,239 @@ mod tests {
 		let f = Freshness::new(DEFAULT_CATALOG_MAX_AGE, sent);
 		f.heard(sent);
 		assert!(f.stale_at(sent + ROUTER_FRESH).is_some());
+	}
+
+	use super::fake::{Home, router, soon};
+
+	#[tokio::test]
+	async fn the_catalog_is_watched_on_the_home_in_use() {
+		let (a, b) = (Home::new().await, Home::new().await);
+		let app = router(&[&a, &b], 10_000);
+		load(&app).await.unwrap();
+		tokio::spawn(watch(app.clone()));
+		soon("the first home's row", || a.rows() > 0).await;
+		assert_eq!(b.rows(), 0);
+		// Another copy is the home; the first goes on running, fenced.
+		a.fence();
+		app.config.homes.set(1);
+		let moved = Instant::now();
+		soon("the new home's row", || b.rows() > 0).await;
+		assert!(moved.elapsed() < HEARTBEAT, "{:?}", moved.elapsed());
+		soon("the old home let go", || a.watchers() == 0).await;
+		assert_eq!(b.watchers(), 1);
+	}
+
+	#[tokio::test]
+	async fn a_fenced_home_does_not_keep_the_catalog_current_and_a_read_only_one_does() {
+		let (fenced, standby, read_only) =
+			(Home::new().await, Home::new().await, Home::new().await);
+		let homes = [&fenced, &standby, &read_only];
+		let apps = homes.map(|h| router(&[h], 6_000));
+		for app in &apps {
+			load(app).await.unwrap();
+			tokio::spawn(watch(app.clone()));
+		}
+		for h in homes {
+			soon("its row", || h.rows() > 0).await;
+		}
+		fenced.fence();
+		standby.demote();
+		read_only.read_only();
+		let since = Instant::now();
+		// Past the maximum age, with heartbeats in between.
+		tokio::time::sleep(Duration::from_millis(8_500)).await;
+		let stale = apps.map(|app| app.freshness.stale_at(Instant::now()).is_some());
+		assert_eq!(stale, [true, true, false], "after {:?}", since.elapsed());
+	}
+
+	#[tokio::test]
+	async fn a_router_that_starts_on_a_fenced_home_has_not_heard_from_one() {
+		let home = Home::new().await;
+		home.fence();
+		let app = router(&[&home], 10_000);
+		load(&app).await.unwrap();
+		assert!(app.catalog().is_some());
+		assert!(app.freshness.stale_at(Instant::now()).is_some());
+	}
+}
+
+/// A home node as far as the catalog's reads, the heartbeat and the verifier lookup go.
+#[cfg(test)]
+pub(crate) mod fake {
+	use std::sync::Mutex;
+	use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+	use tokio::io::AsyncReadExt;
+
+	use super::*;
+	use crate::wire::{Body, ErrorFields, Message};
+
+	#[derive(Default)]
+	struct State {
+		recovery: AtomicBool,
+		fenced: AtomicBool,
+		read_only: AtomicBool,
+		rows: AtomicUsize,
+		watchers: AtomicUsize,
+		verifier: Mutex<String>,
+	}
+
+	pub(crate) struct Home {
+		pub address: String,
+		state: Arc<State>,
+	}
+
+	impl Home {
+		pub async fn new() -> Home {
+			let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let address = listener.local_addr().unwrap().to_string();
+			let state = Arc::new(State::default());
+			let s = state.clone();
+			tokio::spawn(async move {
+				while let Ok((socket, _)) = listener.accept().await {
+					let s = s.clone();
+					tokio::spawn(async move {
+						let watching = AtomicBool::new(false);
+						let _ = serve(socket, &s, &watching).await;
+						if watching.into_inner() {
+							s.watchers.fetch_sub(1, Ordering::Relaxed);
+						}
+					});
+				}
+			});
+			Home { address, state }
+		}
+		/// As a guard's fence leaves it: out of recovery, and read-only.
+		pub fn fence(&self) {
+			self.state.fenced.store(true, Ordering::Relaxed);
+			self.read_only();
+		}
+		/// A standby.
+		pub fn demote(&self) {
+			self.state.recovery.store(true, Ordering::Relaxed);
+			self.read_only();
+		}
+		/// The primary, read-only for a reason of its own.
+		pub fn read_only(&self) {
+			self.state.read_only.store(true, Ordering::Relaxed);
+		}
+		/// How often a router wrote its row here.
+		pub fn rows(&self) -> usize {
+			self.state.rows.load(Ordering::Relaxed)
+		}
+		/// Connections that listen for the epoch.
+		pub fn watchers(&self) -> usize {
+			self.state.watchers.load(Ordering::Relaxed)
+		}
+		/// What the verifier query answers.
+		pub fn verifier(&self, v: &str) {
+			*self.state.verifier.lock().unwrap() = v.to_string();
+		}
+	}
+
+	/// A router with these homes, the first in use, as `watch` and the logins see it.
+	pub(crate) fn router(homes: &[&Home], max_age_ms: u64) -> Arc<App> {
+		let homes: Vec<&str> = homes.iter().map(|h| h.address.as_str()).collect();
+		let config = [
+			("LEPIS_HOMES", homes.join(",")),
+			("LEPIS_HOME_SSLMODE", "disable".into()),
+			("LEPIS_SERVICE_USER", "lepis".into()),
+			("LEPIS_SERVICE_PASSWORD", "x".into()),
+			("LEPIS_CATALOG_MAX_AGE_MS", max_age_ms.to_string()),
+		]
+		.into_iter()
+		.map(|(k, v)| (k.to_string(), v))
+		.collect();
+		App::new(crate::config::Config::from_map(&config).unwrap()).unwrap()
+	}
+
+	/// Waits up to ten seconds for `done`.
+	pub(crate) async fn soon(what: &str, done: impl Fn() -> bool) {
+		for _ in 0..200 {
+			if done() {
+				return;
+			}
+			tokio::time::sleep(Duration::from_millis(50)).await;
+		}
+		panic!("not within 10 s: {what}");
+	}
+
+	async fn serve(
+		mut socket: tokio::net::TcpStream,
+		s: &State,
+		watching: &AtomicBool,
+	) -> std::io::Result<()> {
+		let n = socket.read_u32().await? as usize;
+		let mut startup = vec![0; n - 4];
+		socket.read_exact(&mut startup).await?;
+		let ready = || Body::new().byte(b'I').message(b'Z');
+		let hello = [wire::authentication_ok().encode(), ready().encode()].concat();
+		socket.write_all(&hello).await?;
+		let mut r = FrameReader::new(socket);
+		while let Ok(m) = r.next().await {
+			let yes = |b: &AtomicBool| b.load(Ordering::Relaxed);
+			let refused = || {
+				ErrorFields::error("25006", "cannot execute INSERT in a read-only transaction")
+					.message()
+			};
+			let row = |v: &[&str]| {
+				let mut b = Body::new().bytes(&(v.len() as u16).to_be_bytes());
+				for v in v {
+					b = b.i32(v.len() as i32).bytes(v.as_bytes());
+				}
+				b.message(b'D')
+			};
+			let tf = |b: bool| if b { "t" } else { "f" };
+			let on = |b: bool| if b { "on" } else { "off" };
+			let aside = tf(yes(&s.recovery) || yes(&s.fenced));
+			let answer: Option<Message> = match m.tag {
+				b'S' => Some(row(&[&s.verifier.lock().unwrap()])),
+				b'Q' => {
+					let sql = String::from_utf8_lossy(&m.body).into_owned();
+					if sql.contains("listen lepis_epoch") {
+						watching.store(true, Ordering::Relaxed);
+						s.watchers.fetch_add(1, Ordering::Relaxed);
+						None
+					} else if sql.contains("into lepis.router") {
+						if yes(&s.read_only) {
+							Some(refused())
+						} else {
+							s.rows.fetch_add(1, Ordering::Relaxed);
+							Some(row(&["1"]))
+						}
+					} else if sql.contains("to_regclass") {
+						Some(row(&["t"]))
+					} else if sql.contains("from lepis.node") {
+						Some(row(&[
+							"1",
+							"n1",
+							"127.0.0.1",
+							"1",
+							"app",
+							"disable",
+							"home",
+							"active",
+							"190000",
+						]))
+					} else if sql.contains("from lepis.cluster") {
+						Some(if sql.contains("pg_is_in_recovery") {
+							row(&["1", aside])
+						} else {
+							row(&["1"])
+						})
+					} else if sql.contains("pg_is_in_recovery") {
+						Some(row(&[aside, on(yes(&s.read_only))]))
+					} else {
+						None
+					}
+				}
+				_ => continue,
+			};
+			let mut out = answer.map(|m| m.encode()).unwrap_or_default();
+			out.extend_from_slice(&Body::new().cstr("OK").message(b'C').encode());
+			out.extend_from_slice(&ready().encode());
+			r.get_mut().write_all(&out).await?;
+		}
+		Ok(())
 	}
 }

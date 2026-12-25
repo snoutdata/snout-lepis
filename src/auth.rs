@@ -38,7 +38,8 @@ impl std::fmt::Display for VerifierError {
 pub struct VerifierSource {
 	config: Arc<Config>,
 	tls: crate::tls::SharedTls,
-	conn: Mutex<Option<Backend>>,
+	/// The service connection, and the home it was made to.
+	conn: Mutex<Option<(crate::config::NodeAddress, Backend)>>,
 	cache: std::sync::Mutex<HashMap<String, (Instant, Option<Verifier>)>>,
 	mock_secret: [u8; 32],
 }
@@ -86,10 +87,16 @@ impl VerifierSource {
 	async fn lookup(&self, role: &str) -> Result<Option<Verifier>, VerifierError> {
 		let mut conn = self.conn.lock().await;
 		for attempt in 0..2 {
-			if conn.is_none() {
-				*conn = Some(self.connect().await.map_err(VerifierError::Unreachable)?);
+			// The copy asked so far may go on running, fenced: passwords change on the new home.
+			if conn
+				.as_ref()
+				.is_none_or(|(at, _)| self.config.homes.is_other(at))
+			{
+				let home = self.config.home();
+				let c = self.connect(&home).await;
+				*conn = Some((home, c.map_err(VerifierError::Unreachable)?));
 			}
-			let c = conn.as_mut().expect("just connected");
+			let (_, c) = conn.as_mut().expect("just connected");
 			match c.query(&self.config.verifier_query, &[role]).await {
 				Ok(rows) => {
 					let value = rows
@@ -118,7 +125,7 @@ impl VerifierSource {
 		unreachable!("the loop returns")
 	}
 
-	async fn connect(&self) -> Result<Backend, String> {
+	async fn connect(&self, home: &crate::config::NodeAddress) -> Result<Backend, String> {
 		let s = &self.config.service;
 		let params = vec![
 			("user".to_string(), s.user.clone()),
@@ -127,13 +134,13 @@ impl VerifierSource {
 		];
 		let tls = self.tls.read().unwrap_or_else(|e| e.into_inner()).clone();
 		backend::connect(
-			&self.config.home(),
+			home,
 			tls.as_ref(),
 			&params,
 			ClientCredential::Password(s.password.clone()),
 		)
 		.await
-		.map_err(|e| format!("service login to {}: {e}", self.config.home()))
+		.map_err(|e| format!("service login to {home}: {e}"))
 	}
 
 	fn mock(&self, role: &str) -> Verifier {
@@ -151,5 +158,28 @@ impl VerifierSource {
 			stored_key,
 			server_key,
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::live::fake::{Home, router};
+
+	#[tokio::test]
+	async fn a_password_is_looked_up_on_the_home_in_use() {
+		let (old, new) = (Home::new().await, Home::new().await);
+		let verifier = |salt: &[u8]| Verifier::from_password("x", salt, 4096).encode();
+		let (before, after) = (verifier(b"the old salt"), verifier(b"the new salt"));
+		old.verifier(&before);
+		new.verifier(&after);
+		let app = router(&[&old, &new], 10_000);
+		let salt = async || app.verifiers.verifier("app").await.unwrap().0.salt;
+		assert_eq!(salt().await, b"the old salt");
+		// The old home goes on running, fenced, with the passwords of that moment.
+		old.fence();
+		app.config.homes.set(1);
+		app.verifiers.forget("app");
+		assert_eq!(salt().await, b"the new salt");
 	}
 }
