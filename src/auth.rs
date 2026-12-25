@@ -15,6 +15,8 @@ use crate::config::Config;
 use crate::scram::{ClientCredential, Verifier};
 
 const CACHE_FOR: Duration = Duration::from_secs(30);
+/// How long the home has to answer one lookup: every other login waits for it.
+const ANSWER: Duration = Duration::from_secs(5);
 
 /// Why a role's verifier could not be read. The client is told differently: a home node that cannot
 /// be reached is a moment (it is restarting, failing over or moving to another server) and the
@@ -38,7 +40,9 @@ impl std::fmt::Display for VerifierError {
 pub struct VerifierSource {
 	config: Arc<Config>,
 	tls: crate::tls::SharedTls,
-	/// The service connection, and the home it was made to.
+	/// The service connection kept between lookups, and the home it was made to. Out of here while one
+	/// asks: a lookup given up half way closes it, since the answer still to come would be read as the
+	/// next role's.
 	conn: Mutex<Option<(crate::config::NodeAddress, Backend)>>,
 	cache: std::sync::Mutex<HashMap<String, (Instant, Option<Verifier>)>>,
 	mock_secret: [u8; 32],
@@ -85,20 +89,28 @@ impl VerifierSource {
 	}
 
 	async fn lookup(&self, role: &str) -> Result<Option<Verifier>, VerifierError> {
-		let mut conn = self.conn.lock().await;
+		let mut kept = self.conn.lock().await;
 		for attempt in 0..2 {
 			// The copy asked so far may go on running, fenced: passwords change on the new home.
-			if conn
-				.as_ref()
-				.is_none_or(|(at, _)| self.config.homes.is_other(at))
-			{
-				let home = self.config.home();
-				let c = self.connect(&home).await;
-				*conn = Some((home, c.map_err(VerifierError::Unreachable)?));
-			}
-			let (_, c) = conn.as_mut().expect("just connected");
-			match c.query(&self.config.verifier_query, &[role]).await {
+			let (home, mut c) = match kept.take() {
+				Some((at, c)) if !self.config.homes.is_other(&at) => (at, c),
+				_ => {
+					let home = self.config.home();
+					let c = self.connect(&home).await;
+					(home, c.map_err(VerifierError::Unreachable)?)
+				}
+			};
+			let asked = tokio::time::timeout(ANSWER, c.query(&self.config.verifier_query, &[role]))
+				.await
+				.unwrap_or_else(|_| {
+					Err(backend::BackendError::Unreachable(format!(
+						"no answer within {} ms",
+						ANSWER.as_millis()
+					)))
+				});
+			match asked {
 				Ok(rows) => {
+					*kept = Some((home, c));
 					let value = rows
 						.into_iter()
 						.next()
@@ -108,18 +120,17 @@ impl VerifierSource {
 				// The lookup itself refused; a connection the server ended (57P01) is made again below.
 				Err(e @ backend::BackendError::Refused(_)) if !matches!(&e, backend::BackendError::Refused(m) if crate::follow::ended_by_the_server(m)) =>
 				{
+					*kept = Some((home, c));
 					return Err(VerifierError::Refused(format!(
 						"the verifier query failed: {e}"
 					)));
 				}
-				Err(e) => {
-					*conn = None;
-					if attempt == 1 {
-						return Err(VerifierError::Unreachable(format!(
-							"the home node's service connection broke: {e}"
-						)));
-					}
+				Err(e) if attempt == 1 => {
+					return Err(VerifierError::Unreachable(format!(
+						"the home node's service connection broke: {e}"
+					)));
 				}
+				Err(_) => {}
 			}
 		}
 		unreachable!("the loop returns")
@@ -165,6 +176,62 @@ impl VerifierSource {
 mod tests {
 	use super::*;
 	use crate::live::fake::{Home, router};
+	use crate::wire::{Body, Message, read_message};
+	use tokio::io::AsyncWriteExt;
+
+	const OF_A: &str = "SCRAM-SHA-256$4096:YWFhYWFhYWFhYWFhYWFhYQ==$\
+		YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE=:YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE=";
+
+	/// A login that gives up while its lookup waits (`AUTHENTICATION_TIMEOUT`, a router that stops) leaves
+	/// the home's answer unread. The next role's lookup must never read it as its own.
+	#[tokio::test]
+	async fn a_lookup_given_up_leaves_no_answer_for_the_next_role() {
+		// Nobody listens there: a lookup without the kept connection fails.
+		let config = Config::from_map(&HashMap::from([
+			("LEPIS_HOME".to_string(), "127.0.0.1:1".to_string()),
+			("LEPIS_HOME_SSLMODE".to_string(), "disable".to_string()),
+			("LEPIS_SERVICE_USER".to_string(), "lepis".to_string()),
+			("LEPIS_SERVICE_PASSWORD".to_string(), "x".to_string()),
+			("LEPIS_SERVICE_DATABASE".to_string(), "app".to_string()),
+		]))
+		.expect("config");
+		let source = VerifierSource::new(Arc::new(config), Default::default());
+		let (ours, mut home) = tokio::io::duplex(64 * 1024);
+		let to = source.config.home();
+		*source.conn.lock().await = Some((
+			to,
+			Backend {
+				stream: Box::new(ours),
+				pid: 1,
+				key: Vec::new(),
+				minor: 0,
+				opening: Vec::new(),
+				ready: Message::new(b'Z', vec![b'I']),
+			},
+		));
+		let gave_up = tokio::time::timeout(Duration::from_millis(100), source.verifier("a")).await;
+		assert!(gave_up.is_err(), "the home has not answered yet");
+
+		// The home's answer about a arrives now.
+		tokio::spawn(async move {
+			let row = Body::new()
+				.bytes(&1u16.to_be_bytes())
+				.i32(OF_A.len() as i32)
+				.bytes(OF_A.as_bytes())
+				.message(b'D');
+			let mut answer = row.encode();
+			answer.extend(Message::new(b'Z', vec![b'I']).encode());
+			let _ = home.write_all(&answer).await;
+			while read_message(&mut home, 1 << 20).await.is_ok() {}
+		});
+		let of_b = tokio::time::timeout(Duration::from_secs(5), source.verifier("b"))
+			.await
+			.expect("answered");
+		assert!(
+			!matches!(of_b, Ok((_, true))),
+			"b was given the verifier of a"
+		);
+	}
 
 	#[tokio::test]
 	async fn a_password_is_looked_up_on_the_home_in_use() {
