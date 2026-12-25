@@ -253,10 +253,23 @@ mod tests {
 
 	/// The same, with the node's address for what the router asks it on a connection of its own.
 	fn session_on(address: &str) -> (Reader, tokio::sync::mpsc::UnboundedReceiver<String>) {
+		let (_, client, told) = session_of(address);
+		(client, told)
+	}
+
+	/// The same, with the router. `homes`: the node's address, and any other copy's after it.
+	fn session_of(
+		homes: &str,
+	) -> (
+		Arc<App>,
+		Reader,
+		tokio::sync::mpsc::UnboundedReceiver<String>,
+	) {
+		let address = homes.split(',').next().unwrap();
 		use crate::catalog::NodeState;
 		use crate::config::{Config, SslMode};
 		let config: HashMap<String, String> = [
-			("LEPIS_HOME", address),
+			("LEPIS_HOMES", homes),
 			("LEPIS_HOME_SSLMODE", "disable"),
 			("LEPIS_SERVICE_USER", "postgres"),
 			("LEPIS_SERVICE_PASSWORD", "x"),
@@ -290,7 +303,7 @@ mod tests {
 		let (client, router_side) = tokio::io::duplex(1 << 16);
 		let (node_side, node) = tokio::io::duplex(1 << 16);
 		let home = Backend {
-			stream: Box::new(node_side),
+			stream: crate::left::Watch::home(&app).over(Box::new(node_side)),
 			pid: 7,
 			key: vec![0; 4],
 			minor: 0,
@@ -298,7 +311,7 @@ mod tests {
 			ready: Body::new().byte(b'I').message(b'Z'),
 		};
 		let router = Router::new(
-			app,
+			app.clone(),
 			Arc::new(c),
 			ClientSecret::from_password("x", b"salt", 4096),
 			vec![("user".into(), "app".into())],
@@ -312,7 +325,7 @@ mod tests {
 		tokio::spawn(router.run());
 		let (tell, told) = tokio::sync::mpsc::unbounded_channel();
 		tokio::spawn(postgres(node, tell));
-		(FrameReader::new(Box::new(client)), told)
+		(app, FrameReader::new(Box::new(client)), told)
 	}
 
 	async fn postgres(node: DuplexStream, tell: tokio::sync::mpsc::UnboundedSender<String>) {
@@ -375,6 +388,8 @@ mod tests {
 						std::future::pending::<()>().await;
 					}
 				}
+				// Its server is gone without a word.
+				_ if text.contains("silent") => std::future::pending::<()>().await,
 				// Ended by a fence, and stuck on its way out: its last word, and its connection stays
 				// open (dropping a temp table waits for a standby that never comes).
 				b'Q' if text.contains("fenced") => {
@@ -583,6 +598,44 @@ mod tests {
 		assert_eq!(errors, [ended]);
 		assert!(closed.is_ok(), "the session is still open");
 		assert!(from.elapsed() < Duration::from_millis(1000));
+	}
+
+	#[tokio::test]
+	async fn a_session_whose_silent_node_was_replaced_ends_and_says_whether_a_commit_was_under_way()
+	{
+		for (sent, committing) in [
+			(vec![], false),
+			(vec![wire::query("select 'silent'")], false),
+			(vec![wire::query("begin; select 'silent'; commit")], true),
+			(
+				vec![wire::query("commit"), wire::query("select 'silent'")],
+				false,
+			),
+			(
+				vec![named("", "select 'silent'"), bind(""), just(b'S')],
+				false,
+			),
+		] {
+			let (app, mut c, _) = session_of("127.0.0.1:1,127.0.0.1:2");
+			say(&mut c, &sent).await;
+			let what = sent.iter().map(|m| cstr(&m.body)).collect::<Vec<_>>();
+			let mut errors = Vec::new();
+			let early = tokio::time::timeout(Duration::from_millis(1500), async {
+				while c.next().await.is_ok() {}
+			});
+			assert!(early.await.is_err(), "{what:?}: ended with its node there");
+			app.config.homes.set(1);
+			let closed = tokio::time::timeout(Duration::from_secs(3), async {
+				while let Ok(m) = c.next().await {
+					if m.tag == b'E' {
+						errors.push(m);
+					}
+				}
+			});
+			assert!(closed.await.is_ok(), "{what:?}: the session is still open");
+			let ended = crate::left::ended_message(committing);
+			assert_eq!(errors, [ended], "{what:?}");
+		}
 	}
 
 	#[tokio::test]

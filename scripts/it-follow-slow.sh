@@ -7,7 +7,8 @@
 #   bash scripts/it-follow-slow.sh            postgres:19, 3 runs
 #   bash scripts/it-follow-slow.sh 17 20      postgres:17, 20 runs
 #
-# Every run must have met it, or it says nothing and has failed. LEPIS_SLOW_CPUS (0.3) is what each server
+# A run that did not meet it says nothing: it does not count, and another takes its place, twice as many in
+# all at the most. LEPIS_SLOW_CPUS (0.3) is what each server
 # gets; LEPIS_FOLLOW_EXE is a test program built already, run here and not in a container.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -57,21 +58,25 @@ one() {
 			bash "$stack/scripts/dev.sh" cargo test -p snout-lepis --test follow -- --nocapture
 	fi
 }
-failed=0
-for i in $(seq "$runs"); do
+failed=0 passed=0 i=0
+while [ "$((passed + failed))" -lt "$runs" ] && [ "$i" -lt "$((2 * runs))" ]; do
+	i=$((i + 1))
 	within 150 "run $i"
 	log="$logs/run-$i.log"
 	code=0
 	one >"$log" 2>&1 || code=$?
 	met="$(grep -c 'a write met the fence' "$log" || true)"
-	said=passed
-	if [ "$code" != 0 ] || ! grep -q '^test result: ok. 1 passed' "$log"; then said="FAILED ($code)"; fi
-	if [ "$said" = passed ] && [ "$met" = 0 ]; then said="FAILED (no write met the fence, so it says nothing)"; fi
-	[ "$said" = passed ] || failed=$((failed + 1))
+	if [ "$code" != 0 ] || ! grep -q '^test result: ok. 1 passed' "$log"; then
+		said="FAILED ($code)" failed=$((failed + 1))
+	elif [ "$met" = 0 ]; then
+		said="does not count"
+	else
+		said=passed passed=$((passed + 1))
+	fi
 	echo "run $i: $said; $met writes met the fence, $(grep -c 'code: SqlState(E25006)' "$log" || true) told 25006; $log"
 done
-if [ "$failed" -gt 0 ]; then
-	echo "FAILED on postgres:$major: $failed of $runs" >&2
+if [ "$failed" -gt 0 ] || [ "$passed" -lt "$runs" ]; then
+	echo "FAILED on postgres:$major: $failed failed, $passed of $runs passed" >&2
 	exit 1
 fi
-echo "== postgres:$major: $runs runs, all right" >&2
+echo "== postgres:$major: $passed runs that met the fence, all right" >&2

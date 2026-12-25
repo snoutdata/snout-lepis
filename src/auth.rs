@@ -96,8 +96,12 @@ impl VerifierSource {
 				Some((at, c)) if !self.config.homes.is_other(&at) => (at, c),
 				_ => {
 					let home = self.config.home();
-					let c = self.connect(&home).await;
-					(home, c.map_err(VerifierError::Unreachable)?)
+					match self.connect(&home).await {
+						Ok(c) => (home, c),
+						// Replaced while it was asked: the new one is.
+						Err(_) if attempt == 0 && self.config.homes.is_other(&home) => continue,
+						Err(e) => return Err(VerifierError::Unreachable(e)),
+					}
 				}
 			};
 			let asked = tokio::time::timeout(ANSWER, c.query(&self.config.verifier_query, &[role]))
@@ -144,14 +148,11 @@ impl VerifierSource {
 			("application_name".to_string(), "snout-lepis".to_string()),
 		];
 		let tls = self.tls.read().unwrap_or_else(|e| e.into_inner()).clone();
-		backend::connect(
-			home,
-			tls.as_ref(),
-			&params,
-			ClientCredential::Password(s.password.clone()),
-		)
-		.await
-		.map_err(|e| format!("service login to {home}: {e}"))
+		let credential = ClientCredential::Password(s.password.clone());
+		crate::left::Watch::homes(&self.config.homes)
+			.session(backend::connect(home, tls.as_ref(), &params, credential))
+			.await
+			.map_err(|e| format!("service login to {home}: {e}"))
 	}
 
 	fn mock(&self, role: &str) -> Verifier {

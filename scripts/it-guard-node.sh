@@ -6,12 +6,12 @@
 # re-addresses the node in the catalog, and writes go there, with no control plane.
 #
 # Then a project's own primary and standby, a fresh pair each time, with clients behind the routers that
-# follow it (tests/guard_home.rs says what they must be told): a planned switch, the primary killed, and
-# the primary cut off from its standby and the witness.
+# follow it (tests/guard_home.rs says what they must be told): a planned switch, the primary killed, the
+# primary cut off from its standby and the witness, and its server's network gone without a word.
 #
 #   bash scripts/it-guard-node.sh                  postgres:19
 #   bash scripts/it-guard-node.sh 17               postgres:17
-#   bash scripts/it-guard-node.sh 19 switch cut    those alone, of: node switch killed cut
+#   bash scripts/it-guard-node.sh 19 switch cut    those alone, of: node switch killed cut silent
 #
 # The primary's postmaster is not its container's PID 1 (no exec), so the test can kill it as a
 # crash would. Everything is named lepis-gn-<pid>-* and removed after, by name.
@@ -21,7 +21,7 @@ stack="$(cd "$here/.." && pwd)"
 engine="${STACK_ENGINE:-docker}"
 major="${1:-19}"
 cases=("${@:2}")
-[ "${#cases[@]}" -gt 0 ] || cases=(node switch killed cut)
+[ "${#cases[@]}" -gt 0 ] || cases=(node switch killed cut silent)
 image="docker.io/library/postgres:$major"
 run="lepis-gn-$$"
 net="$run-net"
@@ -32,6 +32,7 @@ b="$run-b"
 . "$here/limits.sh"
 cleanup() {
 	within_off
+	[ -z "${watcher:-}" ] || kill "$watcher" 2>/dev/null || true
 	if [ -n "${LEPIS_GN_LOGS:-}" ]; then
 		for c in "$a" "$b"; do
 			echo "--- $c" >&2
@@ -108,8 +109,24 @@ for case in "${cases[@]}"; do
 	fi
 	name=guard_home
 	[ "$case" != node ] || name=guard_node
+	if [ "$case" = silent ]; then
+		# Its address, not its name: a name is gone from the network's DNS with it, and a lookup that fails
+		# at once is not what a server without a network looks like.
+		args="${args/LEPIS_GN_A=$a:/LEPIS_GN_A=$("$engine" inspect --format "{{(index .NetworkSettings.Networks \"$net\").IPAddress}}" "$a"):}"
+		(
+			while sleep 0.2; do
+				if "$engine" logs "$run-test" 2>&1 | grep -q "the primary's network goes now"; then
+					"$engine" network disconnect -f "$net" "$a"
+					exit
+				fi
+			done
+		) &
+		watcher=$!
+	fi
 	STACK_DEV_ARGS="--name $run-test $args" bash "$stack/scripts/dev.sh" \
 		cargo test -p snout-lepis --test "$name" -- --nocapture || failed+=("$case")
+	[ -z "${watcher:-}" ] || kill "$watcher" 2>/dev/null || true
+	watcher=
 done
 if [ "${#failed[@]}" -gt 0 ]; then
 	echo "FAILED on postgres:$major: ${failed[*]}" >&2

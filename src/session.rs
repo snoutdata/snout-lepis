@@ -18,6 +18,7 @@ use tokio_rustls::TlsAcceptor;
 use crate::backend::{self, BackendError, BoxStream};
 use crate::cancel;
 use crate::fence;
+use crate::left;
 use crate::router::Router;
 use crate::scram::{self, Binding, ClientCredential, ClientSecret, ServerExchange};
 use crate::server::{App, Shutdown};
@@ -264,19 +265,24 @@ async fn open(app: &Arc<App>, tcp: TcpStream) -> Result<Option<Opened>, WireErro
 	// The same session on the home node, as the same role.
 	let mut node = app.config.home();
 	let connect = async |node: &crate::config::NodeAddress| {
-		backend::connect(
-			node,
-			app.node_tls().as_ref(),
-			&params,
-			ClientCredential::Key(client_key.clone()),
-		)
-		.await
+		let tls = app.node_tls();
+		let credential = ClientCredential::Key(client_key.clone());
+		left::Watch::home(app)
+			.session(backend::connect(node, tls.as_ref(), &params, credential))
+			.await
 	};
 	let mut tried_at = std::time::Instant::now();
 	let mut connected = connect(&node).await;
 	// Fenced for a planned switch since the follower last asked: again, on the new primary.
 	for _ in 0..crate::follow::TRIES {
-		let Some(doubt) = crate::follow::doubt(&connected, tried_at.elapsed()) else {
+		let doubt = match &connected {
+			// Its home was replaced while it was tried, however long that took.
+			Err(BackendError::Unreachable(_)) if app.config.homes.is_other(&node) => {
+				Some(crate::follow::Doubt::Cut)
+			}
+			tried => crate::follow::doubt(tried, tried_at.elapsed()),
+		};
+		let Some(doubt) = doubt else {
 			break;
 		};
 		if !crate::follow::open_again(app, &node, doubt, waiting).await {
@@ -418,14 +424,33 @@ pub(crate) async fn relay(
 ) -> Result<(), WireError> {
 	let (mut client_r, mut client_w) = tokio::io::split(client);
 	let (mut node_r, mut node_w) = tokio::io::split(node);
+	let sent = std::sync::Mutex::new(left::Sent::default());
 	let up = async {
-		tokio::io::copy(&mut client_r, &mut node_w).await?;
-		node_w.shutdown().await?;
-		Ok::<(), WireError>(())
+		let mut buf = vec![0u8; 8 * 1024];
+		let done = async {
+			loop {
+				let n = client_r.read(&mut buf).await?;
+				if n == 0 {
+					break;
+				}
+				sent.lock().expect("what was sent").client_sent(&buf[..n]);
+				node_w.write_all(&buf[..n]).await?;
+				node_w.flush().await?;
+			}
+			node_w.shutdown().await?;
+			Ok::<(), WireError>(())
+		}
+		.await;
+		if done.as_ref().is_err_and(left::left) {
+			// The other direction says it: it knows whether a message is half sent.
+			tokio::task::yield_now().await;
+			std::future::pending::<()>().await;
+		}
+		done
 	};
 	tokio::select! {
 		r = up => r,
-		r = relay_from_node(&mut node_r, &mut client_w, Some(&server), &mut shutdown) => {
+		r = relay_from_node(&mut node_r, &mut client_w, Some((&server, &sent)), &mut shutdown) => {
 			let _ = client_w.shutdown().await;
 			r
 		}
@@ -441,7 +466,9 @@ const MAX_HELD_NOTICE: usize = 64 * 1024;
 /// would tell the client yes for a commit a failover could lose, so the client is sent FATAL 08007
 /// instead and the session ends. Everything before the notice reaches the client first. One that is
 /// the session's last (`wire::ends_the_session`) is passed on, and the session ends there too. One that
-/// refuses a write as read-only ends it with FATAL 57P01 when `server` is fenced (`fence.rs`).
+/// refuses a write as read-only ends it with FATAL 57P01 when `server` is fenced (`fence.rs`), and a
+/// server that is not the one any more and says nothing ends it with 08006, or 08007 for a commit the
+/// client had sent it (`left.rs`).
 ///
 /// When the router stops, the client is sent FATAL 57P01 (`wire::shutting_down_message`) and the
 /// session ends, at once if no frame is half relayed, or else as soon as the one in progress is
@@ -449,7 +476,7 @@ const MAX_HELD_NOTICE: usize = 64 * 1024;
 pub async fn relay_from_node<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 	node: &mut R,
 	client: &mut W,
-	server: Option<&fence::Server>,
+	server: Option<(&fence::Server, &std::sync::Mutex<left::Sent>)>,
 	shutdown: &mut Shutdown,
 ) -> Result<(), WireError> {
 	let mut buf = vec![0u8; 64 * 1024];
@@ -464,14 +491,33 @@ pub async fn relay_from_node<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 		let n = tokio::select! {
 			biased;
 			() = shutdown.wait(), if !stopping => None,
-			n = node.read(&mut buf) => Some(n?),
+			n = node.read(&mut buf) => Some(n),
 		};
-		let Some(mut n) = n else {
+		let Some(n) = n else {
 			if left == 0 && header_len == 0 {
 				return say_goodbye(client, &mut out).await;
 			}
 			stopping = true;
 			continue;
+		};
+		let mut n = match n.map_err(WireError::Io) {
+			Ok(n) => n,
+			Err(e) if left::left(&e) => {
+				let committing = server
+					.is_some_and(|(_, sent)| sent.lock().expect("what was sent").committing());
+				tracing::warn!(
+					committing,
+					"a session's server was replaced and does not answer; ending the session"
+				);
+				if left == 0 && header_len == 0 {
+					client
+						.write_all(&left::ended_message(committing).encode())
+						.await?;
+					client.flush().await?;
+				}
+				return Ok(());
+			}
+			Err(e) => return Err(e),
 		};
 		if n == 0 {
 			client.write_all(&out).await?;
@@ -496,6 +542,11 @@ pub async fn relay_from_node<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 					)));
 				}
 				left = len - 4;
+				if header[0] == b'Z'
+					&& let Some((_, sent)) = server
+				{
+					sent.lock().expect("what was sent").answered();
+				}
 				if matches!(header[0], b'N' | b'E') && left <= MAX_HELD_NOTICE {
 					let mut h = Vec::with_capacity(len + 1);
 					h.extend_from_slice(&header);
@@ -519,7 +570,7 @@ pub async fn relay_from_node<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 				let m = Message::new(h[0], h[5..].to_vec());
 				let unconfirmed = wire::unconfirmed_commit(&m);
 				let mut fenced = false;
-				if let Some(server) = server
+				if let Some((server, _)) = server
 					&& fence::refused_as_read_only(&m)
 				{
 					// The answers before it need not wait for the question.

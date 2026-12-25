@@ -683,6 +683,15 @@ pub(crate) mod fake {
 	/// A router with these homes, the first in use, as `watch` and the logins see it.
 	pub(crate) fn router(homes: &[&Home], max_age_ms: u64) -> Arc<App> {
 		let homes: Vec<&str> = homes.iter().map(|h| h.address.as_str()).collect();
+		router_with(&homes, max_age_ms)
+	}
+
+	/// The same, by the homes' addresses.
+	pub(crate) fn router_of(homes: &[&str]) -> Arc<App> {
+		router_with(homes, 10_000)
+	}
+
+	fn router_with(homes: &[&str], max_age_ms: u64) -> Arc<App> {
 		let config = [
 			("LEPIS_HOMES", homes.join(",")),
 			("LEPIS_HOME_SSLMODE", "disable".into()),

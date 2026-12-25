@@ -92,10 +92,18 @@ async fn open(
 			..
 		} => (client, version, params),
 	};
-	// A planned switch under way: the login waits for the new primary.
-	crate::follow::hold_fresh(app).await;
-	let node = app.config.home();
-	let mut stream = match backend::open(&node, app.node_tls().as_ref()).await {
+	let (node, opened) = loop {
+		// A planned switch under way: the login waits for the new primary.
+		crate::follow::hold_fresh(app).await;
+		let (node, tls) = (app.config.home(), app.node_tls());
+		let mut watch = crate::left::Watch::home(app);
+		let opened = watch.until_left(backend::open(&node, tls.as_ref())).await;
+		if opened.is_err() && app.config.homes.is_other(&node) {
+			continue;
+		}
+		break (node, opened.map(|s| watch.over(s)));
+	};
+	let mut stream = match opened {
 		Ok(s) => s,
 		Err(e) => {
 			tracing::warn!(%node, "pass-through: could not reach the home: {e}");

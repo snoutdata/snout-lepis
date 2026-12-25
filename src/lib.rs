@@ -20,6 +20,7 @@ pub mod gate;
 pub mod guard;
 pub mod hash;
 pub mod join;
+pub mod left;
 pub mod live;
 pub mod merge;
 pub mod notices;

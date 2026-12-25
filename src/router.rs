@@ -189,6 +189,8 @@ pub struct Router {
 	/// A BEGIN the client sent that no node has seen yet.
 	unbound_begin: Option<String>,
 	tx_status: u8,
+	/// A COMMIT was sent and is not answered.
+	committing: bool,
 	statements: HashMap<String, Prepared>,
 	generation: u64,
 	portals: HashMap<String, NodeId>,
@@ -322,6 +324,7 @@ impl Router {
 			pinned: None,
 			unbound_begin: None,
 			tx_status: b'I',
+			committing: false,
 			statements: HashMap::new(),
 			generation: 0,
 			portals: HashMap::new(),
@@ -388,7 +391,11 @@ impl Router {
 		if let Err(e) = &result
 			&& !self.client_gone
 		{
-			let fatal = self.end_with.take().unwrap_or_else(|| node_lost_message(e));
+			let committing = self.committing && !self.inflight.is_empty();
+			let fatal = (self.end_with.take()).unwrap_or_else(|| match crate::left::left(e) {
+				true => crate::left::ended_message(committing),
+				false => node_lost_message(e),
+			});
 			let _ = self.flush_client().await;
 			let client = self.client_r.get_mut();
 			let _ = client.write_all(&fatal.encode()).await;
@@ -845,6 +852,7 @@ impl Router {
 	fn after_ready(&mut self, node: NodeId, status: u8, rolled_back: bool) {
 		let failed = self.tx_status == b'E';
 		self.tx_status = status;
+		self.committing = false;
 		match status {
 			b'I' => {
 				// The transaction is over: its SETs stand if it committed, and the node that ran
@@ -2297,6 +2305,7 @@ impl Router {
 								self.tx_begin = Some(s.sql.clone());
 							}
 							Some(TxVerb::Other) if in_tx => self.tx_savepoint = true,
+							Some(TxVerb::Commit) => self.committing = true,
 							_ => {}
 						}
 					}
@@ -2659,14 +2668,16 @@ impl Router {
 			.cloned()
 			.collect();
 		params.push(("database".into(), n.dbname.clone()));
-		let b = backend::connect(
-			&address,
-			tls.as_ref(),
-			&params,
-			ClientCredential::Key(self.secret.clone()),
-		)
-		.await
-		.map_err(|e| WireError::Protocol(format!("{node}: {e}")))?;
+		let credential = ClientCredential::Key(self.secret.clone());
+		let b = crate::left::Watch::node(&self.app, &n)
+			.session(backend::connect(
+				&address,
+				tls.as_ref(),
+				&params,
+				credential,
+			))
+			.await
+			.map_err(|e| WireError::Protocol(format!("{node}: {e}")))?;
 		self.conns.insert(
 			node,
 			Conn {
@@ -7655,7 +7666,7 @@ fn command_tag(v: Option<TxVerb>) -> &'static str {
 	}
 }
 
-fn cstr(b: &[u8]) -> String {
+pub(crate) fn cstr(b: &[u8]) -> String {
 	let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
 	utf8(&b[..end])
 }
@@ -7691,7 +7702,7 @@ fn take_cstr(b: &[u8]) -> Result<(String, &[u8]), WireError> {
 }
 
 /// Parse: (statement name, SQL).
-fn parse_parse(body: &[u8]) -> Result<(String, String), WireError> {
+pub(crate) fn parse_parse(body: &[u8]) -> Result<(String, String), WireError> {
 	let (name, rest) = take_cstr(body)?;
 	let (sql, _) = take_cstr(rest)?;
 	Ok((name, sql))

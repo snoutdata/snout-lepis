@@ -328,14 +328,15 @@ async fn service_connect(
 
 /// Lepis's service login on the home node's cluster database (where `lepis.*` lives).
 pub async fn home_service(app: &App, purpose: &str) -> Result<Backend, BackendError> {
-	service_connect(
-		&app.config.home(),
-		app.node_tls().as_ref(),
-		&app.config.service,
-		&app.config.service.database,
-		purpose,
-	)
-	.await
+	crate::left::Watch::home(app)
+		.session(service_connect(
+			&app.config.home(),
+			app.node_tls().as_ref(),
+			&app.config.service,
+			&app.config.service.database,
+			purpose,
+		))
+		.await
 }
 
 /// Lepis's service login on one node of the catalog, in the node's database. The service role
@@ -344,14 +345,15 @@ pub async fn home_service(app: &App, purpose: &str) -> Result<Backend, BackendEr
 pub async fn node_service(app: &App, node: &Node, purpose: &str) -> Result<Backend, BackendError> {
 	let address = node_address(app, node).map_err(BackendError::Unsupported)?;
 	let tls = crate::tls::client_config(&address).map_err(BackendError::Unsupported)?;
-	service_connect(
-		&address,
-		tls.as_ref(),
-		&app.config.service,
-		&node.dbname,
-		purpose,
-	)
-	.await
+	crate::left::Watch::node(app, node)
+		.session(service_connect(
+			&address,
+			tls.as_ref(),
+			&app.config.service,
+			&node.dbname,
+			purpose,
+		))
+		.await
 }
 
 // ---------------------------------------------------------------------------------------------

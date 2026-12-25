@@ -1,12 +1,14 @@
 //! A project's primary and its standby, a guard beside each and a witness, and clients behind the
 //! routers that follow the pair (`LEPIS_HOMES`): the pass-through (`LEPIS_CATALOG=off`, a project
 //! without added servers) and the routed one (`route`, a cluster's copy). What the clients are told
-//! while the primary changes, in three ways (`LEPIS_GH_HOW`, a fresh pair each):
+//! while the primary changes, in four ways (`LEPIS_GH_HOW`, a fresh pair each):
 //!
 //!   switch    a planned switch, asked of the witness
 //!   killed    the primary's server and its guard die
 //!   cut       the primary loses its standby and the witness, and the clients still reach it: it
 //!             fences itself and goes on running
+//!   silent    the primary's server loses its network: nobody hears from it again, not even that its
+//!             connections are closed (the script takes it off when this test says `SILENT_WORD`)
 //!
 //! On each router: a session at rest with a temp table and one whose commit waits for the standby (the
 //! server can finish neither once it is fenced: dropping the temp table waits for a standby too), and
@@ -35,6 +37,12 @@ use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
 const OPERATOR: &str = "a-guard-home-operator";
 const PAIR_TOKEN: &str = "a-guard-home-pair-token-of-32-chars-or-more";
 const LEASE_MS: u64 = 4_000;
+/// The script cuts the primary's server off once it reads this.
+const SILENT_WORD: &str = "the primary's network goes now";
+/// How long after the new primary takes writes every session on a silent one has been answered or ended:
+/// the follower's next round (1 s, and 1 s for the server that does not answer), a second for last words
+/// (`left.rs`), and a login on the way.
+const SILENT_LIMIT: Duration = Duration::from_secs(5);
 /// Writers on each router.
 const WRITERS: usize = 8;
 /// The codes a driver connects again on, and `closed`: the connection ended without a word.
@@ -238,10 +246,13 @@ struct Written {
 	told: Mutex<BTreeMap<String, usize>>,
 	stop: AtomicBool,
 	next: AtomicI64,
+	/// Each writer's try under way, its login included, and every one that took over a second.
+	trying: Mutex<BTreeMap<usize, Instant>>,
+	long: Mutex<Vec<(Instant, Instant, String)>>,
 }
 
 /// Writes one row after another, connecting again when its session ends.
-async fn writer(router: String, w: Arc<Written>) {
+async fn writer(me: usize, router: String, w: Arc<Written>) {
 	let mut session: Option<Client> = None;
 	while !w.stop.load(Ordering::Relaxed) {
 		let done = async {
@@ -256,7 +267,16 @@ async fn writer(router: String, w: Arc<Written>) {
 			w.acked.lock().unwrap().push((n, Instant::now()));
 			Ok::<(), tokio_postgres::Error>(())
 		};
-		if let Err(e) = done.await {
+		let began = Instant::now();
+		w.trying.lock().unwrap().insert(me, began);
+		let done = done.await;
+		w.trying.lock().unwrap().remove(&me);
+		if began.elapsed() > Duration::from_secs(1) {
+			let said = done.as_ref().map_or_else(code, |()| "written".into());
+			let tried = (began, Instant::now(), said);
+			w.long.lock().unwrap().push(tried);
+		}
+		if let Err(e) = done {
 			*w.told.lock().unwrap().entry(code(&e)).or_default() += 1;
 			// As a driver does with these codes. With any other it would go on with the session.
 			if AGAIN.contains(&code(&e).as_str()) {
@@ -336,8 +356,8 @@ async fn the_clients_of_a_guarded_pair_hear_at_once_that_its_primary_changed() {
 			next: AtomicI64::new(1_000_000 * (i as i64 + 1)),
 			..Default::default()
 		});
-		for _ in 0..WRITERS {
-			tokio::spawn(writer(address.clone(), w.clone()));
+		for me in 0..WRITERS {
+			tokio::spawn(writer(me, address.clone(), w.clone()));
 		}
 		written.push(w);
 	}
@@ -384,6 +404,22 @@ async fn the_clients_of_a_guarded_pair_hear_at_once_that_its_primary_changed() {
 			let kill = format!("copy (select 1) to program 'kill -KILL {pid}'");
 			let _ = pa.batch_execute(&kill).await;
 		}
+		"silent" => {
+			// Its guard is on that server too.
+			guard_a.abort();
+			eprintln!("{SILENT_WORD}");
+			until(Duration::from_secs(30), "a cut off", || async {
+				let answer = tokio::time::timeout(Duration::from_millis(500), open(&a, "postgres"));
+				!matches!(answer.await, Ok(Ok(_)))
+			})
+			.await;
+			// More of them, whose logins meet the silence.
+			for ((_, address), w) in routers.iter().zip(&written) {
+				for me in WRITERS..2 * WRITERS {
+					tokio::spawn(writer(me, address.clone(), w.clone()));
+				}
+			}
+		}
 		"cut" => {
 			way.abort();
 			pb.batch_execute("alter system set primary_conninfo = ''")
@@ -398,9 +434,20 @@ async fn the_clients_of_a_guarded_pair_hear_at_once_that_its_primary_changed() {
 		other => panic!("LEPIS_GH_HOW={other}"),
 	}
 
+	// When b takes writes, seen while the clients still wait.
+	let b_writes = tokio::spawn(async move {
+		loop {
+			if one(&pb, "select pg_is_in_recovery()").await == "f" {
+				return (pb, Instant::now());
+			}
+			tokio::time::sleep(Duration::from_millis(50)).await;
+		}
+	});
+
 	// The fence, seen from its own server: it goes on running, and cannot finish the sessions it ended.
 	let mut fenced = None;
-	if how != "killed" {
+	let still_there = how == "switch" || how == "cut";
+	if still_there {
 		until(Duration::from_secs(30), "a fenced", || async {
 			ask(&a, "select current_setting('synchronous_standby_names')").await == "lepis_fenced"
 		})
@@ -420,11 +467,11 @@ async fn the_clients_of_a_guarded_pair_hear_at_once_that_its_primary_changed() {
 				"{how}, {name}: the session {kind} was told {code} {:?} after the change began",
 				at.saturating_duration_since(began)
 			);
-			told.push((*name, kind, code, since(at)));
+			told.push((*name, kind, code, since(at), at));
 		}
 	}
 	let stuck = match how.as_str() {
-		"killed" => 0,
+		"killed" | "silent" => 0,
 		_ => ask(
 			&a,
 			"select count(*)::text from pg_stat_activity where usename = 'gh_own' and wait_event = 'SyncRep'",
@@ -434,15 +481,16 @@ async fn the_clients_of_a_guarded_pair_hear_at_once_that_its_primary_changed() {
 		.unwrap(),
 	};
 	if how == "switch" {
-		pb.batch_execute("select pg_wal_replay_resume()")
+		(admin_of(&b)
 			.await
-			.expect("replay goes on");
+			.batch_execute("select pg_wal_replay_resume()"))
+		.await
+		.expect("replay goes on");
 	}
-	until(Duration::from_secs(60), "b the primary", || async {
-		one(&pb, "select pg_is_in_recovery()").await == "f"
-	})
-	.await;
-	let promoted = Instant::now();
+	let (pb, promoted) = tokio::time::timeout(Duration::from_secs(60), b_writes)
+		.await
+		.expect("b never took writes")
+		.unwrap();
 	for ((name, _), w) in routers.iter().zip(&written) {
 		until(
 			Duration::from_secs(30),
@@ -455,6 +503,13 @@ async fn the_clients_of_a_guarded_pair_hear_at_once_that_its_primary_changed() {
 			},
 		)
 		.await;
+		// Every try from before is judged by its end, below.
+		while how == "silent"
+			&& promoted.elapsed() < SILENT_LIMIT
+			&& (w.trying.lock().unwrap().values()).any(|began| *began < promoted)
+		{
+			tokio::time::sleep(Duration::from_millis(50)).await;
+		}
 		w.stop.store(true, Ordering::Relaxed);
 		let acked = w.acked.lock().unwrap().clone();
 		let gap = acked
@@ -494,7 +549,40 @@ async fn the_clients_of_a_guarded_pair_hear_at_once_that_its_primary_changed() {
 			);
 		}
 	}
-	for (name, kind, code, after) in told {
+	if how == "silent" {
+		for ((name, _), w) in routers.iter().zip(&written) {
+			let now = Instant::now();
+			let under_way = (w.trying.lock().unwrap().values())
+				.map(|began| (*began, now, "nothing yet".to_string()))
+				.collect::<Vec<_>>();
+			let long = w.long.lock().unwrap().clone();
+			for (from, to, said) in long.into_iter().chain(under_way) {
+				let after = to.saturating_duration_since(promoted);
+				eprintln!(
+					"{how}, {name}: a try begun {:?} after the cut was told {said} {after:?} after b took writes",
+					from.saturating_duration_since(began)
+				);
+				assert!(
+					from > promoted || after < SILENT_LIMIT,
+					"{how}, {name}: a writer waited {after:?} after b took writes, and was told {said}"
+				);
+			}
+		}
+	}
+	for (name, kind, code, after, at) in told {
+		if how == "silent" {
+			let right = match kind {
+				"waiting" => code == "08007",
+				_ => code == "08006",
+			};
+			assert!(right, "{how}, {name}: the session {kind} was told {code}");
+			let after = at.saturating_duration_since(promoted);
+			assert!(
+				after < SILENT_LIMIT,
+				"{how}, {name}: the session {kind} was told {after:?} after b took writes"
+			);
+			continue;
+		}
 		let right = match (how.as_str(), kind) {
 			("killed", _) => AGAIN.contains(&code.as_str()),
 			(_, "waiting") => code == "08007",
@@ -506,7 +594,7 @@ async fn the_clients_of_a_guarded_pair_hear_at_once_that_its_primary_changed() {
 			"{how}, {name}: the session {kind} was told only after {after:?}"
 		);
 	}
-	if how != "killed" {
+	if still_there {
 		assert!(
 			stuck > 0,
 			"no session was stuck on the fenced server: this showed nothing"

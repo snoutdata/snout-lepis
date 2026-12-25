@@ -2,7 +2,7 @@
 //! `LEPIS_PASSTHROUGH_PORT` is set, the home pass-through (`passthrough.rs`).
 
 use std::future::Future;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
@@ -32,7 +32,7 @@ pub struct App {
 	/// Each node's connections in transaction mode, and the line for them (`gate.rs`).
 	pub gates: crate::gate::Gates,
 	/// The current catalog snapshot; None when the cluster has no `lepis` schema (live.rs).
-	catalog: RwLock<Option<Arc<Catalog>>>,
+	catalog: watch::Sender<Option<Arc<Catalog>>>,
 	/// When the home node last answered, and whether the catalog may still be routed by.
 	pub freshness: live::Freshness,
 	/// Whether a copy of the home takes writes now; logins wait while none does (`follow.rs`).
@@ -100,7 +100,7 @@ impl App {
 			node_tls,
 			targets_text,
 			cancels: cancel::Registry::default(),
-			catalog: RwLock::new(None),
+			catalog: watch::channel(None).0,
 			freshness,
 			taking: crate::follow::Taking::default(),
 			fences: crate::fence::Fences::default(),
@@ -120,11 +120,16 @@ impl App {
 	/// The catalog a new statement is routed with. A session takes one snapshot per batch, so a
 	/// reload never changes the rules in the middle of one.
 	pub fn catalog(&self) -> Option<Arc<Catalog>> {
-		self.catalog.read().expect("catalog lock").clone()
+		self.catalog.borrow().clone()
 	}
 
 	pub fn set_catalog(&self, c: Option<Catalog>) {
-		*self.catalog.write().expect("catalog lock") = c.map(Arc::new);
+		self.catalog.send_replace(c.map(Arc::new));
+	}
+
+	/// The catalog, and when another one is loaded.
+	pub fn catalog_changes(&self) -> watch::Receiver<Option<Arc<Catalog>>> {
+		self.catalog.subscribe()
 	}
 
 	/// What a session watches to learn the router is stopping.
