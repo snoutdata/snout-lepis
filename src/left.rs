@@ -12,7 +12,9 @@
 
 use std::io;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -117,6 +119,10 @@ impl Watch {
 				self.0.await;
 				tokio::time::sleep(LAST_WORDS).await;
 			}),
+			told: Arc::new(Told {
+				yes: AtomicBool::new(true),
+				task: Mutex::new(Waker::noop().clone()),
+			}),
 			gone: false,
 		})
 	}
@@ -125,10 +131,44 @@ impl Watch {
 struct Session {
 	inner: BoxStream,
 	left: Pin<Box<dyn Future<Output = ()> + Send>>,
+	told: Arc<Told>,
 	gone: bool,
 }
 
+/// `Session::left` is asked once, and again only when it has something to say: asking takes a lock every
+/// session of the router shares, and a session waits several times for each statement.
+struct Told {
+	yes: AtomicBool,
+	/// Who waits for this session.
+	task: Mutex<Waker>,
+}
+
+impl Wake for Told {
+	fn wake(self: Arc<Self>) {
+		self.yes.store(true, Ordering::Release);
+		let task = self.task.lock().expect("who waits").clone();
+		task.wake();
+	}
+}
+
 impl Session {
+	fn is_left(&mut self, cx: &mut Context<'_>) -> bool {
+		// Who waits first, then the flag: a word in between is seen in the one or wakes the other.
+		self.told
+			.task
+			.lock()
+			.expect("who waits")
+			.clone_from(cx.waker());
+		if !self.told.yes.swap(false, Ordering::AcqRel) {
+			return false;
+		}
+		let waker = Waker::from(self.told.clone());
+		self.left
+			.as_mut()
+			.poll(&mut Context::from_waker(&waker))
+			.is_ready()
+	}
+
 	/// `did` of the connection itself; only when that has to wait is it asked whether its server is left.
 	fn unless_left<T>(
 		&mut self,
@@ -139,7 +179,7 @@ impl Session {
 			if let Poll::Ready(done) = did(Pin::new(&mut self.inner), cx) {
 				return Poll::Ready(done);
 			}
-			if self.left.as_mut().poll(cx).is_pending() {
+			if !self.is_left(cx) {
 				return Poll::Pending;
 			}
 			self.gone = true;
