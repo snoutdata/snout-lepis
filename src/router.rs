@@ -2116,6 +2116,11 @@ impl Router {
 				commit: v == TxVerb::Commit,
 			});
 		}
+		// Nothing to run in a transaction that failed (a Sync of its own, a statement closed): that is
+		// no error, and Lepis answers, for one of its nodes may not have failed.
+		if self.tx_status == b'E' && (batch.iter()).all(|m| matches!(m.tag, b'C' | b'S' | b'H')) {
+			return Ok(Plan::Local { tx_verbs });
+		}
 		// In a transaction across nodes that failed, everything but its end fails as Postgres
 		// fails it.
 		if self.tx_status == b'E' && (multi || !tx_verbs.contains(&TxVerb::Other)) {
@@ -2434,14 +2439,7 @@ impl Router {
 				}
 				b'C' => {
 					if m.body.first() == Some(&b'S') {
-						let name = cstr(&m.body[1..]);
-						self.forget_derived(&name);
-						self.statements.remove(&name);
-						for (id, c) in self.conns.iter_mut() {
-							if c.prepared.remove(&name).is_some() && *id != node {
-								c.closes_owed.push(name.clone());
-							}
-						}
+						self.close_statement(&cstr(&m.body[1..]), Some(node));
 					}
 					swallow.push_back(false);
 					out.push(m);
@@ -2544,6 +2542,18 @@ impl Router {
 			"the table's chunks moved while this transaction ran; retry the transaction",
 		)
 		.message()
+	}
+
+	/// The client closed a statement. `told`, if any, is sent the Close itself; every other node that
+	/// holds the statement owes one.
+	fn close_statement(&mut self, name: &str, told: Option<NodeId>) {
+		self.forget_derived(name);
+		self.statements.remove(name);
+		for (id, c) in self.conns.iter_mut() {
+			if c.prepared.remove(name).is_some() && Some(*id) != told {
+				c.closes_owed.push(name.to_string());
+			}
+		}
 	}
 
 	/// Closes, on every node that holds them, the per-chunk statements made from `stmt`.
@@ -2761,9 +2771,13 @@ impl Router {
 						&Body::new().cstr(command_tag(verb)).message(b'C').encode(),
 					);
 				}
-				b'C' => self
-					.out
-					.extend_from_slice(&Message::new(b'3', vec![]).encode()),
+				b'C' => {
+					if m.body.first() == Some(&b'S') {
+						self.close_statement(&cstr(&m.body[1..]), None);
+					}
+					self.out
+						.extend_from_slice(&Message::new(b'3', vec![]).encode());
+				}
 				b'S' => self
 					.out
 					.extend_from_slice(&Body::new().byte(status).message(b'Z').encode()),

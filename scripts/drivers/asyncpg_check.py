@@ -59,6 +59,23 @@ async def main():
     except ZeroDivisionError:
         pass
     check("rolled back", await c.fetchval("select v from public.t where id = 3"), "x")
+    # In a transaction that failed, a Close and a Sync with nothing to run: how asyncpg lets a prepared
+    # statement go. In a cluster the transaction is on both servers.
+    kept = await c.prepare("select id, v from public.t where id = $1")
+    try:
+        async with c.transaction():
+            for i in range(1, 9):
+                await c.execute("update public.t set v = 'lost' where id = $1", i)
+            check("a failure in a transaction", await refused(c.fetch("select 1 / $1::int", 0)), "22012")
+            # What asyncpg does with a statement nobody holds any more, here at a moment we choose.
+            del kept
+            check("a statement to close", len(c._stmts_to_close), 1)
+            check("it is closed", await refused(c._cleanup_stmts()), "no error")
+            check("still aborted", await refused(c.fetch("select 2")), "25P02")
+            raise ZeroDivisionError
+    except ZeroDivisionError:
+        pass
+    check("nothing of it stays", await first("select count(*) from public.t where v = 'lost'"), 0)
     await c.copy_records_to_table("t", schema_name="public", records=[(i, f"c{i}") for i in range(100, 3100)])
     check("copy binary in", await first("select count(*) from public.t where v like 'c%'"), 3000)
     await c.copy_to_table("t", schema_name="public", source=io.BytesIO(b"5000\ttext\n5001\ttoo\n"))
@@ -81,7 +98,7 @@ async def main():
         check("its rows there", await c.fetchval("select count(*) from mine"), 2)
     await c.close()
     print(f"{WHERE} asyncpg: {right} right, {wrong} wrong")
-    sys.exit(1 if wrong or right < 27 else 0)
+    sys.exit(1 if wrong or right < 32 else 0)
 
 
 asyncio.run(main())

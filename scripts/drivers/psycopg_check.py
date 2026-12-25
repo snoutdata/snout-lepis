@@ -65,6 +65,23 @@ for auto in (True, False):
                 p.sync()
                 check("what was synced before stays", c.execute("select v from public.t where id = 20").fetchone(), ("kept",))
         c.rollback()
+        # In a transaction that failed, a Sync with nothing before it: the pipeline's own end sends one.
+        said, last = "no error", "no error"
+        try:
+            with c.transaction(force_rollback=True):
+                with c.pipeline() as p:
+                    c.execute("update public.t set v = 'lost' where id = 20")
+                    try:
+                        c.execute("select 1 / 0").fetchone()
+                    except psycopg.Error as err:
+                        said = err.sqlstate
+                    p.sync()
+                    p.sync()
+        except psycopg.Error as err:
+            last = err.sqlstate
+        check(f"{how}: a failure in a transaction, then syncs", (said, last), ("22012", "no error"))
+        check(f"{how}: then a query", c.execute("select v from public.t where id = 20").fetchone(), ("kept",) if auto else None)
+        c.rollback()
         said = "no error"
         try:
             with c.pipeline():
@@ -92,4 +109,4 @@ for auto in (True, False):
         check(f"{how}: a copy given up", cur.execute("select count(*) from public.t where v = 'never'").fetchone(), (0,))
         c.commit()
 print(f"{WHERE} psycopg: {right} right, {wrong} wrong")
-sys.exit(1 if wrong or right < 29 else 0)
+sys.exit(1 if wrong or right < 34 else 0)

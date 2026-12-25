@@ -354,6 +354,9 @@ mod tests {
 				}
 				_ if failed => {}
 				b'Q' if text.contains("nothing") => {
+					if status == b'T' {
+						status = b'E';
+					}
 					say(error());
 					say(ready(status));
 				}
@@ -601,6 +604,43 @@ mod tests {
 		// A Flush with nothing before it asks for nothing.
 		say(&mut c, &[just(b'H'), wire::query("select 1")]).await;
 		assert_eq!(told(&mut c, b'Z').await, "DCZ");
+	}
+
+	/// The tags the client is sent until ReadyForQuery, with the transaction's state it gives.
+	async fn ready(c: &mut Reader) -> (String, char) {
+		let mut tags = String::new();
+		loop {
+			let m = tokio::time::timeout(Duration::from_secs(2), c.next()).await;
+			let m = m.expect("an answer").expect("the session stands");
+			tags.push(char::from(m.tag));
+			if m.tag == b'Z' {
+				return (tags, char::from(m.body[0]));
+			}
+		}
+	}
+
+	#[tokio::test]
+	async fn in_a_failed_transaction_only_what_runs_something_is_refused() {
+		let (mut c, _) = session();
+		say(&mut c, &[named("s", "select 1"), just(b'S')]).await;
+		assert_eq!(ready(&mut c).await, ("1Z".into(), 'I'));
+		say(&mut c, &[wire::query("begin")]).await;
+		assert_eq!(ready(&mut c).await, ("CZ".into(), 'T'));
+		say(&mut c, &[wire::query("select nothing")]).await;
+		assert_eq!(ready(&mut c).await, ("EZ".into(), 'E'));
+		// A Sync on its own, and a statement closed: neither is an error, in Postgres either.
+		say(&mut c, &[just(b'S')]).await;
+		assert_eq!(ready(&mut c).await, ("Z".into(), 'E'));
+		let close = Body::new().byte(b'S').cstr("s").message(b'C');
+		say(&mut c, &[close, just(b'S')]).await;
+		assert_eq!(ready(&mut c).await, ("3Z".into(), 'E'));
+		say(&mut c, &[wire::query("rollback")]).await;
+		assert_eq!(ready(&mut c).await, ("CZ".into(), 'I'));
+		say(&mut c, &[wire::query("select 1")]).await;
+		assert_eq!(ready(&mut c).await, ("DCZ".into(), 'I'));
+		// And it is closed: its name is free, on the node too.
+		say(&mut c, &[named("s", "select 2"), just(b'S')]).await;
+		assert_eq!(ready(&mut c).await, ("1Z".into(), 'I'));
 	}
 
 	#[tokio::test]

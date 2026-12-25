@@ -138,6 +138,31 @@ func main() {
 	p.Sync()
 	check("its sync", read(), "sync")
 	check("undid the pipeline", seen(), int64(3))
+	// In a transaction that failed, a Sync with nothing before it, and a statement closed.
+	send := func(sql string) string {
+		p.SendQueryParams(sql, nil, nil, nil, nil)
+		p.Sync()
+		said := "done"
+		res, err := p.GetResults()
+		if r, ok := res.(*pgconn.ResultReader); ok {
+			err = r.Read().Err
+		}
+		if err != nil {
+			said = "error " + code(err)
+		}
+		return said + ", " + read()
+	}
+	check("begin", send("begin"), "done, sync")
+	check("a failure in a transaction", send("select 1 / 0"), "error 22012, sync")
+	p.Sync()
+	check("a sync of its own", read(), "sync")
+	p.SendDeallocate("ins")
+	p.Sync()
+	_, err = p.GetResults()
+	check("a statement closed", []any{code(err), read()}, []any{"<nil>", "sync"})
+	check("still aborted", send("select 2"), "error 25P02, sync")
+	check("rollback", send("rollback"), "done, sync")
+	check("then a query", send("select 3"), "done, sync")
 	// Through a cluster a flushed pipeline is a transaction block, which VACUUM cannot run in.
 	p.SendQueryParams("vacuum public.t", nil, nil, nil, nil)
 	p.SendFlushRequest()
@@ -156,7 +181,7 @@ func main() {
 	p.Close()
 	check("after all", one("select count(*) from public.t where id = 9301"), int64(1))
 	fmt.Printf("%s pgx: %d right, %d wrong\n", where, right, wrong)
-	if wrong > 0 || right < 25 {
+	if wrong > 0 || right < 32 {
 		os.Exit(1)
 	}
 }
