@@ -7,6 +7,10 @@
 //! (`spec::ADDRESS_LABELS`) change, in one home transaction with the epoch, so every router reads
 //! the new address.
 //!
+//! A session still on the old address ends a second after its router has read the new one (`left.rs`), also
+//! when the server is the same one and well: 08007 for a commit under way, else 08006. The router cannot
+//! tell that server from one that is gone.
+//!
 //! What is checked first, at the plan and again when the step runs: the node is in the catalog and
 //! not removed, no other node is at that address, and the node answers there in the state its
 //! catalog row implies (a joining node is a standby, in recovery; an active or draining one is

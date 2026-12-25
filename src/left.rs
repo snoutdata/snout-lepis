@@ -182,7 +182,7 @@ pub fn ended_message(committing: bool) -> Message {
 	if committing {
 		return ErrorFields::fatal(
 			"08007",
-			"the database moved to another server while a commit was under way: it is not known whether it was committed",
+			"the database moved to another server while a commit was under way, so it is not known whether it was committed",
 		)
 		.with_hint("Connect again and check whether the transaction's changes are there before retrying it.")
 		.message();
@@ -191,7 +191,7 @@ pub fn ended_message(committing: bool) -> Message {
 		"08006",
 		"the database moved to another server, and the one this session was on does not answer",
 	)
-	.with_hint("Connect again and retry.")
+	.with_hint(format!("Connect again and retry. {}", router::SENT_ALONE))
 	.message()
 }
 

@@ -7608,11 +7608,14 @@ fn node_lost_message(e: &WireError) -> Message {
 		"08006",
 		format!("the cluster lost this session's connection to one of its nodes: {e}"),
 	)
-	.with_hint(
-		"Connect again and retry. A transaction open on this connection did not commit, unless its COMMIT had already been sent: that one may have committed.",
-	)
+	.with_hint(format!(
+		"Connect again and retry. A transaction open on this connection did not commit, unless its COMMIT had already been sent: that one may have committed. {SENT_ALONE}"
+	))
 	.message()
 }
+
+/// What a session that ended with a statement under way says of one sent without BEGIN.
+pub(crate) const SENT_ALONE: &str = "A statement sent outside a transaction may already have been carried out, so check before you send it again.";
 
 enum Plan {
 	Node {
