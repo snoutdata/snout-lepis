@@ -5944,6 +5944,11 @@ pub(crate) mod settings {
 	pub const FRESH: Duration = Duration::from_secs(2);
 	/// How old a reading may be before the next session to ask reads them again.
 	const READ_EVERY: Duration = Duration::from_secs(1);
+	/// How long a reading may take. A session waits for it before its statement is planned, and a home
+	/// cut off without a word would keep it for ever: a COMMIT that has to be refused then hangs. With
+	/// an earlier reading to go on by it is short; the first has none but the defaults.
+	const ANSWER: Duration = Duration::from_secs(1);
+	const FIRST_ANSWER: Duration = Duration::from_secs(8);
 
 	struct Entry {
 		settings: Arc<Settings>,
@@ -5978,6 +5983,7 @@ pub(crate) mod settings {
 	/// column has the defaults, and a home node that does not answer leaves the last reading.
 	pub async fn get(app: &Arc<App>) -> Arc<Settings> {
 		let key = format!("{}/{}", app.config.home(), app.config.service.database);
+		let mut limit = FIRST_ANSWER;
 		let conn = {
 			let mut c = cache().lock().expect("settings");
 			match c.get_mut(&key) {
@@ -5989,31 +5995,40 @@ pub(crate) mod settings {
 				{
 					return e.settings.clone();
 				}
+				// The home has not been heard from for the catalog's maximum age: not asked.
+				Some(e) if app.freshness.stale_at(Instant::now()).is_some() => {
+					return e.settings.clone();
+				}
 				Some(e) => {
 					e.reading = true;
+					limit = ANSWER;
 					e.conn.take()
 				}
 				None => None,
 			}
 		};
-		let mut conn = match conn {
-			Some(b) => Some(b),
-			None => crate::twopc::home_service(app, "settings").await.ok(),
-		};
-		let mut fresh = match conn.as_mut() {
-			Some(b) => read(b).await,
-			None => None,
-		};
-		if fresh.is_none() && conn.is_some() {
-			// The kept connection went away (or belonged to a runtime that ended): once more.
-			conn = crate::twopc::home_service(app, "settings").await.ok();
-			if let Some(b) = conn.as_mut() {
-				fresh = read(b).await;
+		let asked = async {
+			let mut conn = match conn {
+				Some(b) => Some(b),
+				None => crate::twopc::home_service(app, "settings").await.ok(),
+			};
+			let mut fresh = match conn.as_mut() {
+				Some(b) => read(b).await,
+				None => None,
+			};
+			if fresh.is_none() && conn.is_some() {
+				// The kept connection went away (or belonged to a runtime that ended): once more.
+				conn = crate::twopc::home_service(app, "settings").await.ok();
+				if let Some(b) = conn.as_mut() {
+					fresh = read(b).await;
+				}
 			}
-		}
-		if fresh.is_none() {
-			conn = None;
-		}
+			(fresh, conn)
+		};
+		let (fresh, conn) = tokio::time::timeout(limit, asked)
+			.await
+			.unwrap_or((None, None));
+		let conn = fresh.as_ref().and(conn);
 		// A home that does not answer changes nothing: a session-mode cluster stays one through a failover.
 		let mut c = cache().lock().expect("settings");
 		let settings = match fresh {
@@ -6030,6 +6045,57 @@ pub(crate) mod settings {
 			},
 		);
 		settings
+	}
+
+	#[cfg(test)]
+	mod tests {
+		use super::*;
+
+		#[tokio::test]
+		async fn a_home_that_says_nothing_leaves_the_last_reading_and_keeps_nobody() {
+			// It takes connections and never answers, as a link cut without a word looks.
+			let silent = tokio::net::TcpListener::bind("127.0.0.1:0")
+				.await
+				.expect("bind");
+			let config = crate::config::Config::from_map(&HashMap::from([
+				(
+					"LEPIS_HOME".to_string(),
+					silent.local_addr().expect("address").to_string(),
+				),
+				("LEPIS_HOME_SSLMODE".to_string(), "disable".to_string()),
+				("LEPIS_SERVICE_USER".to_string(), "lepis".to_string()),
+				("LEPIS_SERVICE_PASSWORD".to_string(), "x".to_string()),
+				("LEPIS_SERVICE_DATABASE".to_string(), "app".to_string()),
+			]))
+			.expect("config");
+			let app = App::new(config).expect("app");
+			let key = format!("{}/{}", app.config.home(), app.config.service.database);
+			let last = Settings::from_json(r#"{"pool_mode": "session"}"#);
+			let old = Instant::now() - READ_EVERY;
+			cache().lock().expect("settings").insert(
+				key.clone(),
+				Entry {
+					settings: Arc::new(last),
+					read_at: old,
+					reading: false,
+					conn: None,
+				},
+			);
+			// Never heard: not asked at all.
+			let from = Instant::now();
+			assert!(!get(&app).await.transaction_pool, "the last reading");
+			assert!(
+				from.elapsed() < Duration::from_millis(500),
+				"{:?}",
+				from.elapsed()
+			);
+			// Heard a moment ago, silent now.
+			app.freshness.heard(Instant::now());
+			let from = Instant::now();
+			assert!(!get(&app).await.transaction_pool, "the last reading");
+			let took = from.elapsed();
+			assert!(took >= ANSWER && took < ANSWER * 3, "{took:?}");
+		}
 	}
 }
 
