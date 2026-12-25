@@ -270,6 +270,10 @@ docker compose down -v       # removes this example's volumes too: the next `up`
   a column list) goes to the node that owns it; one that touches only global
   tables goes home; anything Lepis cannot place correctly is refused, never guessed at. A query
   Lepis's parser rejects is shown to the home node, whose syntax error is the answer.
+- **Pipelines.** A client may ask for answers before its Sync (a Flush: asyncpg prepares so,
+  psycopg's pipeline mode reads its rows so). What it runs up to that Sync is one transaction, as
+  in Postgres, on every node it reaches. One difference: a statement that cannot run in a
+  transaction block (`VACUUM`) is refused when a Flush, not a Sync, follows it.
 - **Authentication** is SCRAM-SHA-256 end to end, and Lepis never sees a password. It checks a
   client's SCRAM proof against the role's verifier (read from the home node), and the proof
   reveals the role's ClientKey, which is what logs the same role into each node. So every node
@@ -542,6 +546,7 @@ Everything runs in the stack's dev container; Docker is the only requirement.
 ```sh
 bash scripts/dev.sh cargo test -p snout-lepis       # unit tests and the hash fixture
 bash scripts/it.sh [18|17]                    # against real Postgres nodes, then psql checks
+bash scripts/it-drivers.sh [major] [image]    # asyncpg, psycopg, pgx, pgJDBC, node-postgres: one node, two, plain Postgres
 bash scripts/hash-check.sh [n] [major]        # the shard hash against Postgres, n values per type
 bash scripts/it-failover.sh [scenario...]     # the home's failover: guards, a witness, cut links
 bash bench/pgbench.sh [seconds] [clients]     # direct vs Lepis vs a session pooler

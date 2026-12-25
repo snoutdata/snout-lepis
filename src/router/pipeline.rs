@@ -1,0 +1,748 @@
+//! What a client sends before it was answered: a Flush, and a COPY's rows.
+//!
+//! **Flush** (`H`) asks for the answers so far without ending what Sync ends. asyncpg prepares every
+//! statement so, and psycopg's pipeline reads its rows so. A node is sent a Sync in its place, whose
+//! ReadyForQuery the client is not told: a node at a Sync is one the session can leave for another.
+//! Where the batch only parsed, described or closed statements, or the client has a transaction block
+//! open, a Sync ends nothing. Elsewhere it would commit what one Postgres still counts as one
+//! transaction, up to the client's own Sync; there Lepis opens a block of its own (`own_block`), which
+//! that Sync commits, on every node it reached, or rolls back if anything in it failed. After an error
+//! the client's messages up to its Sync are dropped, as Postgres drops them. Nothing behind a Flush is
+//! sent before its answer: it may be an error.
+//!
+//! **A COPY's rows** may come right after the COPY, before a node said it takes them (pgx does this).
+//! They wait in the queue, in their place, until it says so, or until it is clear that no COPY runs,
+//! when they are dropped, as Postgres does. Past `HELD_MAX` bytes waiting, the client is not read.
+
+use super::*;
+
+/// Bytes of COPY rows that wait for a node's go-ahead before the client is no longer read.
+pub(super) const HELD_MAX: usize = 1 << 20;
+
+/// A batch whose ReadyForQuery is not the client's.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Flushing {
+	/// It was answered with an error.
+	pub(super) failed: bool,
+	/// The client's own Sync (or simple Query) was in it: Lepis's own block ends with it.
+	ends: bool,
+}
+
+/// What `in_pipeline` makes of the batch whose turn it is.
+pub(super) enum Turned {
+	/// Plan it and send it.
+	Go(Vec<Message>),
+	/// Nothing is left to do for it.
+	Done,
+	/// Not before what is in flight has been answered.
+	Wait(Vec<Message>),
+}
+
+/// Takes the CommandComplete of a COMMIT or ROLLBACK off the end of `out`, and nothing else: a notice
+/// before it, or the error that came in its place, is for the client.
+fn drop_completion(out: &mut Vec<u8>) {
+	for tag in ["COMMIT", "ROLLBACK"] {
+		if out.ends_with(&Body::new().cstr(tag).message(b'C').encode()) {
+			out.truncate(out.len() - (tag.len() + 6));
+			return;
+		}
+	}
+}
+
+impl Router {
+	/// One message of the client's, into the batch it belongs to.
+	pub(super) fn enqueue(&mut self, m: Message) {
+		match m.tag {
+			b'Q' | b'F' | b'c' | b'f' => self.queued.push_back(vec![m]),
+			b'd' => {
+				self.held += m.body.len();
+				self.queued.push_back(vec![m]);
+			}
+			b'S' | b'H' => {
+				self.batch.push(m);
+				let b = std::mem::take(&mut self.batch);
+				self.queued.push_back(b);
+			}
+			_ => self.batch.push(m),
+		}
+	}
+
+	/// One message of a COPY that runs on `node`.
+	pub(super) async fn copy_to(&mut self, node: NodeId, m: Message) -> Result<(), WireError> {
+		if matches!(m.tag, b'c' | b'f') {
+			self.copy_in = None;
+		}
+		self.send(node, &[m]).await
+	}
+
+	/// One message of a COPY Lepis splits across nodes.
+	pub(super) async fn copy_across(&mut self, m: Message) -> Result<(), WireError> {
+		self.copy_message(m).await?;
+		self.answered_here().await
+	}
+
+	/// A COPY's rows to the COPY that takes them, and a Flush as the Sync that stands for it.
+	pub(super) async fn in_pipeline(
+		&mut self,
+		mut batch: Vec<Message>,
+	) -> Result<Turned, WireError> {
+		let copying = self.copy_split.is_some() || self.copy_in.is_some();
+		if let [m] = batch.as_slice()
+			&& (matches!(m.tag, b'd' | b'c' | b'f') || (copying && matches!(m.tag, b'H' | b'S')))
+		{
+			if !copying && !self.inflight.is_empty() {
+				// The COPY they are for may be among what is in flight.
+				return Ok(Turned::Wait(batch));
+			}
+			let m = batch.remove(0);
+			if m.tag == b'd' {
+				self.held -= m.body.len();
+			}
+			if self.copy_split.is_some() {
+				self.copy_across(m).await?;
+			} else if let Some(node) = self.copy_in {
+				self.copy_to(node, m).await?;
+			}
+			// With no COPY running they are ignored, as Postgres does.
+			return Ok(Turned::Done);
+		}
+		if self.flushing.is_some() {
+			// The flushed batch itself, waiting for its turn, or one behind it: if the flushed one
+			// fails, nothing behind it may run.
+			return Ok(if self.inflight.is_empty() {
+				Turned::Go(batch)
+			} else {
+				Turned::Wait(batch)
+			});
+		}
+		let flush = batch.last().is_some_and(|m| m.tag == b'H');
+		if !flush && !self.own_block {
+			return Ok(Turned::Go(batch));
+		}
+		if !self.inflight.is_empty() {
+			return Ok(Turned::Wait(batch));
+		}
+		if let [m] = batch.as_slice()
+			&& matches!(m.tag, b'H' | b'S')
+		{
+			if !flush {
+				self.end_own_block(true).await?;
+			}
+			return Ok(Turned::Done);
+		}
+		if flush {
+			batch.pop();
+			batch.push(Message::new(b'S', vec![]));
+		}
+		if self.opens_block(&batch) {
+			// From here on the block is the client's.
+			self.own_block = false;
+			if !flush {
+				return Ok(Turned::Go(batch));
+			}
+		} else if !self.in_tx() && batch.iter().any(|m| matches!(m.tag, b'B' | b'E')) {
+			self.own_block = true;
+			self.unbound_begin = Some("BEGIN".into());
+		}
+		// The answers before it leave now, so what `out` holds after it is its own.
+		self.flush_client().await?;
+		self.flushing = Some(Flushing {
+			failed: false,
+			ends: !flush,
+		});
+		Ok(Turned::Go(batch))
+	}
+
+	/// Whether a transaction block the client opens in this batch is open after it.
+	fn opens_block(&self, batch: &[Message]) -> bool {
+		let mut open = false;
+		for sql in self.batch_statements(batch).unwrap_or_default() {
+			if let Ok(stmts) = &*self.analyze(&sql) {
+				for s in stmts {
+					match s.tx {
+						Some(TxVerb::Begin) => open = true,
+						Some(TxVerb::Commit | TxVerb::Rollback) => open = false,
+						_ => {}
+					}
+				}
+			}
+		}
+		open
+	}
+
+	/// The end of Lepis's own block, at the client's Sync: committed on every node it reached, or
+	/// rolled back. The client is told what stopped the commit, if anything did, and is ready.
+	async fn end_own_block(&mut self, commit: bool) -> Result<(), WireError> {
+		self.own_block = false;
+		// Unless a COMMIT or ROLLBACK of the client's own ended it before.
+		if self.in_tx() {
+			// As `end_tx` answers an Execute of COMMIT, without the completion nobody asked for.
+			self.end_tx(commit, &[execute_message()]).await?;
+			drop_completion(&mut self.out);
+		}
+		self.local(&[], b'I')
+	}
+
+	/// The client's Sync after an error it was told at a Flush.
+	pub(super) async fn sync_after_error(&mut self) -> Result<(), WireError> {
+		if self.own_block {
+			self.end_own_block(false).await
+		} else {
+			self.local(&[], self.tx_status_now())
+		}
+	}
+
+	/// `flush_answered` for a batch Lepis answered itself, once it has: all of `out` is its answer.
+	pub(super) async fn answered_here(&mut self) -> Result<(), WireError> {
+		if self.copy_split.is_some() {
+			return Ok(());
+		}
+		let Some(mut f) = self.flushing.take() else {
+			return Ok(());
+		};
+		if let Some(at) = last_ready(&self.out) {
+			self.out.truncate(at);
+		}
+		let mut at = 0;
+		while let Some(h) = self.out.get(at..at + 5) {
+			f.failed |= h[0] == b'E';
+			at += 1 + u32::from_be_bytes([h[1], h[2], h[3], h[4]]) as usize;
+		}
+		self.flush_answered(f).await
+	}
+
+	/// A batch whose ReadyForQuery is not the client's has its answer. An error drops the client's
+	/// messages up to its own Sync, which is answered here: the node has had one.
+	pub(super) async fn flush_answered(&mut self, f: Flushing) -> Result<(), WireError> {
+		self.flush_due = true;
+		if f.ends {
+			return self.end_own_block(!f.failed).await;
+		}
+		if !f.failed {
+			return Ok(());
+		}
+		let mut rest: VecDeque<Message> = self.queued.drain(..).flatten().collect();
+		rest.extend(self.batch.drain(..));
+		self.held = 0;
+		match rest.iter().position(|m| m.tag == b'S') {
+			Some(at) => {
+				rest.drain(..=at);
+				self.sync_after_error().await?;
+			}
+			None => {
+				rest.clear();
+				self.skip_until_sync = true;
+			}
+		}
+		rest.into_iter().for_each(|m| self.enqueue(m));
+		Ok(())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use std::time::Duration;
+	use tokio::io::DuplexStream;
+
+	/// A routed session between a client and a node made of in-memory pipes. The node answers as
+	/// Postgres does, a statement naming `nothing` with an error, and says what it was sent.
+	fn session() -> (Reader, tokio::sync::mpsc::UnboundedReceiver<String>) {
+		use crate::catalog::NodeState;
+		use crate::config::{Config, SslMode};
+		let config: HashMap<String, String> = [
+			("LEPIS_HOME", "127.0.0.1:1"),
+			("LEPIS_HOME_SSLMODE", "disable"),
+			("LEPIS_SERVICE_USER", "postgres"),
+			("LEPIS_SERVICE_PASSWORD", "x"),
+			("LEPIS_SESSION_ROLES", "app"),
+		]
+		.into_iter()
+		.map(|(k, v)| (k.to_string(), v.to_string()))
+		.collect();
+		let app = App::new(Config::from_map(&config).unwrap()).unwrap();
+		let mut c = Catalog {
+			epoch: 1,
+			..Default::default()
+		};
+		c.nodes.insert(
+			NodeId(1),
+			Node {
+				id: NodeId(1),
+				name: "n1".into(),
+				host: "127.0.0.1".into(),
+				port: 1,
+				dbname: "app".into(),
+				sslmode: SslMode::Disable,
+				home: true,
+				state: NodeState::Active,
+				server_version_num: Some(190_000),
+				pod: None,
+			},
+		);
+		app.set_catalog(Some(c.clone()));
+		app.freshness.heard(std::time::Instant::now());
+		let (client, router_side) = tokio::io::duplex(1 << 16);
+		let (node_side, node) = tokio::io::duplex(1 << 16);
+		let home = Backend {
+			stream: Box::new(node_side),
+			pid: 7,
+			key: vec![0; 4],
+			minor: 0,
+			opening: Vec::new(),
+			ready: Body::new().byte(b'I').message(b'Z'),
+		};
+		let router = Router::new(
+			app,
+			Arc::new(c),
+			ClientSecret::from_password("x", b"salt", 4096),
+			vec![("user".into(), "app".into())],
+			Box::new(router_side),
+			home,
+			None,
+			NodeId(1),
+			1,
+			vec![0; 4],
+		);
+		tokio::spawn(router.run());
+		let (tell, told) = tokio::sync::mpsc::unbounded_channel();
+		tokio::spawn(postgres(node, tell));
+		(FrameReader::new(Box::new(client)), told)
+	}
+
+	async fn postgres(node: DuplexStream, tell: tokio::sync::mpsc::UnboundedSender<String>) {
+		let mut r = FrameReader::new(node);
+		let (mut out, mut status) = (Vec::new(), b'I');
+		let (mut failed, mut copying) = (false, false);
+		while let Ok(m) = r.next().await {
+			let text = String::from_utf8_lossy(&m.body).to_lowercase();
+			if !text.contains("current_schemas") {
+				let _ = tell.send(match m.tag {
+					b'Q' => text.trim_end_matches('\0').to_string(),
+					t => char::from(t).to_string(),
+				});
+			}
+			let mut say = |m: Message| put_message(&mut out, &m);
+			let error = || ErrorFields::error("42P01", "no such thing").message();
+			let ready = |s: u8| Body::new().byte(s).message(b'Z');
+			match m.tag {
+				b'd' => {}
+				b'f' if copying => {
+					copying = false;
+					say(error());
+					say(ready(status));
+				}
+				b'c' if copying => {
+					copying = false;
+					say(Body::new().cstr("COPY 2").message(b'C'));
+					say(ready(status));
+				}
+				b'S' if !copying => {
+					if std::mem::take(&mut failed) && status == b'T' {
+						status = b'E';
+					}
+					say(ready(status));
+				}
+				_ if failed => {}
+				b'Q' if text.contains("nothing") => {
+					say(error());
+					say(ready(status));
+				}
+				b'Q' if text.contains("copy") => {
+					copying = true;
+					// The go-ahead takes a moment: what the client sent meanwhile must wait.
+					tokio::time::sleep(Duration::from_millis(30)).await;
+					say(Body::new().byte(1).bytes(&[0, 1, 0, 1]).message(b'G'));
+				}
+				b'Q' => {
+					if text.contains("begin") {
+						status = b'T';
+					} else if text.contains("commit") || text.contains("rollback") {
+						status = b'I';
+					}
+					let verb = text.trim_end_matches('\0').to_uppercase();
+					if matches!(verb.as_str(), "BEGIN" | "COMMIT" | "ROLLBACK") {
+						say(Body::new().cstr(&verb).message(b'C'));
+					} else {
+						say(data_row(&[Some(b"public".to_vec())]));
+						say(Body::new().cstr("SELECT 1").message(b'C'));
+					}
+					say(ready(status));
+				}
+				b'P' if text.contains("nothing") => {
+					failed = true;
+					say(error());
+				}
+				b'P' => {
+					if text.contains("begin") {
+						status = b'T';
+					}
+					say(Message::new(b'1', vec![]));
+				}
+				b'B' => say(Message::new(b'2', vec![])),
+				b'D' => {
+					say(parameter_description(&[]));
+					say(Field::message(&[Field::text("x")], |_| 0));
+				}
+				b'E' => {
+					say(data_row(&[Some(b"1".to_vec())]));
+					say(Body::new().cstr("SELECT 1").message(b'C'));
+				}
+				_ => {}
+			}
+			// Postgres writes when its buffer fills, at a Flush, or when it waits for the client.
+			if (matches!(m.tag, b'H' | b'S' | b'Q') || matches!(m.tag, b'c' | b'f'))
+				&& r.get_mut()
+					.write_all(&std::mem::take(&mut out))
+					.await
+					.is_err()
+			{
+				return;
+			}
+		}
+	}
+
+	fn named(name: &str, sql: &str) -> Message {
+		parse_message_named(name, sql, &[])
+	}
+	fn describe(name: &str) -> Message {
+		Body::new().byte(b'S').cstr(name).message(b'D')
+	}
+	fn bind(name: &str) -> Message {
+		Message::new(b'B', rename_bind(&bind_message(&[], &[], &[]).body, name))
+	}
+	fn just(tag: u8) -> Message {
+		Message::new(tag, vec![])
+	}
+	async fn say(c: &mut Reader, msgs: &[Message]) {
+		let mut b = Vec::new();
+		msgs.iter().for_each(|m| put_message(&mut b, m));
+		c.get_mut().write_all(&b).await.unwrap();
+	}
+	/// The tags the client is sent until `last`, or until nothing comes for a while.
+	async fn told(c: &mut Reader, last: u8) -> String {
+		let mut tags = String::new();
+		while let Ok(m) = tokio::time::timeout(Duration::from_secs(2), c.next()).await {
+			let m = m.expect("the session stands");
+			let tag = m.tag;
+			if tag == b'E' {
+				eprintln!("{:?}", wire::parse_error_fields(&m.body));
+			}
+			tags.push(char::from(tag));
+			if tag == last {
+				return tags;
+			}
+		}
+		tags + " and nothing more"
+	}
+
+	#[tokio::test]
+	async fn a_statement_prepared_with_a_flush_is_answered_at_once() {
+		let (mut c, _) = session();
+		say(&mut c, &[named("s", "select 1"), describe("s"), just(b'H')]).await;
+		assert_eq!(told(&mut c, b'T').await, "1tT");
+		// No ReadyForQuery the client did not ask for comes first.
+		say(&mut c, &[bind("s"), execute_message(), just(b'S')]).await;
+		assert_eq!(told(&mut c, b'Z').await, "2DCZ");
+		// A Flush with nothing before it asks for nothing.
+		say(&mut c, &[just(b'H'), wire::query("select 1")]).await;
+		assert_eq!(told(&mut c, b'Z').await, "DCZ");
+	}
+
+	#[tokio::test]
+	async fn after_an_error_at_a_flush_the_rest_is_dropped_to_the_sync() {
+		let (mut c, _) = session();
+		say(
+			&mut c,
+			&[named("s", "select nothing"), describe("s"), just(b'H')],
+		)
+		.await;
+		assert_eq!(told(&mut c, b'E').await, "E");
+		say(&mut c, &[bind("s"), execute_message(), just(b'S')]).await;
+		assert_eq!(told(&mut c, b'Z').await, "Z");
+		// The same, all sent at once: what follows the failure never reaches the node.
+		say(
+			&mut c,
+			&[
+				named("s", "select nothing"),
+				just(b'H'),
+				named("t", "select 1"),
+				bind("t"),
+				execute_message(),
+				just(b'S'),
+				wire::query("select 1"),
+			],
+		)
+		.await;
+		assert_eq!(told(&mut c, b'Z').await, "EZ");
+		assert_eq!(told(&mut c, b'Z').await, "DCZ");
+	}
+
+	/// What the node was sent, without what the router asks for itself.
+	fn sent(r: &mut tokio::sync::mpsc::UnboundedReceiver<String>) -> Vec<String> {
+		std::iter::from_fn(|| r.try_recv().ok()).collect()
+	}
+
+	#[tokio::test]
+	async fn flushes_after_an_execute_are_one_transaction_to_the_sync() {
+		let (mut c, mut node) = session();
+		say(&mut c, &[named("s", "select 1"), just(b'S')]).await;
+		assert_eq!(told(&mut c, b'Z').await, "1Z");
+		sent(&mut node);
+		for _ in 0..3 {
+			say(&mut c, &[bind("s"), execute_message(), just(b'H')]).await;
+			assert_eq!(told(&mut c, b'C').await, "2DC");
+		}
+		assert!(
+			!sent(&mut node).iter().any(|m| m == "commit"),
+			"nothing is committed before the client's Sync"
+		);
+		say(&mut c, &[bind("s"), execute_message(), just(b'S')]).await;
+		assert_eq!(told(&mut c, b'Z').await, "2DCZ");
+		assert_eq!(sent(&mut node).last().unwrap(), "commit");
+		// With the Sync alone, and with a simple Query, which ends the same.
+		say(
+			&mut c,
+			&[bind("s"), execute_message(), just(b'H'), just(b'S')],
+		)
+		.await;
+		assert_eq!(told(&mut c, b'Z').await, "2DCZ");
+		assert_eq!(sent(&mut node).last().unwrap(), "commit");
+		say(
+			&mut c,
+			&[
+				bind("s"),
+				execute_message(),
+				just(b'H'),
+				wire::query("select 2"),
+			],
+		)
+		.await;
+		assert_eq!(told(&mut c, b'Z').await, "2DCDCZ");
+		assert_eq!(sent(&mut node).last().unwrap(), "commit");
+		// Outside a pipeline nothing of this is sent.
+		say(&mut c, &[bind("s"), execute_message(), just(b'S')]).await;
+		assert_eq!(told(&mut c, b'Z').await, "2DCZ");
+		assert_eq!(sent(&mut node), ["B", "E", "S"]);
+	}
+
+	#[tokio::test]
+	async fn a_failed_pipeline_rolls_back_what_came_before_it() {
+		let (mut c, mut node) = session();
+		say(
+			&mut c,
+			&[
+				named("s", "insert into t values (1)"),
+				bind("s"),
+				execute_message(),
+				just(b'H'),
+			],
+		)
+		.await;
+		assert_eq!(told(&mut c, b'C').await, "12DC");
+		say(
+			&mut c,
+			&[
+				named("", "select nothing"),
+				just(b'H'),
+				bind("s"),
+				execute_message(),
+				just(b'S'),
+				bind("s"),
+				execute_message(),
+				just(b'S'),
+			],
+		)
+		.await;
+		assert_eq!(told(&mut c, b'Z').await, "EZ");
+		assert_eq!(
+			told(&mut c, b'Z').await,
+			"2DCZ",
+			"the next pipeline is a new one"
+		);
+		let all = sent(&mut node);
+		assert!(
+			all.contains(&"rollback".to_string()) && !all.contains(&"commit".to_string()),
+			"{all:?}"
+		);
+		// Failed, with the Sync sent only after the error was read.
+		say(&mut c, &[bind("s"), execute_message(), just(b'H')]).await;
+		assert_eq!(told(&mut c, b'C').await, "2DC");
+		say(&mut c, &[named("", "select nothing"), just(b'H')]).await;
+		assert_eq!(told(&mut c, b'E').await, "E");
+		say(
+			&mut c,
+			&[bind("s"), execute_message(), just(b'H'), just(b'S')],
+		)
+		.await;
+		assert_eq!(told(&mut c, b'Z').await, "Z");
+		assert_eq!(sent(&mut node).last().unwrap(), "rollback");
+	}
+
+	#[tokio::test]
+	async fn in_the_clients_own_transaction_a_flush_commits_nothing() {
+		let (mut c, mut node) = session();
+		say(&mut c, &[wire::query("begin")]).await;
+		told(&mut c, b'Z').await;
+		say(
+			&mut c,
+			&[
+				named("s", "select 1"),
+				bind("s"),
+				execute_message(),
+				just(b'H'),
+			],
+		)
+		.await;
+		assert_eq!(told(&mut c, b'C').await, "12DC");
+		say(&mut c, &[bind("s"), execute_message(), just(b'S')]).await;
+		assert_eq!(told(&mut c, b'Z').await, "2DCZ");
+		say(&mut c, &[wire::query("commit")]).await;
+		told(&mut c, b'Z').await;
+		let all = sent(&mut node);
+		assert_eq!(all.iter().filter(|m| *m == "commit").count(), 1, "{all:?}");
+		// psycopg's way: the BEGIN is in the pipeline, and the block is the client's.
+		say(
+			&mut c,
+			&[
+				named("", "begin"),
+				bind(""),
+				execute_message(),
+				bind("s"),
+				execute_message(),
+				just(b'H'),
+			],
+		)
+		.await;
+		assert_eq!(told(&mut c, b'D').await.pop(), Some('D'));
+		assert_eq!(told(&mut c, b'C').await, "C");
+		sent(&mut node);
+		say(&mut c, &[bind("s"), execute_message(), just(b'S')]).await;
+		assert!(told(&mut c, b'Z').await.ends_with("2DCZ"));
+		assert!(!sent(&mut node).contains(&"commit".to_string()));
+	}
+
+	#[tokio::test]
+	async fn copy_rows_sent_before_the_go_ahead_reach_the_node_in_their_place() {
+		let (mut c, mut node) = session();
+		say(
+			&mut c,
+			&[
+				wire::query("select 1"),
+				wire::query("copy t from stdin (format binary)"),
+				Message::new(b'd', vec![1]),
+				Message::new(b'd', vec![2]),
+				just(b'c'),
+				wire::query("select 2"),
+			],
+		)
+		.await;
+		assert_eq!(told(&mut c, b'Z').await, "DCZ");
+		assert_eq!(told(&mut c, b'Z').await, "GCZ");
+		assert_eq!(told(&mut c, b'Z').await, "DCZ");
+		assert_eq!(
+			sent(&mut node),
+			[
+				"select 1",
+				"copy t from stdin (format binary)",
+				"d",
+				"d",
+				"c",
+				"select 2"
+			]
+		);
+	}
+
+	#[test]
+	fn only_the_completion_of_the_blocks_end_is_dropped() {
+		let notice = Body::new()
+			.byte(b'S')
+			.cstr("WARNING")
+			.byte(0)
+			.message(b'N')
+			.encode();
+		let error = Body::new()
+			.byte(b'S')
+			.cstr("ERROR")
+			.byte(0)
+			.message(b'E')
+			.encode();
+		for tag in ["COMMIT", "ROLLBACK"] {
+			let mut out = [notice.clone(), Body::new().cstr(tag).message(b'C').encode()].concat();
+			drop_completion(&mut out);
+			assert_eq!(out, notice);
+		}
+		let mut out = [notice, error].concat();
+		let all = out.clone();
+		drop_completion(&mut out);
+		assert_eq!(out, all);
+	}
+
+	#[tokio::test]
+	async fn a_copy_after_a_flush_is_in_the_same_transaction() {
+		let (mut c, mut node) = session();
+		say(
+			&mut c,
+			&[
+				named("s", "select 1"),
+				bind("s"),
+				execute_message(),
+				just(b'H'),
+			],
+		)
+		.await;
+		assert_eq!(told(&mut c, b'C').await, "12DC");
+		say(
+			&mut c,
+			&[
+				wire::query("copy t from stdin"),
+				Message::new(b'd', vec![1]),
+				just(b'c'),
+				wire::query("select 2"),
+			],
+		)
+		.await;
+		assert_eq!(told(&mut c, b'Z').await, "GCZ");
+		assert_eq!(told(&mut c, b'Z').await, "DCZ");
+		let all = sent(&mut node);
+		assert_eq!(
+			all[all.len() - 5..],
+			["copy t from stdin", "d", "c", "commit", "select 2"]
+		);
+	}
+
+	#[tokio::test]
+	async fn a_copy_fail_sent_early_ends_the_copy() {
+		let (mut c, mut node) = session();
+		say(
+			&mut c,
+			&[
+				wire::query("copy t from stdin"),
+				Message::new(b'd', vec![1]),
+				Body::new().cstr("no more").message(b'f'),
+			],
+		)
+		.await;
+		assert_eq!(told(&mut c, b'Z').await, "GEZ");
+		assert_eq!(sent(&mut node), ["copy t from stdin", "d", "f"]);
+	}
+
+	#[tokio::test]
+	async fn copy_rows_of_a_copy_that_failed_are_dropped() {
+		let (mut c, mut node) = session();
+		say(
+			&mut c,
+			&[
+				wire::query("copy nothing from stdin"),
+				Message::new(b'd', vec![0; 3 * HELD_MAX / 2]),
+				Message::new(b'd', vec![0; HELD_MAX]),
+				just(b'c'),
+				wire::query("select 1"),
+			],
+		)
+		.await;
+		assert_eq!(told(&mut c, b'Z').await, "EZ");
+		assert_eq!(told(&mut c, b'Z').await, "DCZ");
+		assert_eq!(sent(&mut node), ["copy nothing from stdin", "select 1"]);
+	}
+}

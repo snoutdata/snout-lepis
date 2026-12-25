@@ -54,6 +54,9 @@ use crate::twopc;
 use crate::wire::{self, Body, ErrorFields, Message, WireError};
 
 mod join_exec;
+mod pipeline;
+
+use pipeline::Turned;
 
 /// `"schema"."table"`.
 fn qualified_name(r: &crate::catalog::RelationName) -> String {
@@ -206,6 +209,13 @@ pub struct Router {
 	batch: Vec<Message>,
 	/// After an error the client is told about, discard until its Sync (protocol rule).
 	skip_until_sync: bool,
+	/// The batch on its way, when its ReadyForQuery is not the client's (pipeline.rs).
+	flushing: Option<pipeline::Flushing>,
+	/// The transaction block open is Lepis's own, made for a client that flushed before its Sync
+	/// (pipeline.rs).
+	own_block: bool,
+	/// Bytes of COPY rows waiting in `queued` for a node's go-ahead (pipeline.rs).
+	held: usize,
 	/// A COPY FROM STDIN is running on this node.
 	copy_in: Option<NodeId>,
 	/// A COPY Lepis is splitting across nodes.
@@ -326,6 +336,9 @@ impl Router {
 			queued: VecDeque::new(),
 			batch: Vec::new(),
 			skip_until_sync: false,
+			flushing: None,
+			own_block: false,
+			held: 0,
 			copy_in: None,
 			copy_split: None,
 			flush_due: false,
@@ -406,6 +419,8 @@ impl Router {
 				front.or(Some(self.home()))
 			};
 			let parked_until = self.parked_until;
+			// Rows no COPY has taken yet wait up to a limit: past it only the node is heard.
+			let room = self.held < pipeline::HELD_MAX;
 			let Router {
 				client_r,
 				conns,
@@ -419,7 +434,7 @@ impl Router {
 			// router's stop can end the session at this point without cutting one.
 			let event = match (node_reader, parked_until) {
 				(Some(r), _) => tokio::select! {
-					m = client_r.next() => Event::client(m),
+					m = client_r.next(), if room => Event::client(m),
 					m = r.next() => match m {
 						Ok(m) => Event::Node(listen_node.expect("set"), m),
 						Err(e) => Event::NodeLost(listen_node.expect("set"), e),
@@ -427,7 +442,7 @@ impl Router {
 					() = shutdown.wait() => Event::Shutdown,
 				},
 				(None, Some(until)) => tokio::select! {
-					m = client_r.next() => Event::client(m),
+					m = client_r.next(), if room => Event::client(m),
 					() = tokio::time::sleep_until(until) => Event::Idle,
 					() = shutdown.wait() => Event::Shutdown,
 				},
@@ -507,23 +522,21 @@ impl Router {
 	}
 
 	async fn on_client(&mut self, m: Message) -> Result<bool, WireError> {
-		if self.copy_split.is_some() && m.tag != b'X' {
-			self.copy_message(m).await?;
+		if self.queued.is_empty() && self.copy_split.is_some() && m.tag != b'X' {
+			self.copy_across(m).await?;
 			return Ok(true);
 		}
-		if let Some(node) = self.copy_in
+		if self.queued.is_empty()
+			&& let Some(node) = self.copy_in
 			&& matches!(m.tag, b'd' | b'c' | b'f' | b'H' | b'S')
 		{
-			if matches!(m.tag, b'c' | b'f') {
-				self.copy_in = None;
-			}
-			self.send(node, &[m]).await?;
+			self.copy_to(node, m).await?;
 			return Ok(true);
 		}
 		if self.skip_until_sync {
 			if m.tag == b'S' {
 				self.skip_until_sync = false;
-				self.local(&[], self.tx_status_now())?;
+				self.sync_after_error().await?;
 				return Ok(true);
 			}
 			if m.tag != b'X' {
@@ -543,17 +556,9 @@ impl Router {
 				self.publish();
 				return Ok(false);
 			}
-			b'Q' => {
-				self.queued.push_back(vec![m]);
+			b'Q' | b'S' | b'H' | b'P' | b'B' | b'D' | b'E' | b'C' | b'F' | b'd' | b'c' | b'f' => {
+				self.enqueue(m)
 			}
-			b'S' | b'H' => {
-				self.batch.push(m);
-				let b = std::mem::take(&mut self.batch);
-				self.queued.push_back(b);
-			}
-			b'P' | b'B' | b'D' | b'E' | b'C' => self.batch.push(m),
-			b'F' => self.queued.push_back(vec![m]),
-			b'd' | b'c' | b'f' => {} // COPY messages with no COPY running: ignored, as Postgres does
 			other => {
 				// The client's own fault: not reported to it as a node lost.
 				self.client_gone = true;
@@ -621,10 +626,17 @@ impl Router {
 				let status = m.body.first().copied().unwrap_or(b'I');
 				self.after_ready(done.node, status, done.rolls_back);
 				self.copy_in = None;
-				if forward {
+				if let Some(f) = self.flushing.take() {
+					self.flush_answered(f).await?;
+				} else if forward {
 					put_message(&mut self.out, &m);
 				}
 				return Ok(());
+			}
+			b'E' => {
+				if let Some(f) = self.flushing.as_mut() {
+					f.failed = true;
+				}
 			}
 			_ => {}
 		}
@@ -788,6 +800,7 @@ impl Router {
 			return false;
 		};
 		if !sessions.is_empty()
+			|| self.flushing.is_some()
 			|| !self.inflight.is_empty()
 			|| !self.queued.is_empty()
 			|| self.in_tx()
@@ -883,6 +896,14 @@ impl Router {
 				return Ok(());
 			}
 			let batch = self.queued.pop_front().expect("front exists");
+			let batch = match self.in_pipeline(batch).await? {
+				Turned::Go(b) => b,
+				Turned::Done => continue,
+				Turned::Wait(b) => {
+					self.queued.push_front(b);
+					return Ok(());
+				}
+			};
 			let plan = match self.plan(&batch).await {
 				Ok(p) => p,
 				Err(e) => {
@@ -899,7 +920,11 @@ impl Router {
 			} else {
 				(batch, None)
 			};
-			let (plan, retry_on) = self.on_replica(plan, &batch).await;
+			let (plan, retry_on) = if self.flushing.is_some() {
+				(plan, None)
+			} else {
+				self.on_replica(plan, &batch).await
+			};
 			let target = match &plan {
 				Plan::Node { node, .. } => Some(*node),
 				Plan::Local { .. }
@@ -957,6 +982,9 @@ impl Router {
 					self.forward(primary, batch, false).await?;
 				}
 				(Err(e), _, _) => return Err(e),
+			}
+			if self.inflight.is_empty() {
+				self.answered_here().await?;
 			}
 		}
 		Ok(())
