@@ -283,7 +283,8 @@ docker compose down -v       # removes this example's volumes too: the next `up`
   nodes sees each node at its own moment, not one snapshot of all of them, and each node is asked
   only for the rows it owns, so a range in the middle of a move is never counted twice. A router
   that has not heard from the home node for `LEPIS_CATALOG_MAX_AGE_MS` stops routing until it
-  has, so it never answers from a catalog a move has left behind.
+  has, so it never answers from a catalog a move has left behind. Of a home with a standby
+  (`LEPIS_HOMES`) only the primary counts: a copy that is fenced or in recovery is never heard from.
 
 ## Running it
 

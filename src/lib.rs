@@ -13,6 +13,7 @@ pub mod chunk;
 pub mod config;
 pub mod cron;
 pub mod ddl;
+pub mod fence;
 pub mod follow;
 pub mod frame;
 pub mod gate;

@@ -17,6 +17,7 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::backend::{self, BackendError, BoxStream};
 use crate::cancel;
+use crate::fence;
 use crate::router::Router;
 use crate::scram::{self, Binding, ClientCredential, ClientSecret, ServerExchange};
 use crate::server::{App, Shutdown};
@@ -51,6 +52,8 @@ struct Opened {
 	user: String,
 	client_key: ClientSecret,
 	backend: backend::Backend,
+	/// The home it is on.
+	home: crate::config::NodeAddress,
 	/// The home node's slot, for a client that will be pooled (`gate.rs`).
 	slot: Option<crate::gate::Slot>,
 	minor: u32,
@@ -308,6 +311,7 @@ async fn open(app: &Arc<App>, tcp: TcpStream) -> Result<Option<Opened>, WireErro
 		user,
 		client_key,
 		backend,
+		home: node,
 		slot,
 		minor,
 	}))
@@ -334,18 +338,18 @@ async fn serve(app: Arc<App>, tcp: TcpStream, limit: Duration) -> Result<(), Wir
 		user,
 		client_key,
 		backend,
+		home,
 		slot,
 		minor,
 	}) = opened
 	else {
 		return Ok(());
 	};
-	let node = &app.config.home();
 	let key_len = if minor >= 2 { 32 } else { 4 };
 	let (pid, key) = app.cancels.register(
 		key_len,
 		cancel::Target {
-			node: node.clone(),
+			node: home.clone(),
 			tls: app.node_tls(),
 			pid: backend.pid,
 			key: backend.key.clone(),
@@ -391,7 +395,10 @@ async fn serve(app: Arc<App>, tcp: TcpStream, limit: Duration) -> Result<(), Wir
 				.run()
 				.await
 			}
-			None => relay(client, backend.stream, shutdown).await,
+			None => {
+				let server = fence::Server::home(&app, home);
+				relay(client, backend.stream, server, shutdown).await
+			}
 		}
 	}
 	.await;
@@ -406,6 +413,7 @@ async fn serve(app: Arc<App>, tcp: TcpStream, limit: Duration) -> Result<(), Wir
 pub(crate) async fn relay(
 	client: BoxStream,
 	node: BoxStream,
+	server: fence::Server,
 	mut shutdown: Shutdown,
 ) -> Result<(), WireError> {
 	let (mut client_r, mut client_w) = tokio::io::split(client);
@@ -417,7 +425,7 @@ pub(crate) async fn relay(
 	};
 	tokio::select! {
 		r = up => r,
-		r = relay_from_node(&mut node_r, &mut client_w, &mut shutdown) => {
+		r = relay_from_node(&mut node_r, &mut client_w, Some(&server), &mut shutdown) => {
 			let _ = client_w.shutdown().await;
 			r
 		}
@@ -432,7 +440,8 @@ const MAX_HELD_NOTICE: usize = 64 * 1024;
 /// stopped waiting for its synchronous standby (`wire::unconfirmed_commit`), the `COMMIT` after it
 /// would tell the client yes for a commit a failover could lose, so the client is sent FATAL 08007
 /// instead and the session ends. Everything before the notice reaches the client first. One that is
-/// the session's last (`wire::ends_the_session`) is passed on, and the session ends there too.
+/// the session's last (`wire::ends_the_session`) is passed on, and the session ends there too. One that
+/// refuses a write as read-only ends it with FATAL 57P01 when `server` is fenced (`fence.rs`).
 ///
 /// When the router stops, the client is sent FATAL 57P01 (`wire::shutting_down_message`) and the
 /// session ends, at once if no frame is half relayed, or else as soon as the one in progress is
@@ -440,6 +449,7 @@ const MAX_HELD_NOTICE: usize = 64 * 1024;
 pub async fn relay_from_node<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 	node: &mut R,
 	client: &mut W,
+	server: Option<&fence::Server>,
 	shutdown: &mut Shutdown,
 ) -> Result<(), WireError> {
 	let mut buf = vec![0u8; 64 * 1024];
@@ -508,7 +518,20 @@ pub async fn relay_from_node<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 			{
 				let m = Message::new(h[0], h[5..].to_vec());
 				let unconfirmed = wire::unconfirmed_commit(&m);
-				if unconfirmed {
+				let mut fenced = false;
+				if let Some(server) = server
+					&& fence::refused_as_read_only(&m)
+				{
+					// The answers before it need not wait for the question.
+					client.write_all(&out).await?;
+					client.flush().await?;
+					out.clear();
+					fenced = server.fenced().await;
+				}
+				if fenced {
+					tracing::info!("a write met the fence of a planned switch; ending the session");
+					out.extend_from_slice(&fence::ended_message().encode());
+				} else if unconfirmed {
 					tracing::warn!(
 						"a commit's wait for its standby was cancelled; ending the session"
 					);
@@ -516,7 +539,7 @@ pub async fn relay_from_node<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 				} else {
 					out.extend_from_slice(&h);
 				}
-				if unconfirmed || wire::ends_the_session(&m) {
+				if fenced || unconfirmed || wire::ends_the_session(&m) {
 					client.write_all(&out).await?;
 					client.flush().await?;
 					return Ok(());
@@ -737,7 +760,7 @@ mod tests {
 	async fn relayed(bytes: &[u8], step: usize) -> Vec<u8> {
 		let mut node = Trickle(bytes.to_vec(), step);
 		let mut client = Vec::new();
-		relay_from_node(&mut node, &mut client, &mut Shutdown::never())
+		relay_from_node(&mut node, &mut client, None, &mut Shutdown::never())
 			.await
 			.unwrap();
 		client
@@ -759,7 +782,7 @@ mod tests {
 		let (mut client_r, mut client_w) = tokio::io::duplex(1 << 20);
 		let (stop, mut shutdown) = Shutdown::pulled_by_hand();
 		let relay = tokio::spawn(async move {
-			relay_from_node(&mut node_r, &mut client_w, &mut shutdown).await
+			relay_from_node(&mut node_r, &mut client_w, None, &mut shutdown).await
 		});
 		let first = Message::new(b'C', b"SELECT 1\0".to_vec()).encode();
 		let row = Message::new(b'D', vec![7; 1000]).encode();
@@ -795,7 +818,12 @@ mod tests {
 		let (client, mut client_end) = tokio::io::duplex(1 << 16);
 		let (node, mut node_end) = tokio::io::duplex(1 << 16);
 		let (stop, shutdown) = Shutdown::pulled_by_hand();
-		let relay = tokio::spawn(relay(Box::new(client), Box::new(node), shutdown));
+		let relay = {
+			let home = crate::live::fake::Home::new().await;
+			let app = crate::live::fake::router(&[&home], 10_000);
+			let server = fence::Server::home(&app, app.config.home());
+			tokio::spawn(relay(Box::new(client), Box::new(node), server, shutdown))
+		};
 		// Idle: a query answered whole, then nothing.
 		let answer = Message::new(b'Z', vec![b'I']).encode();
 		node_end.write_all(&answer).await.unwrap();
@@ -946,7 +974,7 @@ mod tests {
 			let mut client = Vec::new();
 			tokio::time::timeout(
 				Duration::from_secs(3),
-				relay_from_node(&mut node_r, &mut client, &mut Shutdown::never()),
+				relay_from_node(&mut node_r, &mut client, None, &mut Shutdown::never()),
 			)
 			.await
 			.expect("the relay waits for a node that is done")

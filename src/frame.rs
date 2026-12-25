@@ -21,6 +21,8 @@ pub struct FrameReader<R> {
 	/// The peer is a Postgres server, and it said its session is over (`of_server`).
 	server: bool,
 	over: bool,
+	/// It refused a statement as read-only since `forget_refusal` (`fence.rs`).
+	refused: bool,
 }
 
 impl<R: AsyncRead + Unpin> FrameReader<R> {
@@ -30,6 +32,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
 			buf: BytesMut::with_capacity(16 * 1024),
 			server: false,
 			over: false,
+			refused: false,
 		}
 	}
 
@@ -40,6 +43,15 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
 			server: true,
 			..FrameReader::new(inner)
 		}
+	}
+
+	/// Whether the server refused a statement as read-only and nobody has asked it why yet.
+	pub fn refused(&self) -> bool {
+		self.refused
+	}
+
+	pub fn forget_refusal(&mut self) {
+		self.refused = false;
 	}
 
 	/// The stream underneath, for writing.
@@ -90,6 +102,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
 			self.over = true;
 			self.buf.clear();
 		}
+		self.refused |= self.server && crate::fence::refused_as_read_only(&m);
 		Ok(Some(m))
 	}
 }

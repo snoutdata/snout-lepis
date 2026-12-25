@@ -248,10 +248,15 @@ mod tests {
 	/// A routed session between a client and a node made of in-memory pipes. The node answers as
 	/// Postgres does, a statement naming `nothing` with an error, and says what it was sent.
 	fn session() -> (Reader, tokio::sync::mpsc::UnboundedReceiver<String>) {
+		session_on("127.0.0.1:1")
+	}
+
+	/// The same, with the node's address for what the router asks it on a connection of its own.
+	fn session_on(address: &str) -> (Reader, tokio::sync::mpsc::UnboundedReceiver<String>) {
 		use crate::catalog::NodeState;
 		use crate::config::{Config, SslMode};
 		let config: HashMap<String, String> = [
-			("LEPIS_HOME", "127.0.0.1:1"),
+			("LEPIS_HOME", address),
 			("LEPIS_HOME_SSLMODE", "disable"),
 			("LEPIS_SERVICE_USER", "postgres"),
 			("LEPIS_SERVICE_PASSWORD", "x"),
@@ -271,7 +276,7 @@ mod tests {
 				id: NodeId(1),
 				name: "n1".into(),
 				host: "127.0.0.1".into(),
-				port: 1,
+				port: address.rsplit_once(':').unwrap().1.parse().unwrap(),
 				dbname: "app".into(),
 				sslmode: SslMode::Disable,
 				home: true,
@@ -313,7 +318,7 @@ mod tests {
 	async fn postgres(node: DuplexStream, tell: tokio::sync::mpsc::UnboundedSender<String>) {
 		let mut r = FrameReader::new(node);
 		let (mut out, mut status) = (Vec::new(), b'I');
-		let (mut failed, mut copying) = (false, false);
+		let (mut failed, mut copying, mut refuse) = (false, false, false);
 		while let Ok(m) = r.next().await {
 			let text = String::from_utf8_lossy(&m.body).to_lowercase();
 			if !text.contains("current_schemas") {
@@ -324,6 +329,10 @@ mod tests {
 			}
 			let mut say = |m: Message| put_message(&mut out, &m);
 			let error = || ErrorFields::error("42P01", "no such thing").message();
+			let read_only = || {
+				ErrorFields::error("25006", "cannot execute INSERT in a read-only transaction")
+					.message()
+			};
 			let ready = |s: u8| Body::new().byte(s).message(b'Z');
 			match m.tag {
 				b'd' => {}
@@ -346,6 +355,13 @@ mod tests {
 				_ if failed => {}
 				b'Q' if text.contains("nothing") => {
 					say(error());
+					say(ready(status));
+				}
+				b'Q' if text.contains("refused") => {
+					if status == b'T' {
+						status = b'E';
+					}
+					say(read_only());
 					say(ready(status));
 				}
 				// Ended by a fence, and stuck on its way out: its last word, and its connection stays
@@ -400,12 +416,17 @@ mod tests {
 					if text.contains("begin") {
 						status = b'T';
 					}
+					refuse = text.contains("refused");
 					say(Message::new(b'1', vec![]));
 				}
 				b'B' => say(Message::new(b'2', vec![])),
 				b'D' => {
 					say(parameter_description(&[]));
 					say(Field::message(&[Field::text("x")], |_| 0));
+				}
+				b'E' if refuse => {
+					failed = true;
+					say(read_only());
 				}
 				b'E' => {
 					say(data_row(&[Some(b"1".to_vec())]));
@@ -486,6 +507,86 @@ mod tests {
 				"{sql}: told {codes:?}, and the session is still open"
 			);
 			assert_eq!(codes.first().map(String::as_str), Some(code), "{sql}");
+		}
+	}
+
+	/// Every way to send a write: alone or in a transaction, simple, prepared, or up to a Flush.
+	fn writes() -> Vec<(&'static str, Vec<Message>)> {
+		let sql = "insert into refused values (1)";
+		let begin = || wire::query("begin");
+		let prepared = |end| vec![named("w", sql), bind("w"), execute_message(), just(end)];
+		vec![
+			("simple", vec![wire::query(sql)]),
+			("simple in a transaction", vec![begin(), wire::query(sql)]),
+			("prepared", prepared(b'S')),
+			(
+				"prepared in a transaction",
+				[vec![begin()], prepared(b'S')].concat(),
+			),
+			("prepared, with a Flush", prepared(b'H')),
+		]
+	}
+
+	#[tokio::test]
+	async fn a_write_refused_by_a_fenced_node_ends_the_session_as_the_fence_does() {
+		let home = crate::live::fake::Home::new().await;
+		home.fence();
+		for (way, sent) in writes() {
+			let (mut c, _) = session_on(&home.address);
+			say(&mut c, &sent).await;
+			let mut errors = Vec::new();
+			let closed = tokio::time::timeout(Duration::from_secs(3), async {
+				while let Ok(m) = c.next().await {
+					if m.tag == b'E' {
+						errors.push(wire::parse_error_fields(&m.body));
+					} else {
+						assert!(errors.is_empty(), "{way}: '{}' after it", char::from(m.tag));
+					}
+				}
+			})
+			.await;
+			let ended = wire::parse_error_fields(&crate::fence::ended_message().body);
+			assert_eq!(errors, [ended], "{way}");
+			assert!(closed.is_ok(), "{way}: the session is still open");
+		}
+	}
+
+	#[tokio::test]
+	async fn a_write_refused_by_a_read_only_project_is_told_so_and_the_session_goes_on() {
+		let home = crate::live::fake::Home::new().await;
+		home.read_only();
+		for (way, sent) in writes() {
+			let (mut c, mut node) = session_on(&home.address);
+			say(&mut c, &sent).await;
+			let mut errors = Vec::new();
+			let mut readies = sent.iter().filter(|m| matches!(m.tag, b'Q' | b'S')).count();
+			while readies > 0 || errors.is_empty() {
+				let next = tokio::time::timeout(Duration::from_secs(3), c.next()).await;
+				let m = next.expect("an answer").expect("the session stands");
+				match m.tag {
+					b'E' => errors.push(wire::parse_error_fields(&m.body)),
+					b'Z' => readies -= 1,
+					_ => {}
+				}
+			}
+			assert_eq!(errors.len(), 1, "{way}");
+			assert!(
+				errors[0].contains(&(b'C', "25006".into())),
+				"{way}: {errors:?}"
+			);
+			let mut next = vec![wire::query("rollback"), wire::query("select 1")];
+			let mut want = "CZD".to_string();
+			if sent.last().is_some_and(|m| m.tag == b'H') {
+				next.insert(0, just(b'S'));
+				want.insert(0, 'Z');
+			}
+			say(&mut c, &next).await;
+			let got = told(&mut c, b'D').await;
+			let mut at_node = Vec::new();
+			while let Ok(m) = node.try_recv() {
+				at_node.push(m);
+			}
+			assert_eq!(got, want, "{way}: the node was sent {at_node:?}");
 		}
 	}
 

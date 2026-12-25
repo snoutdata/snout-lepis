@@ -29,6 +29,7 @@ use std::sync::Arc;
 use tokio::net::TcpStream;
 
 use crate::backend::{self, BoxStream};
+use crate::config::NodeAddress;
 use crate::server::App;
 use crate::session::{self, AUTHENTICATION_TIMEOUT, Preamble};
 use crate::wire::{self, ErrorFields, WireError};
@@ -55,10 +56,11 @@ pub async fn run(app: Arc<App>, tcp: TcpStream) {
 			return;
 		}
 	};
-	let Some((client, node)) = opened else {
+	let Some((client, node, home)) = opened else {
 		return;
 	};
-	if let Err(e) = session::relay(client, node, shutdown).await {
+	let server = crate::fence::Server::home(&app, home);
+	if let Err(e) = session::relay(client, node, server, shutdown).await {
 		quiet_or_warn(&peer, &e);
 	}
 }
@@ -73,7 +75,10 @@ fn quiet_or_warn(peer: &Option<std::net::SocketAddr>, e: &WireError) {
 
 /// The preamble, then the startup packet sent on to the home. The client's stream and the home's,
 /// ready to relay; None when the connection ended there (a cancel, a refusal).
-async fn open(app: &App, tcp: TcpStream) -> Result<Option<(BoxStream, BoxStream)>, WireError> {
+async fn open(
+	app: &App,
+	tcp: TcpStream,
+) -> Result<Option<(BoxStream, BoxStream, NodeAddress)>, WireError> {
 	let (mut client, version, params) = match session::preamble(app, tcp).await? {
 		Preamble::Closed => return Ok(None),
 		Preamble::Cancel { pid, key } => {
@@ -106,7 +111,7 @@ async fn open(app: &App, tcp: TcpStream) -> Result<Option<(BoxStream, BoxStream)
 	// The packet as the client sent it: `wire::parse_startup` takes nothing after the last
 	// parameter, so encoding what it read gives back the same bytes.
 	wire::write_all(&mut stream, &wire::startup_message(version, &params)).await?;
-	Ok(Some((client, stream)))
+	Ok(Some((client, stream, node)))
 }
 
 /// Forwards a cancel request to the current home as it is. Like Postgres, nothing is answered.

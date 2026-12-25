@@ -406,6 +406,12 @@ impl Router {
 			if self.inflight.is_empty() || self.flush_due || self.out.len() >= FLUSH_AT {
 				self.flush_client().await?;
 				self.flush_due = false;
+				if self.inflight.is_empty() {
+					// Refused and never passed on (a read a replica gave back).
+					for c in self.conns.values_mut() {
+						c.reader.forget_refusal();
+					}
+				}
 			}
 			if self.can_release() {
 				self.release().await?;
@@ -874,13 +880,47 @@ impl Router {
 		}
 	}
 
+	/// Sends the client what is waiting for it: every answer passes here, whichever way its statement
+	/// ran. A write refused by a server that is fenced (`fence.rs`) ends the session instead.
 	async fn flush_client(&mut self) -> Result<(), WireError> {
+		if let Some(at) = self.met_a_fence().await {
+			tracing::info!("a write met the fence of a planned switch; ending the session");
+			self.out.truncate(at);
+			self.end_with = Some(crate::fence::ended_message());
+			return Err(WireError::Protocol("the server is fenced".into()));
+		}
 		if !self.out.is_empty() {
 			self.client_r.get_mut().write_all(&self.out).await?;
 			self.client_r.get_mut().flush().await?;
 			self.out.clear();
 		}
 		Ok(())
+	}
+
+	/// Where in `out` a refused write starts, when the server that refused it is fenced.
+	async fn met_a_fence(&mut self) -> Option<usize> {
+		let refused: Vec<NodeId> = (self.conns.iter())
+			.filter(|(n, c)| c.reader.refused() && replica::primary_of(**n).is_none())
+			.map(|(n, _)| *n)
+			.collect();
+		if refused.is_empty() {
+			return None;
+		}
+		// None: held back, or not here yet.
+		let at = crate::fence::refusal_in(&self.out)?;
+		for n in refused {
+			self.conns.get_mut(&n)?.reader.forget_refusal();
+			let node = self.node_of(n)?;
+			let server = crate::fence::Server {
+				app: self.app.clone(),
+				address: self.app.config.address_of(&node).ok()?,
+				database: node.dbname,
+			};
+			if server.fenced().await {
+				return Some(at);
+			}
+		}
+		None
 	}
 
 	// -----------------------------------------------------------------------------------------

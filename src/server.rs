@@ -37,6 +37,8 @@ pub struct App {
 	pub freshness: live::Freshness,
 	/// Whether a copy of the home takes writes now; logins wait while none does (`follow.rs`).
 	pub taking: crate::follow::Taking,
+	/// Whether a server that refused a write as read-only is fenced (`fence.rs`).
+	pub fences: crate::fence::Fences,
 	/// A schema change went through this router: the data API is to be told soon (`notices.rs`).
 	pub schema_changed: tokio::sync::Notify,
 	/// Set once when the router is told to stop (`drain`); every session watches it.
@@ -101,6 +103,7 @@ impl App {
 			catalog: RwLock::new(None),
 			freshness,
 			taking: crate::follow::Taking::default(),
+			fences: crate::fence::Fences::default(),
 			schema_changed: tokio::sync::Notify::new(),
 			stopping: watch::channel(false).0,
 		}))

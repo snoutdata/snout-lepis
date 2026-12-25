@@ -230,29 +230,23 @@ async fn the_router_uses_the_copy_that_takes_writes_and_follows_when_it_moves() 
 	// very moment of the fence, and each write is made: the ones that met it waited.
 	let writer = tokio::spawn(async move {
 		let (mut longest, started) = (Duration::ZERO, std::time::Instant::now());
-		let mut met = 0;
 		let mut writes = Vec::new();
 		while started.elapsed() < Duration::from_secs(7) {
 			writes.push(tokio::spawn(async move {
 				let at = std::time::Instant::now();
-				let mut refused = 0;
-				while let Err(e) = write_once(router).await {
-					assert!(
-						e.contains("E25006") && refused < 3,
-						"a write during a planned switch: {e}"
-					);
-					refused += 1;
+				// Not one is refused, not even in the milliseconds between the fence's read-only and its
+				// end of the sessions: that session is ended too, and opened again (`fence.rs`).
+				if let Err(e) = write_once(router).await {
+					panic!("a write during a planned switch: {e}");
 				}
-				(at.elapsed(), refused)
+				at.elapsed()
 			}));
 			tokio::time::sleep(Duration::from_millis(100)).await;
 		}
 		for w in writes {
-			let (took, refused) = w.await.expect("the writer");
-			longest = longest.max(took);
-			met += refused;
+			longest = longest.max(w.await.expect("the writer"));
 		}
-		(longest, met)
+		longest
 	});
 	tokio::time::sleep(Duration::from_secs(1)).await;
 	read_only(&b, true).await;
@@ -265,7 +259,7 @@ async fn the_router_uses_the_copy_that_takes_writes_and_follows_when_it_moves() 
 	let watchers = (catalog_watchers(&b).await, catalog_watchers(&a).await);
 	// Before anything is judged: a fence left on holds what waits for it.
 	read_only(&b, false).await;
-	let (longest, met) = wrote
+	let longest = wrote
 		.expect("the writers are still waiting")
 		.expect("the writers");
 	let back = back.expect("no session through the router");
@@ -274,8 +268,6 @@ async fn the_router_uses_the_copy_that_takes_writes_and_follows_when_it_moves() 
 		(0, 1),
 		"catalog connections on the old home and the new"
 	);
-	// Only one whose session had begun and was not ended yet, in the milliseconds of the fence itself.
-	assert!(met <= 1, "{met} writes refused");
 	assert!(
 		longest > Duration::from_secs(3),
 		"nobody waited: {longest:?}"

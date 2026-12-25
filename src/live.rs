@@ -608,6 +608,8 @@ pub(crate) mod fake {
 		read_only: AtomicBool,
 		rows: AtomicUsize,
 		watchers: AtomicUsize,
+		asked: AtomicUsize,
+		slow_ms: AtomicUsize,
 		verifier: Mutex<String>,
 	}
 
@@ -649,6 +651,15 @@ pub(crate) mod fake {
 		/// The primary, read-only for a reason of its own.
 		pub fn read_only(&self) {
 			self.state.read_only.store(true, Ordering::Relaxed);
+		}
+		/// Answers whether it is fenced only after this long.
+		pub fn slow(&self, by: Duration) {
+			let ms = by.as_millis() as usize;
+			self.state.slow_ms.store(ms, Ordering::Relaxed);
+		}
+		/// How often it was asked whether it is fenced (`fence.rs`).
+		pub fn asked(&self) -> usize {
+			self.state.asked.load(Ordering::Relaxed)
 		}
 		/// How often a router wrote its row here.
 		pub fn rows(&self) -> usize {
@@ -756,6 +767,11 @@ pub(crate) mod fake {
 						})
 					} else if sql.contains("pg_is_in_recovery") {
 						Some(row(&[aside, on(yes(&s.read_only))]))
+					} else if sql.contains("lepis_fenced") {
+						s.asked.fetch_add(1, Ordering::Relaxed);
+						let ms = s.slow_ms.load(Ordering::Relaxed) as u64;
+						tokio::time::sleep(Duration::from_millis(ms)).await;
+						Some(row(&[tf(yes(&s.fenced))]))
 					} else {
 						None
 					}
