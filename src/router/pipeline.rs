@@ -348,6 +348,29 @@ mod tests {
 					say(error());
 					say(ready(status));
 				}
+				// Ended by a fence, and stuck on its way out: its last word, and its connection stays
+				// open (dropping a temp table waits for a standby that never comes).
+				b'Q' if text.contains("fenced") => {
+					let last = if text.contains("commit") {
+						Body::new()
+							.byte(b'S')
+							.cstr("WARNING")
+							.byte(b'C')
+							.cstr("57P01")
+							.byte(b'M')
+							.cstr("canceling the wait for synchronous replication and terminating connection due to administrator command")
+							.byte(0)
+							.message(b'N')
+					} else {
+						ErrorFields::fatal(
+							"57P01",
+							"terminating connection due to administrator command",
+						)
+						.message()
+					};
+					r.get_mut().write_all(&last.encode()).await.unwrap();
+					std::future::pending::<()>().await;
+				}
 				b'Q' if text.contains("copy") => {
 					copying = true;
 					// The go-ahead takes a moment: what the client sent meanwhile must wait.
@@ -434,6 +457,36 @@ mod tests {
 			}
 		}
 		tags + " and nothing more"
+	}
+
+	#[tokio::test]
+	async fn a_session_its_node_ended_is_closed_though_the_nodes_connection_stays_open() {
+		// As when the node closes the connection; a commit that was waiting for its standby is in doubt.
+		for (sql, code) in [
+			("select 'fenced'", "08006"),
+			("select 'fenced in a commit'", "08007"),
+		] {
+			let (mut c, _) = session();
+			say(&mut c, &[wire::query(sql)]).await;
+			let mut codes = Vec::new();
+			let closed = tokio::time::timeout(Duration::from_secs(3), async {
+				while let Ok(m) = c.next().await {
+					assert_eq!(m.tag, b'E', "{sql}: '{}'", char::from(m.tag));
+					codes.extend(
+						wire::parse_error_fields(&m.body)
+							.into_iter()
+							.filter(|(k, _)| *k == b'C')
+							.map(|(_, v)| v),
+					);
+				}
+			})
+			.await;
+			assert!(
+				closed.is_ok(),
+				"{sql}: told {codes:?}, and the session is still open"
+			);
+			assert_eq!(codes.first().map(String::as_str), Some(code), "{sql}");
+		}
 	}
 
 	#[tokio::test]

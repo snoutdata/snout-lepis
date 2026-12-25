@@ -8,7 +8,7 @@
 use bytes::{Buf, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-use crate::wire::{Message, WireError};
+use crate::wire::{self, Message, WireError};
 
 /// Postgres's own ceiling for one message.
 pub const MAX_MESSAGE_LEN: usize = 1 << 30;
@@ -18,6 +18,9 @@ const RESERVE_STEP: usize = 1 << 20;
 pub struct FrameReader<R> {
 	inner: R,
 	buf: BytesMut,
+	/// The peer is a Postgres server, and it said its session is over (`of_server`).
+	server: bool,
+	over: bool,
 }
 
 impl<R: AsyncRead + Unpin> FrameReader<R> {
@@ -25,6 +28,17 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
 		FrameReader {
 			inner,
 			buf: BytesMut::with_capacity(16 * 1024),
+			server: false,
+			over: false,
+		}
+	}
+
+	/// A reader of a server's messages: after the session's last one (`wire::ends_the_session`) it
+	/// reads as closed, whether or not the server closes the connection.
+	pub fn of_server(inner: R) -> Self {
+		FrameReader {
+			server: true,
+			..FrameReader::new(inner)
 		}
 	}
 
@@ -39,8 +53,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
 			if let Some(m) = self.take()? {
 				return Ok(m);
 			}
-			let n = self.inner.read_buf(&mut self.buf).await?;
-			if n == 0 {
+			if self.over || self.inner.read_buf(&mut self.buf).await? == 0 {
 				return Err(WireError::Io(std::io::Error::new(
 					std::io::ErrorKind::UnexpectedEof,
 					"connection closed",
@@ -72,7 +85,12 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
 		let tag = self.buf[0];
 		self.buf.advance(5);
 		let body = self.buf.split_to(len - 4).to_vec();
-		Ok(Some(Message { tag, body }))
+		let m = Message { tag, body };
+		if self.server && wire::ends_the_session(&m) {
+			self.over = true;
+			self.buf.clear();
+		}
+		Ok(Some(m))
 	}
 }
 
@@ -97,6 +115,25 @@ mod tests {
 		assert_eq!(r.next().await.unwrap().tag, b'Q');
 		assert_eq!(r.next().await.unwrap().tag, b'S');
 		writer.await.unwrap();
+	}
+
+	#[tokio::test]
+	async fn a_servers_last_word_is_read_as_the_end_though_it_stays_connected() {
+		let fatal = wire::shutting_down_message().encode();
+		let (mut tx, rx) = tokio::io::duplex(1 << 16);
+		tokio::io::AsyncWriteExt::write_all(&mut tx, &fatal)
+			.await
+			.unwrap();
+		let mut r = FrameReader::of_server(rx);
+		assert_eq!(r.next().await.unwrap().tag, b'E');
+		assert!(r.take().unwrap().is_none());
+		assert!(r.next().await.is_err());
+		// A client's Execute has the same tag, and is only that.
+		let execute = Message::new(b'E', fatal[5..].to_vec()).encode();
+		let twice = [execute.clone(), execute].concat();
+		let mut r = FrameReader::new(&twice[..]);
+		assert_eq!(r.next().await.unwrap().tag, b'E');
+		assert_eq!(r.next().await.unwrap().tag, b'E');
 	}
 
 	#[tokio::test]

@@ -303,13 +303,38 @@ pub mod lepis_code {
 /// already durable on the primary, the client is about to be told `COMMIT`, and the standby may
 /// not have it, so a failover could lose a commit its client was told succeeded. Matched by the
 /// message, which Postgres translates: the nodes run with English messages (`lc_messages`, which
-/// only a superuser may change). Ending the session instead tells the client nothing, which is
-/// what Postgres does when the wait is ended by `pg_terminate_backend`.
+/// only a superuser may change).
+///
+/// The same when the wait was ended with the session (`pg_terminate_backend`, a guard's fence):
+/// Postgres then tells the client no more than this warning, and may not even close the connection
+/// (`ends_the_session`), so the client hears here that its commit is in doubt.
 pub fn unconfirmed_commit(m: &Message) -> bool {
 	m.tag == b'N'
 		&& parse_error_fields(&m.body)
 			.iter()
 			.any(|(k, v)| *k == b'M' && v.starts_with("canceling wait for synchronous replication"))
+		|| ended_while_waiting(m)
+}
+
+/// Postgres's WARNING when a session is ended while its commit waits for the standby.
+fn ended_while_waiting(m: &Message) -> bool {
+	m.tag == b'N'
+		&& parse_error_fields(&m.body).iter().any(|(k, v)| {
+			*k == b'M' && v.starts_with("canceling the wait for synchronous replication")
+		})
+}
+
+/// Whether a server's message is its session's last. After a FATAL nothing follows, nor after the
+/// WARNING of a commit whose wait was ended with its session. The connection need not close, though:
+/// a session with a temp table drops it on the way out, which is a commit of its own, and on a fenced
+/// copy that one waits for a standby that never comes, in a process that can be neither cancelled nor
+/// ended any more. So whoever reads a server stops here and does not wait for the close.
+pub fn ends_the_session(m: &Message) -> bool {
+	ended_while_waiting(m)
+		|| m.tag == b'E'
+			&& parse_error_fields(&m.body)
+				.iter()
+				.any(|(k, v)| *k == b'V' && matches!(v.as_str(), "FATAL" | "PANIC"))
 }
 
 /// What a client is told instead of that `COMMIT`: FATAL 08007 (transaction_resolution_unknown),

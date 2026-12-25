@@ -159,7 +159,7 @@ async fn service_conn_to(app: &App, node: &crate::config::NodeAddress) -> Result
 		ClientCredential::Password(s.password.clone()),
 	)
 	.await
-	.map(|b| FrameReader::new(b.stream))
+	.map(|b| FrameReader::of_server(b.stream))
 	.map_err(|e| format!("service login to {node}: {e}"))
 }
 

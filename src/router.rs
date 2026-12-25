@@ -298,7 +298,7 @@ impl Router {
 		conns.insert(
 			home_id,
 			Conn {
-				reader: FrameReader::new(home.stream),
+				reader: FrameReader::of_server(home.stream),
 				pid: home.pid,
 				key: home.key,
 				prepared: HashMap::new(),
@@ -2619,7 +2619,7 @@ impl Router {
 		self.conns.insert(
 			node,
 			Conn {
-				reader: FrameReader::new(b.stream),
+				reader: FrameReader::of_server(b.stream),
 				pid: b.pid,
 				key: b.key,
 				prepared: HashMap::new(),
@@ -4266,12 +4266,12 @@ impl twopc::Participant for Part<'_> {
 		let mut error = None;
 		let mut unconfirmed = false;
 		loop {
-			let m = self
-				.conn
-				.reader
-				.next()
-				.await
-				.map_err(|e| BackendError::Unreachable(e.to_string()))?;
+			let m = match self.conn.reader.next().await {
+				Ok(m) => m,
+				// Its wait was ended with its session: nothing follows.
+				Err(_) if unconfirmed => break,
+				Err(e) => return Err(BackendError::Unreachable(e.to_string())),
+			};
 			match m.tag {
 				b'C' => tag = cstr(&m.body),
 				b'E' => error = Some(m),

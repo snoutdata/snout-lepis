@@ -424,14 +424,15 @@ pub(crate) async fn relay(
 	}
 }
 
-/// The largest notice held back to be read; a bigger one (never Postgres's own) passes unread.
+/// The largest notice or error held back to be read; a bigger one (never Postgres's own) passes unread.
 const MAX_HELD_NOTICE: usize = 64 * 1024;
 
 /// Copies the node's messages to the client as they arrive, reading only their headers, except a
-/// NoticeResponse, which is held until it is whole: if it says a commit stopped waiting for its
-/// synchronous standby (`wire::unconfirmed_commit`), the `COMMIT` after it would tell the client
-/// yes for a commit a failover could lose, so the client is sent FATAL 08007 instead and the
-/// session ends. Everything before the notice reaches the client first.
+/// NoticeResponse or ErrorResponse, which is held until it is whole: if a notice says a commit
+/// stopped waiting for its synchronous standby (`wire::unconfirmed_commit`), the `COMMIT` after it
+/// would tell the client yes for a commit a failover could lose, so the client is sent FATAL 08007
+/// instead and the session ends. Everything before the notice reaches the client first. One that is
+/// the session's last (`wire::ends_the_session`) is passed on, and the session ends there too.
 ///
 /// When the router stops, the client is sent FATAL 57P01 (`wire::shutting_down_message`) and the
 /// session ends, at once if no frame is half relayed, or else as soon as the one in progress is
@@ -485,7 +486,7 @@ pub async fn relay_from_node<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 					)));
 				}
 				left = len - 4;
-				if header[0] == b'N' && left <= MAX_HELD_NOTICE {
+				if matches!(header[0], b'N' | b'E') && left <= MAX_HELD_NOTICE {
 					let mut h = Vec::with_capacity(len + 1);
 					h.extend_from_slice(&header);
 					held = Some(h);
@@ -505,17 +506,21 @@ pub async fn relay_from_node<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 				&& header_len == 0
 				&& let Some(h) = held.take()
 			{
-				let m = Message::new(b'N', h[5..].to_vec());
-				if wire::unconfirmed_commit(&m) {
+				let m = Message::new(h[0], h[5..].to_vec());
+				let unconfirmed = wire::unconfirmed_commit(&m);
+				if unconfirmed {
 					tracing::warn!(
 						"a commit's wait for its standby was cancelled; ending the session"
 					);
 					out.extend_from_slice(&wire::unconfirmed_commit_message().encode());
+				} else {
+					out.extend_from_slice(&h);
+				}
+				if unconfirmed || wire::ends_the_session(&m) {
 					client.write_all(&out).await?;
 					client.flush().await?;
 					return Ok(());
 				}
-				out.extend_from_slice(&h);
 			}
 			// The rest of this read is not sent: the session ends here.
 			if stopping && left == 0 && header_len == 0 {
@@ -908,6 +913,45 @@ mod tests {
 		want.extend_from_slice(&wire::unconfirmed_commit_message().encode());
 		for step in [1, 3, 64, 1 << 20] {
 			assert_eq!(relayed(&stream, step).await, want, "step {step}");
+		}
+	}
+
+	#[tokio::test]
+	async fn the_relay_ends_the_session_when_the_node_says_it_is_over_and_stays_open() {
+		// A session with a temp table ended by a fence: Postgres says so, and its process is then held
+		// up on the way out, with the connection open.
+		let fatal = ErrorFields::fatal(
+			"57P01",
+			"terminating connection due to administrator command",
+		)
+		.message();
+		let waited = notice(
+			"canceling the wait for synchronous replication and terminating connection due to administrator command",
+		);
+		for (last, told) in [
+			(fatal.clone(), fatal),
+			(waited, wire::unconfirmed_commit_message()),
+		] {
+			let mut before = notice("an ordinary warning").encode();
+			before.extend_from_slice(
+				&ErrorFields::error("42P01", "an ordinary error")
+					.message()
+					.encode(),
+			);
+			before.extend_from_slice(&Message::new(b'Z', vec![b'I']).encode());
+			let said = [before.clone(), last.encode()].concat();
+			let want = [before, told.encode()].concat();
+			let (mut node_w, mut node_r) = tokio::io::duplex(1 << 20);
+			node_w.write_all(&said).await.unwrap();
+			let mut client = Vec::new();
+			tokio::time::timeout(
+				Duration::from_secs(3),
+				relay_from_node(&mut node_r, &mut client, &mut Shutdown::never()),
+			)
+			.await
+			.expect("the relay waits for a node that is done")
+			.unwrap();
+			assert_eq!(client, want);
 		}
 	}
 
