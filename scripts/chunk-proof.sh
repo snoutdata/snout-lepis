@@ -18,11 +18,14 @@ major="${1:-19}"
 run="lepis-chunk-$$"
 a="$run-a"
 b="$run-b"
+. "$here/../limits.sh"
 cleanup() {
+	within_off
 	"$engine" rm -fv "$a" "$b" >/dev/null 2>&1 || true
 	"$engine" network rm "$run" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
+within 1800 "this run"
 "$engine" network create "$run" >/dev/null
 for n in "$a" "$b"; do
 	"$engine" run -d --name "$n" --network "$run" -e POSTGRES_PASSWORD=x \

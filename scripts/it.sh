@@ -31,12 +31,15 @@ replica="$run-c1r"
 jdbc_home="$run-jdbc"
 jdbc_router="$run-jdbc-router"
 
+. "$here/limits.sh"
 cleanup() {
+	within_off
 	"$engine" rm -fv "$pg" "$ref" "$router" "$replica" "$jdbc_home" "$jdbc_router" "${cluster[@]}" >/dev/null 2>&1 || true
 	"$engine" network rm "$net" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
+within 300 "the servers' start"
 "$engine" network create "$net" >/dev/null
 # Lepis needs SCRAM on every node (L11), said explicitly rather than left to the image default.
 "$engine" run -d --name "$pg" --network "$net" -e POSTGRES_PASSWORD=x \
@@ -72,6 +75,10 @@ for i in $(seq 1 120); do
 	sleep 1
 done
 
+# Built first, so the tests' own limits hold no build.
+within 2700 "building the tests"
+STACK_DEV_ARGS="--name $run-build" bash "$stack/scripts/dev.sh" cargo test -q -p snout-lepis --no-run
+
 echo "== cargo tests against postgres:$major" >&2
 # LEPIS_IT_ONLY=follow_lost (any file named here) runs just that file, and no cluster test.
 single=(passthrough oracle unconfirmed follow follow_lost aside_standby home_passthrough copy_router)
@@ -82,8 +89,9 @@ for t in "${single[@]}"; do
 	fi
 done
 if [ "${#single_tests[@]}" -gt 0 ]; then
+within 600 "the single-server tests"
 STACK_DEV_ARGS="--network $net -e LEPIS_IT_HOME=$pg:5432 -e LEPIS_ORACLE_REFERENCE=$ref:5432 -e LEPIS_IT_HOME_REPLICA=$replica:5432" \
-	bash "$stack/scripts/dev.sh" cargo test -p snout-lepis "${single_tests[@]}" -- --test-threads 4
+	bash "$stack/scripts/dev.sh" cargo test -p snout-lepis "${single_tests[@]}" -- --test-threads 4 --nocapture
 fi
 [ -z "${LEPIS_IT_ONLY:-}" ] || [ "${#single_tests[@]}" = 0 ] || exit 0
 
@@ -101,11 +109,14 @@ cluster_run() {
 	STACK_DEV_ARGS="--network $net -e LEPIS_IT_HOME=${cluster[0]}:5432 -e LEPIS_IT_DATA_NODES=${cluster[1]}:5432,${cluster[2]}:5432 -e LEPIS_ORACLE_REFERENCE=$ref:5432 -e LEPIS_IT_HOME_REPLICA=$replica:5432 -e LEPIS_GEN_N -e LEPIS_GEN_SEED -e LEPIS_GEN_ONLY -e LEPIS_IT_CHUNKS" \
 		bash "$stack/scripts/dev.sh" cargo test -p snout-lepis "$@" -- --test-threads 1 --nocapture
 }
+# The longest file takes 140 s, and all of them about 850 s together.
+within $((300 + 60 * ${#cluster_tests[@]})) "the cluster tests"
 cluster_run "${cluster_tests[@]}"
 # The operations under write load once more, the tables stored as chunks: a conversion and chunk
 # moves meet other races than one heap a node does.
 if [ -z "${LEPIS_IT_CHUNKS:-}" ] && [[ " ${cluster_tests[*]} " == *" cluster_ops "* ]]; then
 	echo "== the operations under write load, on chunks" >&2
+	within 500 "the operations on chunks"
 	LEPIS_IT_CHUNKS=128 cluster_run --test cluster_ops
 fi
 if [ -n "${LEPIS_IT_SKIP_PSQL:-}" ]; then
@@ -121,6 +132,7 @@ end \$\$" >&2
 
 # The router as a process, for psql. A self-signed certificate makes TLS testable.
 echo "== psql through the router" >&2
+within 2700 "the router's build, and psql through it"
 STACK_DEV_ARGS="-d --name $router --network $net -e LEPIS_HOME=$pg:5432 -e LEPIS_HOME_SSLMODE=disable \
 -e LEPIS_SERVICE_USER=postgres -e LEPIS_SERVICE_PASSWORD=x -e LEPIS_TLS_CERT=/tmp/lepis.crt \
 -e LEPIS_TLS_KEY=/tmp/lepis.key" bash "$stack/scripts/dev.sh" bash -c '
@@ -177,6 +189,7 @@ fi
 # through a one-node cluster whose catalog distributes nothing, which is pooled like any other.
 pgjdbc_version=42.7.4
 echo "== pgJDBC ${pgjdbc_version} through a cluster's router" >&2
+within 900 "pgJDBC"
 "$engine" run -d --name "$jdbc_home" --network "$net" -e POSTGRES_PASSWORD=x \
 	-e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 -e POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 \
 	"docker.io/library/postgres:$major" -c password_encryption=scram-sha-256 -c max_prepared_transactions=64 -c max_connections=200 >/dev/null

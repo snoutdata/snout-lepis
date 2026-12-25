@@ -25,7 +25,9 @@ primary="$run-p"
 standby="$run-s"
 replica="$run-r"
 
+. "$here/limits.sh"
 cleanup() {
+	within_off
 	if [ -n "${LEPIS_PHYS_LOGS:-}" ]; then
 		"$engine" logs "$standby" 2>&1 | tail -n "$LEPIS_PHYS_LOGS" >&2 || true
 	fi
@@ -33,6 +35,8 @@ cleanup() {
 	"$engine" network rm "$net" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
+# The build of the tests included.
+within 3600 "this run"
 
 # The settings a standby must match or exceed are passed to both.
 settings=(-c password_encryption=scram-sha-256 -c wal_level=logical -c max_prepared_transactions=64

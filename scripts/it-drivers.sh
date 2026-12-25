@@ -20,13 +20,18 @@ pg="docker.io/library/postgres:$major"
 logs="${LOG_DIR:-$(mktemp -d)}"; mkdir -p "$logs"
 app_pw="$(openssl rand -hex 16)" svc_pw="$(openssl rand -hex 16)" token="$(openssl rand -hex 20)"
 all=("$run-plain" "$run-one" "$run-two" "$run-two2" "$run-rone" "$run-rtwo")
+engine=docker
+. "$here/limits.sh"
 cleanup() {
+	within_off
 	for r in one two; do docker logs "$run-r$r" > "$logs/router-$r.log" 2>&1 || true; done
 	docker ps -aq -f "name=^$run-c-" | xargs docker rm -f >/dev/null 2>&1 || true
 	docker rm -fv "${all[@]}" >/dev/null 2>&1 || true
 	docker network rm "$net" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
+# The drivers' images are built in it the first time; each driver has 45 s of its own.
+within 1200 "this run"
 fail() { echo "FAIL: $*" >&2; exit 1; }
 on() { local n="$1"; shift; docker exec -i "$n" psql -X -q -At -v ON_ERROR_STOP=1 -U postgres -d app "$@"; }
 

@@ -56,11 +56,13 @@ dev_image="snout-stack-dev:$(hash_of "$stack/container/Containerfile" | cut -c1-
 bin=/cache/target/debug/snout-lepis
 
 run=""
+. "$here/limits.sh"
 names() {
 	A="$run-a" B="$run-b" W="$run-w" C="$run-c" GA="$run-ga" GB="$run-gb"
 	NAB="$run-ab" NAW="$run-aw" NBW="$run-bw" NC="$run-net-c"
 }
 cleanup() {
+	within_off
 	[ -n "$run" ] || return 0
 	if [ -n "${LEPIS_FO_LOGS:-}" ]; then
 		for c in "$GA" "$GB" "$W" "$A" "$B"; do
@@ -169,6 +171,7 @@ guard() { # name container copy peer
 setup() {
 	run="lepis-fo-$$-$1"
 	names
+	within 900 "the case $1"
 	for n in "$NAB" "$NAW" "$NBW" "$NC"; do "$engine" network create "$n" >/dev/null; done
 	settings=("${base_settings[@]}")
 	archive=()

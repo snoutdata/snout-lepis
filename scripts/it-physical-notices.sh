@@ -19,7 +19,9 @@ home="$run-h"
 data="$run-d"
 standbys=("$run-s1" "$run-s2")
 
+. "$here/limits.sh"
 cleanup() {
+	within_off
 	if [ -n "${LEPIS_PN_LOGS:-}" ]; then
 		for c in "${standbys[@]}"; do
 			echo "--- $c" >&2
@@ -30,6 +32,8 @@ cleanup() {
 	"$engine" network rm "$net" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
+# The build of the tests included.
+within 3600 "this run"
 
 settings=(-c password_encryption=scram-sha-256 -c wal_level=logical -c max_prepared_transactions=64
 	-c max_wal_senders=10 -c max_replication_slots=10 -c hot_standby=on)

@@ -18,10 +18,13 @@ engine="${STACK_ENGINE:-docker}"
 n="${1:-1000000}"
 major="${2:-19}"
 mode="${3:-check}"
-name="lepis-hashcheck-$$"
+run="lepis-hashcheck-$$"
+name="$run-pg"
 
-cleanup() { "$engine" rm -fv "$name" >/dev/null 2>&1 || true; }
+. "$here/limits.sh"
+cleanup() { within_off; "$engine" rm -fv "$name" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
+within 3600 "this run"
 
 "$engine" run -d --name "$name" -e POSTGRES_PASSWORD=x "docker.io/library/postgres:$major" >/dev/null
 # pg_isready answers during the init script's temporary server; wait for a query to work twice.

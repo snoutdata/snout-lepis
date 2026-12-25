@@ -22,7 +22,9 @@ home="$run-h"
 a="$run-a"
 b="$run-b"
 
+. "$here/limits.sh"
 cleanup() {
+	within_off
 	if [ -n "${LEPIS_GN_LOGS:-}" ]; then
 		for c in "$a" "$b"; do
 			echo "--- $c" >&2
@@ -33,6 +35,8 @@ cleanup() {
 	"$engine" network rm "$net" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
+# The build of the tests included.
+within 3600 "this run"
 
 # The settings a standby must match or exceed are given to both copies.
 settings=(-c password_encryption=scram-sha-256 -c wal_level=replica -c max_wal_senders=10
