@@ -466,7 +466,7 @@ pub async fn relay_from_node<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 			() = shutdown.wait(), if !stopping => None,
 			n = node.read(&mut buf) => Some(n?),
 		};
-		let Some(n) = n else {
+		let Some(mut n) = n else {
 			if left == 0 && header_len == 0 {
 				return say_goodbye(client, &mut out).await;
 			}
@@ -526,7 +526,12 @@ pub async fn relay_from_node<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 					client.write_all(&out).await?;
 					client.flush().await?;
 					out.clear();
-					fenced = server.fenced().await;
+					let mut ahead = buf[i..n].to_vec();
+					fenced = server.ends(fence::ended(node, &mut ahead)).await;
+					// What it said meanwhile is the rest of this read.
+					(i, n) = (0, ahead.len());
+					ahead.resize(n.max(buf.len()), 0);
+					buf = ahead;
 				}
 				if fenced {
 					tracing::info!("a write met the fence of a planned switch; ending the session");

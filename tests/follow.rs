@@ -147,6 +147,12 @@ async fn the_router_uses_the_copy_that_takes_writes_and_follows_when_it_moves() 
 		eprintln!("LEPIS_IT_HOME and LEPIS_ORACLE_REFERENCE not set; skipped");
 		return;
 	};
+	if env("LEPIS_LOG").is_some() {
+		let _ = tracing_subscriber::fmt()
+			.with_env_filter(tracing_subscriber::EnvFilter::from_env("LEPIS_LOG"))
+			.with_ansi(false)
+			.try_init();
+	}
 	let a_addr: String = direct(&a)
 		.await
 		.query_one("select inet_server_addr()::text", &[])
@@ -179,7 +185,7 @@ async fn the_router_uses_the_copy_that_takes_writes_and_follows_when_it_moves() 
 
 	// b is fenced (read-only), a takes writes; the homes are listed b first.
 	read_only(&b, true).await;
-	let env: HashMap<String, String> = [
+	let config: HashMap<String, String> = [
 		("LEPIS_HOMES", format!("{b},{a}")),
 		("LEPIS_HOME_SSLMODE", "disable".into()),
 		("LEPIS_SERVICE_USER", "postgres".into()),
@@ -188,7 +194,7 @@ async fn the_router_uses_the_copy_that_takes_writes_and_follows_when_it_moves() 
 	.into_iter()
 	.map(|(k, v)| (k.to_string(), v))
 	.collect();
-	let app = App::new(Config::from_map(&env).expect("config")).expect("app");
+	let app = App::new(Config::from_map(&config).expect("config")).expect("app");
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
 		.await
 		.expect("bind");
@@ -228,6 +234,10 @@ async fn the_router_uses_the_copy_that_takes_writes_and_follows_when_it_moves() 
 
 	// A planned switch back: for 4 s no copy takes writes. Writers keep coming all the while, from the
 	// very moment of the fence, and each write is made: the ones that met it waited.
+	// `scripts/it-follow-slow.sh`: servers whose logins take long, and enough writers that some always
+	// meet the moment between the fence's read-only and its end of the sessions.
+	let slow: Option<u64> = env("LEPIS_FOLLOW_EVERY_MS").map(|ms| ms.parse().expect("a number"));
+	let every = Duration::from_millis(slow.unwrap_or(100));
 	let writer = tokio::spawn(async move {
 		let (mut longest, started) = (Duration::ZERO, std::time::Instant::now());
 		let mut writes = Vec::new();
@@ -241,7 +251,7 @@ async fn the_router_uses_the_copy_that_takes_writes_and_follows_when_it_moves() 
 				}
 				at.elapsed()
 			}));
-			tokio::time::sleep(Duration::from_millis(100)).await;
+			tokio::time::sleep(every).await;
 		}
 		for w in writes {
 			longest = longest.max(w.await.expect("the writer"));
@@ -272,8 +282,9 @@ async fn the_router_uses_the_copy_that_takes_writes_and_follows_when_it_moves() 
 		longest > Duration::from_secs(3),
 		"nobody waited: {longest:?}"
 	);
+	// How long is judged on servers that keep up; on slow ones only that every write was made.
 	assert!(
-		longest < Duration::from_secs(8),
+		slow.is_some() || longest < Duration::from_secs(8),
 		"held too long: {longest:?}"
 	);
 	assert_eq!(back, a_addr, "the router did not follow the switch back");

@@ -610,6 +610,7 @@ pub(crate) mod fake {
 		watchers: AtomicUsize,
 		asked: AtomicUsize,
 		slow_ms: AtomicUsize,
+		full: AtomicBool,
 		verifier: Mutex<String>,
 	}
 
@@ -651,6 +652,10 @@ pub(crate) mod fake {
 		/// The primary, read-only for a reason of its own.
 		pub fn read_only(&self) {
 			self.state.read_only.store(true, Ordering::Relaxed);
+		}
+		/// Every connection is taken: a login is refused with 53300.
+		pub fn full(&self) {
+			self.state.full.store(true, Ordering::Relaxed);
 		}
 		/// Answers whether it is fenced only after this long.
 		pub fn slow(&self, by: Duration) {
@@ -710,6 +715,10 @@ pub(crate) mod fake {
 		let n = socket.read_u32().await? as usize;
 		let mut startup = vec![0; n - 4];
 		socket.read_exact(&mut startup).await?;
+		if s.full.load(Ordering::Relaxed) {
+			let no = ErrorFields::fatal("53300", "sorry, too many clients already");
+			return socket.write_all(&no.message().encode()).await;
+		}
 		let ready = || Body::new().byte(b'I').message(b'Z');
 		let hello = [wire::authentication_ok().encode(), ready().encode()].concat();
 		socket.write_all(&hello).await?;

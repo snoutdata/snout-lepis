@@ -54,6 +54,14 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
 		self.refused = false;
 	}
 
+	/// Returns once the server has ended its session; what it says meanwhile stays to be read.
+	/// Cancellation safe.
+	pub async fn ended(&mut self) {
+		if !self.over {
+			crate::fence::ended(&mut self.inner, &mut self.buf).await;
+		}
+	}
+
 	/// The stream underneath, for writing.
 	pub fn get_mut(&mut self) -> &mut R {
 		&mut self.inner

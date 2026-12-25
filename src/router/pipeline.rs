@@ -366,6 +366,14 @@ mod tests {
 					}
 					say(read_only());
 					say(ready(status));
+					if text.contains("then ended") {
+						let refused = std::mem::take(&mut out);
+						r.get_mut().write_all(&refused).await.unwrap();
+						tokio::time::sleep(Duration::from_millis(100)).await;
+						let last = crate::fence::ended_message().encode();
+						r.get_mut().write_all(&last).await.unwrap();
+						std::future::pending::<()>().await;
+					}
 				}
 				// Ended by a fence, and stuck on its way out: its last word, and its connection stays
 				// open (dropping a temp table waits for a standby that never comes).
@@ -552,6 +560,29 @@ mod tests {
 			assert_eq!(errors, [ended], "{way}");
 			assert!(closed.is_ok(), "{way}: the session is still open");
 		}
+	}
+
+	#[tokio::test]
+	async fn a_session_its_node_ends_after_the_refusal_is_ended_with_no_answer_at_all() {
+		let home = crate::live::fake::Home::new().await;
+		home.fence();
+		home.slow(Duration::from_secs(30));
+		let (mut c, _) = session_on(&home.address);
+		let from = std::time::Instant::now();
+		say(&mut c, &[wire::query("select 'refused, then ended'")]).await;
+		let mut errors = Vec::new();
+		let closed = tokio::time::timeout(Duration::from_secs(3), async {
+			while let Ok(m) = c.next().await {
+				if m.tag == b'E' {
+					errors.push(wire::parse_error_fields(&m.body));
+				}
+			}
+		})
+		.await;
+		let ended = wire::parse_error_fields(&crate::fence::ended_message().body);
+		assert_eq!(errors, [ended]);
+		assert!(closed.is_ok(), "the session is still open");
+		assert!(from.elapsed() < Duration::from_millis(1000));
 	}
 
 	#[tokio::test]

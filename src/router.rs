@@ -909,14 +909,15 @@ impl Router {
 		// None: held back, or not here yet.
 		let at = crate::fence::refusal_in(&self.out)?;
 		for n in refused {
-			self.conns.get_mut(&n)?.reader.forget_refusal();
 			let node = self.node_of(n)?;
 			let server = crate::fence::Server {
 				app: self.app.clone(),
 				address: self.app.config.address_of(&node).ok()?,
 				database: node.dbname,
 			};
-			if server.fenced().await {
+			let reader = &mut self.conns.get_mut(&n)?.reader;
+			reader.forget_refusal();
+			if server.ends(reader.ended()).await {
 				return Some(at);
 			}
 		}
