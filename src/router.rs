@@ -192,6 +192,8 @@ pub struct Router {
 	pinned: Option<NodeId>,
 	/// A BEGIN the client sent that no node has seen yet.
 	unbound_begin: Option<String>,
+	/// Lepis told the client that its open transaction failed, and no server knows it (`fails_here`).
+	failed_here: bool,
 	tx_status: u8,
 	/// A COMMIT was sent and is not answered.
 	committing: bool,
@@ -329,6 +331,7 @@ impl Router {
 			conns,
 			pinned: None,
 			unbound_begin: None,
+			failed_here: false,
 			tx_status: b'I',
 			committing: false,
 			statements: HashMap::new(),
@@ -881,10 +884,12 @@ impl Router {
 	}
 
 	fn tx_status_now(&self) -> u8 {
-		if self.unbound_begin.is_some() && self.pinned.is_none() {
-			b'T'
-		} else {
+		if self.unbound_begin.is_none() || self.pinned.is_some() {
 			self.tx_status
+		} else if self.failed_here {
+			b'E'
+		} else {
+			b'T'
 		}
 	}
 
@@ -953,6 +958,16 @@ impl Router {
 					return Ok(());
 				}
 			};
+			if self.failed_here {
+				if !self.inflight.is_empty() {
+					self.queued.push_front(batch);
+					return Ok(());
+				}
+				if self.answers_failed(&batch).await? {
+					self.answered_here().await?;
+					continue;
+				}
+			}
 			let plan = match self.plan(&batch).await {
 				Ok(p) => p,
 				Err(e) => {
@@ -2754,6 +2769,11 @@ impl Router {
 
 	/// Answers a batch of transaction control as Postgres would have.
 	fn local(&mut self, batch: &[Message], status: u8) -> Result<(), WireError> {
+		let failed = self.failed_here;
+		let command_tag = |v: Option<TxVerb>, sql: &str| match v {
+			Some(TxVerb::Commit) if failed => "ROLLBACK",
+			v => command_tag(v, sql),
+		};
 		// Of the statement parsed last: a batch whose statements are run later never comes here.
 		let mut tag = None;
 		for m in batch {
@@ -2881,8 +2901,14 @@ impl Router {
 			}
 			return Ok(());
 		}
-		let e = ErrorFields::error(r.code, r.message).with_hint(r.hint);
+		let e = ErrorFields::error(r.code, r.message);
+		let e = if r.hint.is_empty() {
+			e
+		} else {
+			e.with_hint(r.hint)
+		};
 		self.out.extend_from_slice(&e.message().encode());
+		self.fails_here(batch);
 		if ends_with_sync {
 			let status = self.tx_status_now();
 			let status = if status == b'T' { b'E' } else { status };
@@ -3844,11 +3870,9 @@ impl Router {
 		described: Option<(&DescribeResult, &[Field])>,
 		outcome: Outcome,
 	) {
-		if matches!(outcome, Outcome::Failed { .. })
-			&& (self.pinned.is_some() || !self.participants.is_empty())
-		{
+		if matches!(outcome, Outcome::Failed { .. }) {
 			// The client's transaction is aborted, as one Postgres would abort it.
-			self.tx_status = b'E';
+			self.fails_here(batch);
 		}
 		let ready = Body::new().byte(self.tx_status_now()).message(b'Z');
 		if simple {
@@ -4594,6 +4618,7 @@ impl Router {
 		self.tx_savepoint = false;
 		self.pinned = None;
 		self.unbound_begin = None;
+		self.failed_here = false;
 		self.moved_in_tx = false;
 		self.portals.clear();
 		for c in self.conns.values_mut() {
@@ -4737,7 +4762,7 @@ impl Router {
 			error: {
 				if !implicit {
 					// The client's transaction is aborted, as one Postgres would abort it.
-					this.tx_status = b'E';
+					this.fails_here(&[]);
 				}
 				error
 			},
@@ -5669,7 +5694,7 @@ impl Router {
 					})
 					.collect();
 				if failed && self.in_tx() {
-					self.tx_status = b'E';
+					self.fails_here(&[]);
 				}
 				let rows = self.combine(home, p, d, result_formats, &answers).await?;
 				let outcome = match rows {
@@ -5755,7 +5780,7 @@ impl Router {
 			return Ok(Streamed::Lost);
 		}
 		if (failed || result.is_err()) && self.in_tx() {
-			self.tx_status = b'E';
+			self.fails_here(&[]);
 		}
 		if replicas
 			&& !head && let Err(e) = &result
@@ -6784,7 +6809,7 @@ impl Router {
 			if implicit {
 				self.rollback_nodes(&nodes).await;
 			} else {
-				self.tx_status = b'E';
+				self.fails_here(&[]);
 			}
 			self.unspread_cancel();
 			let e = error
@@ -7220,7 +7245,7 @@ impl Router {
 				if implicit {
 					self.rollback_nodes(&nodes).await;
 				} else {
-					self.tx_status = b'E';
+					self.fails_here(&[]);
 				}
 				Some(e)
 			}

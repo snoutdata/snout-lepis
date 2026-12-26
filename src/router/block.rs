@@ -91,6 +91,155 @@ impl Router {
 		self.unbound_begin = begin;
 	}
 
+	/// The client is told that a statement of its transaction failed, and it was Lepis that refused it or gave
+	/// the answer: the transaction is a failed one from here, whatever its servers know (`answers_failed`).
+	/// `batch` is what was refused whole. Where no server has the transaction, what the batch does to it
+	/// before the first statement that runs counts: Postgres would have failed there.
+	pub(super) fn fails_here(&mut self, batch: &[Message]) {
+		if self.pinned.is_some() || !self.participants.is_empty() {
+			self.tx_status = b'E';
+			// Lepis's own block has its end told (`flush_answered`).
+			self.failed_here = !self.own_block;
+			return;
+		}
+		if self.own_block || self.failed_here {
+			return;
+		}
+		// Opened for this statement, on a server that did not keep it (`join`).
+		if self.unbound_begin.is_none() {
+			self.unbound_begin = self.tx_begin.take();
+		}
+		let mut block = (self.unbound_begin.take())
+			.map(|text| (text, self.saves.drain(..).map(|(n, _)| n).collect()));
+		'runs: for sql in self.batch_runs(batch) {
+			let analysed = self.analyze(&sql);
+			let Ok(stmts) = &*analysed else {
+				break;
+			};
+			for s in stmts {
+				match s.tx {
+					Some(TxVerb::Commit | TxVerb::Rollback) if !analyze::chains(&s.sql) => {
+						block = None;
+					}
+					Some(TxVerb::Begin) if block.is_none() => {
+						block = Some((s.sql.clone(), Vec::new()));
+					}
+					Some(TxVerb::Begin | TxVerb::Other)
+						if (block.as_mut()).is_some_and(|b| goes_on(b, &s.sql).is_some()) => {}
+					_ => break 'runs,
+				}
+			}
+		}
+		if let Some((text, saves)) = block {
+			self.unbound_begin = Some(text);
+			self.saves = saves.into_iter().map(|n| (n, 0)).collect();
+			self.failed_here = true;
+		}
+	}
+
+	/// The next batch of a transaction that failed in Lepis's answer alone. True: it is answered, for no server
+	/// has the transaction and it is over with this batch, or back at a savepoint. Else its server has it and
+	/// has it failed, and what runs there and what does not is Postgres's to say.
+	pub(super) async fn answers_failed(&mut self, batch: &[Message]) -> Result<bool, WireError> {
+		// Raised inside the transaction, so that it fails there.
+		const FAILS: &str = "do $lepis$ begin raise exception using errcode = '25P02', \
+			message = 'the router refused a statement of this transaction'; end $lepis$";
+		if let Some(node) = self.pinned {
+			// On several servers Lepis ends it, and lets nothing else through.
+			if self.participants.len() < 2 {
+				self.internal(node, FAILS).await?;
+			}
+			self.failed_here = false;
+			return Ok(false);
+		}
+		if !self.participants.is_empty() {
+			self.failed_here = false;
+			return Ok(false);
+		}
+		if (batch.iter()).all(|m| matches!(m.tag, b'C' | b'S' | b'H')) {
+			self.local(batch, b'E')?;
+			return Ok(true);
+		}
+		// What is prepared under a name, or was, a server answers: it keeps the text.
+		if let [sql] = self.batch_runs(batch).as_slice()
+			&& self.begun(batch).is_some()
+			&& let Ok(stmts) = &*self.analyze(sql)
+			&& stmts.len() < 2
+		{
+			let back = |s: &str| match analyze::savepoint(s) {
+				Some(Savepoint::BackTo(name)) => self.saves.iter().any(|(n, _)| *n == name),
+				_ => false,
+			};
+			match stmts.first() {
+				Some(s) if matches!(s.tx, Some(TxVerb::Commit | TxVerb::Rollback)) => {
+					self.local(batch, b'I')?;
+					self.end_tx_state();
+					return Ok(true);
+				}
+				Some(s) if back(&s.sql) => {
+					self.failed_here = false;
+					self.note_begun(batch);
+					self.local(batch, b'T')?;
+					return Ok(true);
+				}
+				None if batch.iter().all(|m| m.tag == b'Q') => {
+					self.local(batch, b'E')?;
+					return Ok(true);
+				}
+				_ => {}
+			}
+		}
+		// Nothing here could end it or go back: that needs no server, and leaves it to the first statement after
+		// a ROLLBACK TO which one it is. The rest is Postgres's to answer, once the main server can be asked.
+		let away = (self.app.freshness)
+			.stale_at(std::time::Instant::now())
+			.is_some();
+		if away || self.stays_failed(batch) {
+			let r = route::Refusal {
+				code: "25P02",
+				message: "current transaction is aborted, commands ignored until end of transaction block"
+					.into(),
+				hint: String::new(),
+			};
+			self.refuse(r, batch).await?;
+			return Ok(true);
+		}
+		let home = self.home();
+		self.ensure_conn(home).await?;
+		self.catch_up_sets(home).await?;
+		if let Some(begin) = self.unbound_begin.take() {
+			self.tx_begin = Some(begin.clone());
+			self.internal(home, &begin).await?;
+			self.participants.push(home);
+		}
+		self.internal(home, FAILS).await?;
+		self.failed_here = false;
+		Ok(false)
+	}
+
+	/// Whether everything in the batch is what a failed transaction refuses: no end, no way back to a savepoint,
+	/// and nothing that cannot be read, which is another error.
+	fn stays_failed(&self, batch: &[Message]) -> bool {
+		(self.batch_statements(batch)).is_some_and(|all| {
+			let mut some = false;
+			let refused = all.iter().all(|sql| match &*self.analyze(sql) {
+				Ok(stmts) => stmts.iter().all(|s| {
+					some = true;
+					match s.tx {
+						None | Some(TxVerb::Begin) => true,
+						Some(TxVerb::Commit | TxVerb::Rollback) => false,
+						Some(TxVerb::Other) => matches!(
+							analyze::savepoint(&s.sql),
+							Some(Savepoint::Made(_) | Savepoint::Released(_))
+						),
+					}
+				}),
+				Err(_) => false,
+			});
+			some && refused
+		})
+	}
+
 	/// What a batch of transaction control leaves open after it ends the transaction on its server.
 	pub(super) fn next_block(&self, runs: &[String]) -> Option<Block> {
 		let (mut ended, mut next) = (false, None);
