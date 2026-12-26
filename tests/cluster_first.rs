@@ -467,6 +467,18 @@ fn cases() -> Vec<Case> {
 			],
 		),
 		(
+			"a transaction that failed, and its end behind a statement that names no table",
+			vec![
+				s("begin"),
+				s("select 1/0"),
+				s("select 1; rollback"),
+				together(&["select 1", "commit"]),
+				s("rollback; select 1"),
+				put(60),
+				all(),
+			],
+		),
+		(
 			"a transaction that failed, and the next one with its end",
 			vec![
 				s("begin isolation level repeatable read"),

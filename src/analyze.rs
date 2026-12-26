@@ -2014,6 +2014,14 @@ pub fn chains(sql: &str) -> bool {
 	control(sql, |t| t.chain.then_some(())).is_some()
 }
 
+/// PREPARE TRANSACTION is in it.
+pub fn prepares(sql: &str) -> bool {
+	control(sql, |t| {
+		(t.kind == TransactionStmtKind::TransStmtPrepare as i32).then_some(())
+	})
+	.is_some()
+}
+
 /// The tag Postgres answers a BEGIN with, by the word it was written with. None: it is none.
 pub fn begins(sql: &str) -> Option<&'static str> {
 	control(sql, |t| {
@@ -2417,6 +2425,8 @@ mod tests {
 		] {
 			assert!(!chains(sql), "{sql}");
 		}
+		assert!(prepares("select 1; prepare transaction 'a'"));
+		assert!(!prepares("prepare a as select 1; commit prepared 'a'"));
 		assert_eq!(begins("begin read only"), Some("BEGIN"));
 		assert_eq!(begins("start transaction"), Some("START TRANSACTION"));
 		assert_eq!(begins("commit prepared 'begin'"), None);

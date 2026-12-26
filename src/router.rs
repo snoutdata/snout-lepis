@@ -2086,6 +2086,11 @@ impl Router {
 			.find(|v| matches!(v, TxVerb::Commit | TxVerb::Rollback))
 			.copied();
 		let multi = self.participants.len() > 1;
+		// Another server than the transaction's: an end sent there with something else would end it there alone,
+		// and what it wrote before would be lost though the client is told COMMIT.
+		let elsewhere = matches!((self.pinned, node), (Some(p), Some(n)) if p != n);
+		// Something is sent with the end, also what names no table or runs a portal.
+		let more = node.is_some() || statements > 0 || !sessions.is_empty() || tx_verbs.len() > 1;
 		// Nothing to run in a transaction that failed (a Sync of its own, a statement closed, an empty
 		// string): that is no error, and Lepis answers, for one of its nodes may not have failed. An empty
 		// statement that is bound is one, in Postgres.
@@ -2107,10 +2112,7 @@ impl Router {
 				None => true,
 				Some(_) => {
 					node.is_none_or(|n| n == p)
-						&& (data
-							|| !sessions.is_empty()
-							|| tx_verbs.len() > 1 || (self.batch_runs(batch).iter())
-							.any(|sql| analyze::chains(sql)))
+						&& (more || (self.batch_runs(batch).iter()).any(|sql| analyze::chains(sql)))
 				}
 			} {
 			return Ok(Plan::Node {
@@ -2121,17 +2123,24 @@ impl Router {
 				join: false,
 			});
 		}
-		if multi && tx_verbs.contains(&TxVerb::Other) {
+		if tx_verbs.contains(&TxVerb::Other)
+			&& (multi
+				|| elsewhere
+					&& self
+						.batch_runs(batch)
+						.iter()
+						.any(|sql| analyze::prepares(sql)))
+		{
 			return Ok(Plan::Refuse(route::Refusal {
 				code: route::NOT_ACROSS_NODES,
 				message: "savepoints and PREPARE TRANSACTION in a transaction across several nodes are not supported".into(),
 				hint: "Keep a transaction with savepoints to the distribution key values of one node.".into(),
 			}));
 		}
-		if (multi || self.tx_status == b'E')
+		if (multi || elsewhere || self.tx_status == b'E')
 			&& let Some(v) = ends
 		{
-			if data || !sessions.is_empty() || tx_verbs.len() > 1 {
+			if more {
 				return Ok(Plan::Refuse(route::Refusal {
 					code: route::NOT_ACROSS_NODES,
 					message: "COMMIT or ROLLBACK of a transaction across several nodes must be sent on its own".into(),
