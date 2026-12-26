@@ -26,6 +26,39 @@ with psycopg.connect(DSN, prepare_threshold=0) as c:
     except psycopg.Error as err:
         said = err.sqlstate
     check("a rollback with prepared statements", said, "0A000" if two else "no error")
+# A cursor left open, statements prepared and thrown out, and the end, also in a pipeline. The transaction is on both servers.
+with psycopg.connect(DSN, prepare_threshold=None if two else 0) as c:
+    c.prepared_max = 2
+    c.execute("delete from public.t")
+    for i in range(1, 9):
+        c.execute("insert into public.t (id, v) values (%s, 'new')", (i,))
+    c.commit()
+    for how in ("kept", "undone"):
+        for i in range(1, 9):
+            c.execute("update public.t set v = %s where id = %s", (how, i))
+        part = c.cursor("part")
+        part.execute("select g from public.t, generate_series(1, 7) g where id = %s order by g", (3,))
+        check("read in parts", part.fetchmany(2), [(1,), (2,)])
+        said = "no error"
+        try:
+            c.commit() if how == "kept" else c.rollback()
+        except psycopg.Error as err:
+            said = err.sqlstate
+            c.rollback()
+        check("its end", said, "no error")
+        check("what stands then", c.execute("select v from public.t where id = 3").fetchone(), ("kept",))
+        c.commit()
+    said = "no error"
+    try:
+        with c.pipeline():
+            for i in range(1, 9):
+                c.execute("update public.t set v = 'piped' where id = %s returning v", (i,)).fetchone()
+            c.commit()
+    except psycopg.Error as err:
+        said = err.sqlstate
+        c.rollback()
+    check("an end in a pipeline", said, "no error")
+    check("and what stands", c.execute("select v from public.t where id = 3").fetchone(), ("piped",))
 for auto in (True, False):
     how = "autocommit" if auto else "in transactions"
     with psycopg.connect(DSN, autocommit=auto, connect_timeout=10, options="-c statement_timeout=9s", prepare_threshold=None if two else 1) as c:
@@ -109,4 +142,4 @@ for auto in (True, False):
         check(f"{how}: a copy given up", cur.execute("select count(*) from public.t where v = 'never'").fetchone(), (0,))
         c.commit()
 print(f"{WHERE} psycopg: {right} right, {wrong} wrong")
-sys.exit(1 if wrong or right < 34 else 0)
+sys.exit(1 if wrong or right < 42 else 0)

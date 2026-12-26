@@ -70,6 +70,27 @@ func main() {
 	check("copy in a transaction", []any{n, err}, []any{int64(2), error(nil)})
 	tx.Rollback(ctx)
 	check("rolled back", one("select count(*) from public.t where v = 'in tx'"), int64(0))
+	// Read in parts by a cursor and left there, a statement let go, and the end. The transaction is on both servers.
+	for _, how := range []string{"kept", "undone"} {
+		tx, _ := c.Begin(ctx)
+		for i := 1; i <= 8; i++ {
+			if _, err := tx.Exec(ctx, "update public.t set v = $1 where id = $2", how, int64(i)); err != nil {
+				check("a write before the end", code(err), nil)
+			}
+		}
+		tx.Prepare(ctx, "gone", "select 1")
+		rows, err := tx.Query(ctx, "select g from public.t, generate_series(1, 7) g where id = $1 order by g", int64(3))
+		check("read in parts", []any{err, rows.Next()}, []any{error(nil), true})
+		rows.Close()
+		tx.Conn().Deallocate(ctx, "gone")
+		if how == "kept" {
+			err = tx.Commit(ctx)
+		} else {
+			err = tx.Rollback(ctx)
+		}
+		check("its end", code(err), "<nil>")
+		check("what stands then", one("select v from public.t where id = 3"), "kept")
+	}
 	b := &pgx.Batch{}
 	for i := 0; i < 20; i++ {
 		b.Queue("select $1::int8 + 1", int64(i))
@@ -181,7 +202,7 @@ func main() {
 	p.Close()
 	check("after all", one("select count(*) from public.t where id = 9301"), int64(1))
 	fmt.Printf("%s pgx: %d right, %d wrong\n", where, right, wrong)
-	if wrong > 0 || right < 32 {
+	if wrong > 0 || right < 38 {
 		os.Exit(1)
 	}
 }

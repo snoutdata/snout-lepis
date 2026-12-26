@@ -21,6 +21,28 @@ public class Check {
 		} catch (SQLException e) { return "error " + e.getSQLState(); }
 	}
 
+	/** What was read in parts and what was prepared is closed in the batch of the transaction's end. Its rows are on both servers. */
+	static void ends(Connection c, String mode) throws SQLException {
+		for (String how : new String[] {"kept", "undone", "kept again"}) {
+			Object said = "no error";
+			try {
+				try (PreparedStatement s = c.prepareStatement("update public.t set v = ? where id = ?")) {
+					for (long i = 1; i <= 8; i++) { s.setString(1, how); s.setLong(2, i); s.executeUpdate(); }
+				}
+				for (int parts = 1; parts <= 3; parts++)
+					try (PreparedStatement s = c.prepareStatement("select g from public.t, generate_series(1, 7) g where id = ? order by g")) {
+						s.setFetchSize(2);
+						s.setLong(1, 3L);
+						try (ResultSet r = s.executeQuery()) { for (int i = 0; i < parts * 2 - 1; i++) r.next(); check(mode + ": read in parts", r.getInt(1), parts * 2 - 1); }
+					}
+				if (how.equals("undone")) c.rollback(); else c.commit();
+			} catch (SQLException e) { said = "error " + e.getSQLState() + " " + e.getMessage(); c.rollback(); }
+			check(mode + ": the end of a transaction read in parts, " + how, said, "no error");
+			check(mode + ": what stands then", one(c, "select count(*) from public.t where id < 9 and v = ?", how), how.equals("undone") ? 0L : 8L);
+			c.commit();
+		}
+	}
+
 	public static void main(String[] a) throws Exception {
 		where = a[1];
 		for (String mode : new String[] {"extended", "extendedForPrepared", "simple"}) {
@@ -53,9 +75,10 @@ public class Check {
 					check(mode + ": rows in a transaction", got, List.of(5L, 6L, 7L));
 				}
 				c.commit();
+				ends(c, mode);
 			}
 		}
 		System.out.println(where + " jdbc: " + right + " right, " + wrong + " wrong");
-		System.exit(wrong > 0 || right < 30 ? 1 : 0);
+		System.exit(wrong > 0 || right < 60 ? 1 : 0);
 	}
 }

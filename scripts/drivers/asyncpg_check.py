@@ -76,6 +76,18 @@ async def main():
     except ZeroDivisionError:
         pass
     check("nothing of it stays", await first("select count(*) from public.t where v = 'lost'"), 0)
+    # What was read in parts, and a statement let go, before the end. The transaction is on both servers.
+    for how in ("kept", "undone"):
+        kept = await c.prepare("select 1 + $1::int")
+        tx = c.transaction()
+        await tx.start()
+        for i in range(1, 9):
+            await c.execute("update public.t set v = $2 where id = $1", i, how)
+        cur = await c.cursor("select g from public.t, generate_series(1, 7) g where id = $1 order by g", 3)
+        check("read in parts", [r[0] for r in await cur.fetch(2)], [1, 2])
+        del kept, cur
+        check("its end", await refused(tx.commit() if how == "kept" else tx.rollback()), "no error")
+        check("what stands then", await c.fetchval("select v from public.t where id = 3"), "kept")
     await c.copy_records_to_table("t", schema_name="public", records=[(i, f"c{i}") for i in range(100, 3100)])
     check("copy binary in", await first("select count(*) from public.t where v like 'c%'"), 3000)
     await c.copy_to_table("t", schema_name="public", source=io.BytesIO(b"5000\ttext\n5001\ttoo\n"))
@@ -98,7 +110,7 @@ async def main():
         check("its rows there", await c.fetchval("select count(*) from mine"), 2)
     await c.close()
     print(f"{WHERE} asyncpg: {right} right, {wrong} wrong")
-    sys.exit(1 if wrong or right < 32 else 0)
+    sys.exit(1 if wrong or right < 38 else 0)
 
 
 asyncio.run(main())

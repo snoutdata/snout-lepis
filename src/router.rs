@@ -1795,6 +1795,8 @@ impl Router {
 
 		// Messages whose statements name chunk tables: (message, its new text).
 		let mut due: Vec<(usize, String)> = Vec::new();
+		// The nodes of the portals this batch closes.
+		let mut closed: Vec<NodeId> = Vec::new();
 		for (mi, m) in batch.iter().enumerate() {
 			acc.msg = mi;
 			let analysed: Option<(Arc<Analysed>, Vec<ParamValue>)> = match m.tag {
@@ -1852,7 +1854,10 @@ impl Router {
 						&& !bound_here.contains(&name)
 						&& let Some(n) = self.portals.get(&name)
 					{
-						acc.targets.push(*n);
+						match m.tag {
+							b'C' => closed.push(*n),
+							_ => acc.targets.push(*n),
+						}
 					}
 					None
 				}
@@ -1910,6 +1915,17 @@ impl Router {
 					acc.targets.push(self.pinned.unwrap_or(self.home()));
 				}
 			}
+		}
+
+		// A driver that read in parts closes its portal in the batch that ends the transaction (pgJDBC with a
+		// fetch size). The end of one on several nodes closes it on each: that is still an end sent alone.
+		let end_alone = self.participants.len() > 1
+			&& matches!(acc.tx_verbs[..], [TxVerb::Commit | TxVerb::Rollback])
+			&& acc.statements == 0
+			&& acc.sessions.is_empty()
+			&& acc.targets.is_empty();
+		if !end_alone {
+			acc.targets.append(&mut closed);
 		}
 
 		// A catalog this router cannot confirm is current (live.rs `Freshness`): a statement that
@@ -2582,6 +2598,27 @@ impl Router {
 			"the table's chunks moved while this transaction ran; retry the transaction",
 		)
 		.message()
+	}
+
+	/// A Parse that Lepis answers itself: known to Lepis, held by no node yet. A later Bind parses it where it
+	/// goes.
+	fn remember(&mut self, parse: &Message) -> Result<(), WireError> {
+		let (name, sql) = parse_parse(&parse.body)?;
+		self.forget_derived(&name);
+		self.generation += 1;
+		for c in self.conns.values_mut() {
+			c.prepared.remove(&name);
+		}
+		self.statements.insert(
+			name,
+			Prepared {
+				generation: self.generation,
+				types: parse_param_types(&parse.body).unwrap_or_default(),
+				body: parse.body.clone(),
+				sql,
+			},
+		);
+		Ok(())
 	}
 
 	/// The client closed a statement. `told`, if any, is sent the Close itself; every other node that
@@ -4577,8 +4614,10 @@ impl Router {
 		// The answer, as Postgres gives it to a COMMIT or ROLLBACK.
 		let ready = Body::new().byte(b'I').message(b'Z');
 		let complete = Body::new().cstr(tag).message(b'C');
+		let mut over = false;
 		for m in batch {
 			match m.tag {
+				_ if over && m.tag != b'S' => {}
 				b'Q' => {
 					match &error {
 						Some(e) => self.out.extend_from_slice(&e.encode()),
@@ -4586,19 +4625,37 @@ impl Router {
 					}
 					self.out.extend_from_slice(&ready.encode());
 				}
-				b'P' => self
-					.out
-					.extend_from_slice(&Message::new(b'1', vec![]).encode()),
+				b'P' => {
+					self.remember(m)?;
+					self.out
+						.extend_from_slice(&Message::new(b'1', vec![]).encode());
+				}
 				b'B' => self
 					.out
 					.extend_from_slice(&Message::new(b'2', vec![]).encode()),
-				b'D' => self
-					.out
-					.extend_from_slice(&Message::new(b'n', vec![]).encode()),
+				b'D' => {
+					if m.body.first() == Some(&b'S') {
+						let none = Body::new().bytes(&0u16.to_be_bytes());
+						self.out.extend_from_slice(&none.message(b't').encode());
+					}
+					self.out
+						.extend_from_slice(&Message::new(b'n', vec![]).encode());
+				}
 				b'E' => match &error {
-					Some(e) => self.out.extend_from_slice(&e.encode()),
+					// Nothing after an error is carried out, or answered, before the Sync.
+					Some(e) => {
+						self.out.extend_from_slice(&e.encode());
+						over = true;
+					}
 					None => self.out.extend_from_slice(&complete.encode()),
 				},
+				b'C' => {
+					if m.body.first() == Some(&b'S') {
+						self.close_statement(&cstr(&m.body[1..]), None);
+					}
+					self.out
+						.extend_from_slice(&Message::new(b'3', vec![]).encode());
+				}
 				b'S' => self.out.extend_from_slice(&ready.encode()),
 				_ => {}
 			}

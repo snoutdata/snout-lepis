@@ -31,7 +31,18 @@ const cur = c.query(new Cursor('select id::int as id from public.t where id = $1
 check('a cursor', await cur.read(10), [{ id: 8 }]);
 await cur.close();
 await c.query('commit');
+// Read in parts, and the end queued behind its close. The transaction is on both servers.
+for (const how of ['kept', 'undone']) {
+	await c.query('begin');
+	for (const i of [1, 2, 3, 4, 5, 6, 7, 8]) await c.query({ name: 'u', text: 'update public.t set v = $1 where id = $2', values: [how, i] });
+	const part = c.query(new Cursor('select g from public.t, generate_series(1, 7) g where id = $1 order by g', [3]));
+	check('read in parts', await part.read(2), [{ g: 1 }, { g: 2 }]);
+	const closed = part.close();
+	check('its end', await q(how === 'kept' ? { name: 'end', text: 'commit' } : 'rollback'), undefined);
+	await closed;
+	check('what stands then', await q('select v from public.t where id = $1', [3]), 'kept');
+}
 check('at the end', await q('select v from public.t where id = $1', [9]), 'row 9');
 await c.end();
 console.log(`${where} pg: ${right} right, ${wrong} wrong`);
-process.exit(wrong || right < 10 ? 1 : 0);
+process.exit(wrong || right < 16 ? 1 : 0);
