@@ -6,6 +6,7 @@ mod common;
 
 use common::raw::*;
 use common::*;
+use lepis::wire::Message;
 
 /// What drivers and pools send to clean a session's settings, by itself or glued to the next statement,
 /// reaches every server the session used: DISCARD ALL (.NET's pool, PgBouncer's), RESET ALL.
@@ -202,6 +203,54 @@ async fn a_session_is_cleaned_on_every_server() {
 			s.each(&["begin", "reset all", a, bb, "commit"]),
 		),
 	]);
+	// Several Syncs in one write: what each part set stands or falls with that part alone.
+	let bad = "set work_mem = 'nonsense'";
+	let mem = "set work_mem = '7MB'";
+	for (name, parts) in [
+		("a SET, then one that fails", vec![vec![set], vec![bad]]),
+		("one that fails, then a SET", vec![vec![bad], vec![set]]),
+		(
+			"a part that fails after its SET, then a SET",
+			vec![vec![set, "select 1/0"], vec![mem]],
+		),
+		(
+			"a SET, RESET ALL, a SET",
+			vec![vec![set], vec!["reset all"], vec![mem]],
+		),
+		(
+			"a SET, a RESET ALL that is taken back, a SET",
+			vec![vec![set], vec!["reset all", "select 1/0"], vec![mem]],
+		),
+		(
+			"each before a read on another server",
+			vec![
+				vec![set],
+				vec![zb],
+				vec!["reset all"],
+				vec![zc],
+				vec![mem],
+				vec![zb],
+			],
+		),
+	] {
+		let one_write: Vec<Message> = (parts.iter())
+			.flat_map(|part| {
+				(part.iter())
+					.flat_map(|sql| run("", sql, &[]))
+					.chain([sync()])
+					.collect::<Vec<_>>()
+			})
+			.collect();
+		// On connections the session has used before, and on fresh ones.
+		for before in [vec![], vec![za, zb, zc]] {
+			let name: &'static str =
+				Box::leak(format!("in one write: {name} ({} used)", before.len()).into());
+			let mut writes = s.each(&before);
+			writes.push(one_write.clone());
+			writes.extend(s.each(&[zb, za, zc]));
+			cases.push((name, writes));
+		}
+	}
 	for (_, address) in node_ids(&b)
 		.iter()
 		.chain([&(NodeId(0), b.reference.clone())])
