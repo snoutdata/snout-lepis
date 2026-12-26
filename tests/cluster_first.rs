@@ -723,7 +723,65 @@ async fn what_comes_before_the_first_statement_is_answered_as_postgres_does() {
 			where tenant_id = {t} and order_id = 1"
 		))
 	};
+	let isolation_there = |t: i64| {
+		s(&format!(
+			"select current_setting('transaction_isolation') from oracle.orders \
+			where tenant_id = {t} and order_id = 1"
+		))
+	};
 	let far: Vec<Case> = vec![
+		// Prepared before, so the batch that runs them does not have their text.
+		(
+			"a BEGIN prepared under a name, on two data servers",
+			vec![
+				asks("b", "begin isolation level repeatable read"),
+				runs("b"),
+				isolation_there(tb),
+				isolation_there(tc),
+				s("commit"),
+			],
+		),
+		(
+			"a SET prepared under a name, on another server",
+			vec![
+				asks("z", "set timezone = 'UTC+3'"),
+				asks("m", "set work_mem = '3MB'"),
+				runs("z"),
+				set_there(tb),
+				s("begin"),
+				marked(tb),
+				runs("m"),
+				set_there(tc),
+				s("commit"),
+				set_there(tb),
+			],
+		),
+		(
+			"savepoints prepared under a name, and what they took back, on another server",
+			vec![
+				asks("sp", "savepoint a"),
+				asks("z", "set timezone = 'UTC+3'"),
+				asks("rb", "rollback to a"),
+				s("begin"),
+				runs("sp"),
+				runs("z"),
+				runs("rb"),
+				s("commit"),
+				set_there(tc),
+			],
+		),
+		(
+			"COMMIT AND CHAIN prepared under a name, and what it kept, on another server",
+			vec![
+				asks("ch", "commit and chain"),
+				s("begin isolation level repeatable read"),
+				s("set timezone = 'UTC+3'"),
+				runs("ch"),
+				isolation_there(tb),
+				s("rollback"),
+				set_there(tc),
+			],
+		),
 		(
 			"a savepoint on a data server",
 			vec![

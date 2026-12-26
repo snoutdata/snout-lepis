@@ -1172,7 +1172,7 @@ impl Router {
 			Plan::Node {
 				node,
 				sessions,
-				rolls_back,
+				tx_verbs,
 				begin: None,
 				join: false,
 			} if sessions.is_empty() => match self.replica_for(node).await {
@@ -1180,7 +1180,7 @@ impl Router {
 					Plan::Node {
 						node: r,
 						sessions,
-						rolls_back,
+						tx_verbs,
 						begin: None,
 						join: false,
 					},
@@ -1190,7 +1190,7 @@ impl Router {
 					Plan::Node {
 						node,
 						sessions,
-						rolls_back,
+						tx_verbs,
 						begin: None,
 						join: false,
 					},
@@ -2118,7 +2118,7 @@ impl Router {
 			return Ok(Plan::Node {
 				node: p,
 				sessions,
-				rolls_back: tx_verbs.contains(&TxVerb::Rollback),
+				tx_verbs,
 				begin: None,
 				join: false,
 			});
@@ -2200,19 +2200,18 @@ impl Router {
 			}));
 		}
 
-		let rolls_back = tx_verbs.contains(&TxVerb::Rollback);
 		match (node, self.pinned) {
 			(Some(n), _) => Ok(Plan::Node {
 				node: n,
 				sessions,
-				rolls_back,
+				tx_verbs,
 				begin: self.unbound_begin.clone(),
 				join,
 			}),
 			(None, Some(p)) => Ok(Plan::Node {
 				node: p,
 				sessions,
-				rolls_back,
+				tx_verbs,
 				begin: None,
 				join: false,
 			}),
@@ -2231,7 +2230,7 @@ impl Router {
 				Ok(Plan::Node {
 					node: home,
 					sessions,
-					rolls_back,
+					tx_verbs,
 					begin: self.unbound_begin.clone(),
 					join: false,
 				})
@@ -2264,7 +2263,7 @@ impl Router {
 			Plan::Node {
 				node,
 				sessions,
-				rolls_back,
+				tx_verbs,
 				begin,
 				join,
 			} => {
@@ -2282,7 +2281,12 @@ impl Router {
 					self.tx_begin = Some(b.clone());
 					self.internal(node, &b).await?;
 				}
-				let runs = self.batch_runs(&batch);
+				// A query's text may be long, and is not read again.
+				let runs = if tx_verbs.is_empty() && sessions.is_empty() {
+					Vec::new()
+				} else {
+					self.batch_runs(&batch)
+				};
 				let opens_tx = runs.iter().any(|sql| {
 					self.analyze(sql)
 						.as_ref()
@@ -2315,6 +2319,7 @@ impl Router {
 					}
 				}
 				let next = self.next_block(&runs);
+				let rolls_back = tx_verbs.contains(&TxVerb::Rollback);
 				self.forward(node, batch, rolls_back, next).await?;
 				self.copy_roles().await
 			}
@@ -7640,7 +7645,8 @@ enum Plan {
 	Node {
 		node: NodeId,
 		sessions: Vec<(SessionVerb, String)>,
-		rolls_back: bool,
+		/// Of the transaction control in it.
+		tx_verbs: Vec<TxVerb>,
 		begin: Option<String>,
 		/// The open transaction takes in this node first.
 		join: bool,
