@@ -36,9 +36,11 @@ with psycopg.connect(DSN, prepare_threshold=None if two else 0) as c:
     for how in ("kept", "undone"):
         for i in range(1, 9):
             c.execute("update public.t set v = %s where id = %s", (how, i))
-        part = c.cursor("part")
-        part.execute("select g from public.t, generate_series(1, 7) g where id = %s order by g", (3,))
-        check("read in parts", part.fetchmany(2), [(1,), (2,)])
+        # A cluster refuses DECLARE CURSOR.
+        if not two:
+            part = c.cursor("part")
+            part.execute("select g from public.t, generate_series(1, 7) g where id = %s order by g", (3,))
+            check("read in parts", part.fetchmany(2), [(1,), (2,)])
         said = "no error"
         try:
             c.commit() if how == "kept" else c.rollback()
@@ -142,4 +144,4 @@ for auto in (True, False):
         check(f"{how}: a copy given up", cur.execute("select count(*) from public.t where v = 'never'").fetchone(), (0,))
         c.commit()
 print(f"{WHERE} psycopg: {right} right, {wrong} wrong")
-sys.exit(1 if wrong or right < 42 else 0)
+sys.exit(1 if wrong or right < (40 if two else 44) else 0)

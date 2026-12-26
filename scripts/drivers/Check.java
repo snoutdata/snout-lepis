@@ -38,8 +38,10 @@ public class Check {
 				if (how.equals("undone")) c.rollback(); else c.commit();
 			} catch (SQLException e) { said = "error " + e.getSQLState() + " " + e.getMessage(); c.rollback(); }
 			check(mode + ": the end of a transaction read in parts, " + how, said, "no error");
+			// Outside a transaction: with its BEGIN in one batch a read of several servers is refused.
+			c.setAutoCommit(true);
 			check(mode + ": what stands then", one(c, "select count(*) from public.t where id < 9 and v = ?", how), how.equals("undone") ? 0L : 8L);
-			c.commit();
+			c.setAutoCommit(false);
 		}
 	}
 
