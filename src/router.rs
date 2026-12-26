@@ -3255,9 +3255,15 @@ impl Router {
 			d.fields.clone()
 		};
 
-		// 2. The worker (unchanged on one node: that is only EXPLAIN), on every node.
+		// 2. The worker, on every node. Unchanged on one: EXPLAIN, whose rows are Lepis's own text, or a join
+		// whose rows were all brought there, answered as the client asked for it.
 		let (worker, formats, planned) = if nodes.len() == 1 {
-			(sql.clone(), vec![0i16], None)
+			let formats = if explain {
+				vec![0i16]
+			} else {
+				result_formats.clone()
+			};
+			(sql.clone(), formats, None)
 		} else {
 			// Planned once; if a compared column's type is unknown, the worker is described and
 			// planned again, so a collation is asked for only where the type has one.

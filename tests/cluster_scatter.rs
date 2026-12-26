@@ -591,3 +591,42 @@ async fn a_join_on_other_columns_is_repartitioned() {
 		assert!(!super_.get::<_, bool>(0));
 	}
 }
+
+/// Small tables joined on one server: the answer has the format the client asked for, not text under another
+/// name. The first number is as long in text as in binary, so a wrong one is no error to a driver.
+#[tokio::test]
+async fn a_join_on_one_server_answers_in_the_format_asked_for() {
+	let b = need_bed!();
+	let lepis = start_lepis(&b).await;
+	let reference = connect(&b.reference, "lepis_app", "app-pw").await;
+	let c = connect(&lepis, "lepis_app", "app-pw").await;
+	let mut wrong = Vec::new();
+	for sql in [
+		"select 10000000 + o.order_id as n, o.tenant_id, e.kind from oracle.orders o \
+		join oracle.events e on e.seq = o.order_id order by 1, 2, 3 limit 5",
+		"select count(*), sum(o.total_cents), min(o.status) from oracle.orders o join oracle.events e on e.seq = o.order_id",
+		"select o.order_id::int4 + 1000 as n from oracle.orders o join oracle.events e on e.seq = o.order_id order by 1 limit 5",
+		// With itself: neither side can be sent to the other's servers.
+		"select 10000000 + o.order_id as n, p.order_id from oracle.orders o join oracle.orders p on p.order_id = o.order_id + 1 \
+		order by 1, 2 limit 5",
+		"select 1000 + o.order_id::int4 as n from oracle.orders o join oracle.orders p on p.order_id = o.order_id + 1 order by 1 limit 5",
+		// A window over every row, which no server can answer alone.
+		"select o.order_id, row_number() over (order by o.tenant_id, o.order_id) from oracle.orders o order by 2 limit 5",
+	] {
+		let want = binary(&reference, sql, &[], true).await;
+		assert!(want.as_ref().is_ok_and(|r| !r.is_empty()), "{want:?}");
+		let got = binary(&c, sql, &[], true).await;
+		if got != want {
+			wrong.push(format!("{sql}:\n  reference {want:?}\n  cluster   {got:?}"));
+		}
+		if sql.starts_with("select 10000000") {
+			let number = |r: &[tokio_postgres::Row]| r[0].get::<_, i64>(0);
+			println!(
+				"the first number: {} on one Postgres, {} here",
+				number(&reference.query(sql, &[]).await.unwrap()),
+				number(&c.query(sql, &[]).await.unwrap())
+			);
+		}
+	}
+	assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
