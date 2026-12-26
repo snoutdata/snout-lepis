@@ -6,6 +6,8 @@
 # Postgres first, so a check that is wrong itself shows; then against a router with one server, and with
 # two servers, the table's rows on both. What a cluster refuses on two servers (several rows' statements
 # in one batch, 0A000) is checked as a refusal: said at once, and the connection good after it.
+# On the way to the plain Postgres drivers/ends.py writes down what each driver sends with the end of a
+# transaction (ends.log): something new fails the run.
 #
 #   bash scripts/it-drivers.sh [major] [router image]
 #
@@ -27,7 +29,7 @@ cleanup() {
 	within_off
 	for r in one two; do docker logs "$run-r$r" > "$logs/router-$r.log" 2>&1 || true; done
 	docker ps -aq -f "name=^$run-c-" | xargs docker rm -f >/dev/null 2>&1 || true
-	docker rm -fv "${all[@]}" >/dev/null 2>&1 || true
+	docker rm -fv "${all[@]}" "$run-ends" >/dev/null 2>&1 || true
 	docker network rm "$net" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
@@ -46,7 +48,7 @@ images=()
 client asyncpg <<'F' &
 FROM python:3.12-alpine
 RUN pip install --no-cache-dir asyncpg==0.30.0
-COPY asyncpg_check.py /
+COPY asyncpg_check.py ends.py /
 ENTRYPOINT ["python", "/asyncpg_check.py"]
 F
 images+=($!)
@@ -156,12 +158,17 @@ one() { # <driver> <where> <host>
 	grep -E '^WRONG|right, ' "$logs/$1-$2.log" || { echo "WRONG $2 $1 said nothing: $(tail -2 "$logs/$1-$2.log" | tr '\n' ' ')"; echo "$1 $2" >> "$logs/failed"; }
 }
 rm -f "$logs/failed" "$logs"/*.late
+docker run -d --name "$run-ends" --network "$net" --entrypoint python "$(cat "$logs/asyncpg.image")" /ends.py 5432 "$run-plain" 5432 >/dev/null
+for i in $(seq 1 40); do docker logs "$run-ends" 2>&1 | grep -q listening && break; [ "$i" = 40 ] && fail "drivers/ends.py did not start: $(docker logs "$run-ends" 2>&1 | tail -2)"; sleep 0.25; done
 # The drivers one after another in each place (they share the table), the places at the same time.
-for w in "plain $run-plain" "one-server $run-rone" "two-servers $run-rtwo"; do
+for w in "plain $run-ends" "one-server $run-rone" "two-servers $run-rtwo"; do
 	(for d in "${drivers[@]}"; do one "$d" $w; done) &
 done
 wait
 rows="$(on "$run-two2" -c "select count(*) from pg_class where relname like 't%' and relkind = 'r' and pg_relation_size(oid) > 0")"
 [ "$rows" -gt 0 ] || fail "the second server never held a row, so 'two servers' showed nothing"
+docker logs "$run-ends" > "$logs/ends.log" 2>&1
+grep -q '^known ' "$logs/ends.log" || fail "no end of a transaction seen: $(tail -2 "$logs/ends.log")"
+! grep '^NEW ' "$logs/ends.log" || fail "a driver sends that with the end of a transaction, and tests/cluster_portal.rs has no case of it"
 [ ! -s "$logs/failed" ] || fail "not as Postgres: $(sort -u "$logs/failed" | paste -sd, -) (logs in $logs)"
 echo "OK: ${drivers[*]}, on one server and on two, as on a plain Postgres (logs in $logs)"
