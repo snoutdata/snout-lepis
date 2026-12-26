@@ -45,10 +45,12 @@ within 300 "the servers' start"
 "$engine" run -d --name "$pg" --network "$net" -e POSTGRES_PASSWORD=x \
 	-e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 -e POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 \
 	"docker.io/library/postgres:$major" -c password_encryption=scram-sha-256 >/dev/null
-# The oracle's reference: a separate plain Postgres holding the same data (tests/oracle.rs).
+# The oracle's reference: a separate plain Postgres holding the same data (tests/oracle.rs). It takes
+# PREPARE TRANSACTION as the cluster's servers do, which cluster_first.rs compares.
 "$engine" run -d --name "$ref" --network "$net" -e POSTGRES_PASSWORD=x \
 	-e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 -e POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 \
-	"docker.io/library/postgres:$major" -c password_encryption=scram-sha-256 >/dev/null
+	"docker.io/library/postgres:$major" -c password_encryption=scram-sha-256 \
+	-c max_prepared_transactions=64 >/dev/null
 for c in "${cluster[@]}"; do
 	"$engine" run -d --name "$c" --network "$net" -e POSTGRES_PASSWORD=x \
 		-e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 -e POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 \
