@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Real drivers through a cluster's router: asyncpg, pgx, pgJDBC, node-postgres and psycopg 3 with its
-# pipeline mode. Each does what its users do (prepared statements, cursors, batches, COPY both ways,
-# errors in the middle) and says what is not as Postgres answers it. The same checks run against a plain
+# pipeline mode, and the nested transactions of Django and Rails. Each does what its users do (prepared
+# statements, cursors, batches, COPY both ways, errors in the middle, savepoints) and says what is not as
+# Postgres answers it. The same checks run against a plain
 # Postgres first, so a check that is wrong itself shows; then against a router with one server, and with
 # two servers, the table's rows on both. What a cluster refuses on two servers (several rows' statements
 # in one batch, 0A000) is checked as a refusal: said at once, and the connection good after it.
@@ -81,6 +82,20 @@ COPY check.mjs .
 ENTRYPOINT ["node", "check.mjs"]
 F
 images+=($!)
+client django <<'F' &
+FROM python:3.12-slim
+RUN pip install --no-cache-dir django==6.1.4 'psycopg[binary]==3.3.11'
+COPY django_check.py /
+ENTRYPOINT ["python", "/django_check.py"]
+F
+images+=($!)
+client rails <<'F' &
+FROM ruby:3.4
+RUN gem install --silent --no-document activerecord:8.1.4.1 pg:1.7.1
+COPY rails_check.rb /
+ENTRYPOINT ["ruby", "/rails_check.rb"]
+F
+images+=($!)
 docker network create "$net" >/dev/null
 for n in plain one two two2; do
 	docker run -d --name "$run-$n" --network "$net" -e POSTGRES_PASSWORD=x -e POSTGRES_DB=app \
@@ -94,7 +109,7 @@ for n in plain one two two2; do
 		select format('create role app login password %L', :'app') \gexec
 		grant create on schema public to app" | on "$run-$n" -v svc="$svc_pw" -v app="$app_pw"
 done
-for n in plain one two; do on "$run-$n" -c "set role app; create table public.t (id bigint primary key, v text)"; done
+for n in plain one two; do on "$run-$n" -c "set role app; create table public.t (id bigint primary key, v text); create table public.nested (id bigint primary key)"; done
 for n in one two; do
 	for f in catalog.sql catalog_2pc.sql catalog_jobs.sql; do on "$run-$n" -f - < "$src/$f" >/dev/null 2>&1; done
 	on "$run-$n" -c "insert into lepis.node (id, name, host, port, dbname, sslmode, kind, state, server_version_num, labels)
@@ -123,12 +138,13 @@ op() {
 op "{\"op\":\"node.add\",\"name\":\"n2\",\"host\":\"$run-two2\",\"port\":5432,\"dbname\":\"app\",\"sslmode\":\"disable\"}"
 op '{"op":"keyspace.create","name":"k","key_type":"bigint","ranges":2,"nodes":["home","n2"]}'
 op '{"op":"table.distribute","table":"public.t","column":"id","keyspace":"k","chunks":4}'
+op '{"op":"table.distribute","table":"public.nested","column":"id","keyspace":"k","chunks":4}'
 for i in "${images[@]}"; do wait "$i" || fail "a driver's image was not made"; done
-IFS=, read -r -a drivers <<<"${ONLY:-asyncpg,psycopg,pgx,jdbc,pg}"
+IFS=, read -r -a drivers <<<"${ONLY:-asyncpg,psycopg,pgx,jdbc,pg,django,rails}"
 one() { # <driver> <where> <host>
 	local dsn="postgres://app:$app_pw@$3:5432/app"
 	[ "$1" = jdbc ] && dsn="jdbc:postgresql://$3:5432/app?user=app&password=$app_pw"
-	[[ "$1" =~ ^(pgx|psycopg)$ ]] && dsn="$dsn?sslmode=disable"
+	[[ "$1" =~ ^(pgx|psycopg|rails)$ ]] && dsn="$dsn?sslmode=disable"
 	# A driver that hangs is stopped: each needs a few seconds.
 	local c="$run-c-$1-$2" watch
 	docker create --name "$c" --network "$net" "$(cat "$logs/$1.image")" "$dsn" "$2" >/dev/null

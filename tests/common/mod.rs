@@ -4,6 +4,9 @@
 //! never depend on each other's state.
 #![allow(dead_code)]
 
+#[path = "raw.rs"]
+pub mod raw;
+
 pub use std::collections::HashMap;
 use std::sync::OnceLock;
 

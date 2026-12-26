@@ -17,8 +17,8 @@
 use pg_query::NodeEnum;
 use pg_query::protobuf::{
 	AExprKind, BoolExprType, ColumnRef, DeleteStmt, DiscardMode, InsertStmt, JoinType, Node,
-	NullTestType, ObjectType, RangeVar, SelectStmt, SetOperation, SubLinkType, TransactionStmtKind,
-	UpdateStmt, VariableSetKind, WithClause, a_const,
+	NullTestType, ObjectType, RangeVar, SelectStmt, SetOperation, SubLinkType, TransactionStmt,
+	TransactionStmtKind, UpdateStmt, VariableSetKind, WithClause, a_const,
 };
 
 use crate::catalog::{Catalog, RelationKind, RelationName};
@@ -2009,6 +2009,52 @@ pub fn jwt_claims(sql: &str, params: &[crate::route::ParamValue]) -> Option<(Str
 	}
 }
 
+/// COMMIT AND CHAIN, ROLLBACK AND CHAIN: the next transaction begins with it.
+pub fn chains(sql: &str) -> bool {
+	control(sql, |t| t.chain.then_some(())).is_some()
+}
+
+/// The tag Postgres answers a BEGIN with, by the word it was written with. None: it is none.
+pub fn begins(sql: &str) -> Option<&'static str> {
+	control(sql, |t| {
+		match TransactionStmtKind::try_from(t.kind).ok()? {
+			TransactionStmtKind::TransStmtBegin => Some("BEGIN"),
+			TransactionStmtKind::TransStmtStart => Some("START TRANSACTION"),
+			_ => None,
+		}
+	})
+}
+
+/// What a statement does with a savepoint, by its name.
+pub enum Savepoint {
+	Made(String),
+	BackTo(String),
+	Released(String),
+}
+
+pub fn savepoint(sql: &str) -> Option<Savepoint> {
+	control(sql, |t| {
+		let name = t.savepoint_name.clone();
+		match TransactionStmtKind::try_from(t.kind).ok()? {
+			TransactionStmtKind::TransStmtSavepoint => Some(Savepoint::Made(name)),
+			TransactionStmtKind::TransStmtRollbackTo => Some(Savepoint::BackTo(name)),
+			TransactionStmtKind::TransStmtRelease => Some(Savepoint::Released(name)),
+			_ => None,
+		}
+	})
+}
+
+/// The first of what `of` says of the transaction statements in a text.
+fn control<T>(sql: &str, of: impl Fn(&TransactionStmt) -> Option<T>) -> Option<T> {
+	let parsed = pg_query::parse(sql).ok()?;
+	parsed.protobuf.stmts.iter().find_map(|s| {
+		match s.stmt.as_deref().and_then(|n| n.node.as_ref())? {
+			NodeEnum::TransactionStmt(t) => of(t),
+			_ => None,
+		}
+	})
+}
+
 /// What a statement leaves behind in the node's session that Lepis cannot carry to another
 /// backend, for transaction pooling (where the next transaction may run on another backend):
 /// a name for it, or None. Session SETs and prepared statements are not here: Lepis replays
@@ -2352,6 +2398,43 @@ mod tests {
 	}
 
 	// Rule 1: statements and their text.
+
+	#[test]
+	fn transaction_control_is_told_by_what_it_does_not_by_its_words() {
+		for sql in [
+			"commit and chain",
+			"ROLLBACK WORK /* x */ AND CHAIN",
+			"end and chain",
+		] {
+			assert!(chains(sql), "{sql}");
+		}
+		for sql in [
+			"commit and no chain",
+			"commit",
+			"select 'and chain'",
+			"begin",
+			"selec",
+		] {
+			assert!(!chains(sql), "{sql}");
+		}
+		assert_eq!(begins("begin read only"), Some("BEGIN"));
+		assert_eq!(begins("start transaction"), Some("START TRANSACTION"));
+		assert_eq!(begins("commit prepared 'begin'"), None);
+		assert!(matches!(savepoint("savepoint a"), Some(Savepoint::Made(n)) if n == "a"));
+		assert!(
+			matches!(savepoint("rollback to \"A b\""), Some(Savepoint::BackTo(n)) if n == "A b")
+		);
+		assert!(
+			matches!(savepoint("release savepoint a"), Some(Savepoint::Released(n)) if n == "a")
+		);
+		for sql in [
+			"rollback",
+			"prepare transaction 'a'",
+			"rollback prepared 'a'",
+		] {
+			assert!(savepoint(sql).is_none(), "{sql}");
+		}
+	}
 
 	#[test]
 	fn a_parse_error_is_a_syntax_error() {

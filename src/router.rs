@@ -36,7 +36,7 @@ use std::sync::Arc;
 
 use tokio::io::AsyncWriteExt;
 
-use crate::analyze;
+use crate::analyze::{self, Savepoint};
 use crate::backend::{self, Backend, BackendError, BoxStream};
 use crate::catalog::{Catalog, Node, NodeId};
 use crate::chunk;
@@ -53,9 +53,11 @@ use crate::server::App;
 use crate::twopc;
 use crate::wire::{self, Body, ErrorFields, Message, WireError};
 
+mod block;
 mod join_exec;
 mod pipeline;
 
+use block::Block;
 use pipeline::Turned;
 
 /// `"schema"."table"`.
@@ -125,6 +127,8 @@ struct InFlight {
 	swallow: VecDeque<bool>,
 	/// The batch ROLLed BACK (for the SET bookkeeping).
 	rolls_back: bool,
+	/// The transaction it leaves open after the end of the one before it.
+	next: Option<Block>,
 	/// A read sent to a replica: its answers are held back until its ReadyForQuery, so one the
 	/// replica refuses as a write (25006) is run again on the primary unseen (replica.rs).
 	retry: Option<Retry>,
@@ -196,6 +200,8 @@ pub struct Router {
 	portals: HashMap<String, NodeId>,
 	sets: Vec<String>,
 	pending_sets: Vec<String>,
+	/// The open transaction's savepoints, each with how many of `pending_sets` were before it.
+	saves: Vec<(String, usize)>,
 	search_path: Vec<String>,
 	/// Statement text → its analysis, for the catalog epoch and search_path it was made under
 	/// (`analysed_for`): a prepared statement's Bind or a repeated query never parses again.
@@ -330,6 +336,7 @@ impl Router {
 			portals: HashMap::new(),
 			sets: Vec::new(),
 			pending_sets: Vec::new(),
+			saves: Vec::new(),
 			search_path: vec!["public".into()],
 			analysed: Default::default(),
 			analysed_for: Default::default(),
@@ -637,7 +644,7 @@ impl Router {
 					crate::timing::record(done.node, done.sent.elapsed());
 				}
 				let status = m.body.first().copied().unwrap_or(b'I');
-				self.after_ready(done.node, status, done.rolls_back);
+				self.after_ready(done.node, status, done.rolls_back, done.next);
 				self.copy_in = None;
 				if let Some(f) = self.flushing.take() {
 					self.flush_answered(f).await?;
@@ -677,7 +684,7 @@ impl Router {
 		self.replica_down(n);
 		self.ensure_conn(retry.primary).await?;
 		self.catch_up_sets(retry.primary).await?;
-		self.forward(retry.primary, retry.batch, false).await
+		self.forward(retry.primary, retry.batch, false, None).await
 	}
 
 	/// A replica whose connection broke: its session is dropped, and it serves no read until its
@@ -719,10 +726,10 @@ impl Router {
 					self.wrote = true;
 					self.ensure_conn(retry.primary).await?;
 					self.catch_up_sets(retry.primary).await?;
-					return self.forward(retry.primary, retry.batch, false).await;
+					return self.forward(retry.primary, retry.batch, false, None).await;
 				}
 				let status = m.body.first().copied().unwrap_or(b'I');
-				self.after_ready(done.node, status, done.rolls_back);
+				self.after_ready(done.node, status, done.rolls_back, done.next);
 				self.out.extend_from_slice(&retry.held);
 				put_message(&mut self.out, &m);
 				return Ok(());
@@ -762,7 +769,7 @@ impl Router {
 				self.flush_due = true;
 				crate::timing::record(done.node, done.sent.elapsed());
 				let status = m.body.first().copied().unwrap_or(b'I');
-				self.after_ready(done.node, status, done.rolls_back);
+				self.after_ready(done.node, status, done.rolls_back, done.next);
 				if replan.moved && status == b'I' && replan.tries < REPLAN_TRIES {
 					tracing::info!(
 						node = %done.node,
@@ -849,26 +856,19 @@ impl Router {
 		})
 	}
 
-	fn after_ready(&mut self, node: NodeId, status: u8, rolled_back: bool) {
-		let failed = self.tx_status == b'E';
+	fn after_ready(&mut self, node: NodeId, status: u8, rolled_back: bool, next: Option<Block>) {
+		let undone = rolled_back || self.tx_status == b'E';
 		self.tx_status = status;
 		self.committing = false;
+		// That transaction is over, and the next one is open there: AND CHAIN, or a BEGIN sent with its end.
+		if let Some(next) = next
+			&& status == b'T'
+		{
+			self.begin_next(node, next, undone);
+		}
 		match status {
 			b'I' => {
-				// The transaction is over: its SETs stand if it committed, and the node that ran
-				// them already has them.
-				if rolled_back || failed {
-					self.pending_sets.clear();
-				} else if !self.pending_sets.is_empty() {
-					let up_to_date = self
-						.conns
-						.get(&node)
-						.is_some_and(|c| c.sets_applied == self.sets.len());
-					self.sets.append(&mut self.pending_sets);
-					if up_to_date && let Some(c) = self.conns.get_mut(&node) {
-						c.sets_applied = self.sets.len();
-					}
-				}
+				self.settle_pending(node, undone);
 				self.end_tx_state();
 			}
 			_ => {
@@ -976,7 +976,7 @@ impl Router {
 			};
 			let target = match &plan {
 				Plan::Node { node, .. } => Some(*node),
-				Plan::Local { .. }
+				Plan::Local
 				| Plan::Refuse(_)
 				| Plan::Gather { .. }
 				| Plan::Join { .. }
@@ -1028,7 +1028,7 @@ impl Router {
 					self.replica_down(at);
 					self.ensure_conn(primary).await?;
 					self.catch_up_sets(primary).await?;
-					self.forward(primary, batch, false).await?;
+					self.forward(primary, batch, false, None).await?;
 				}
 				(Err(e), _, _) => return Err(e),
 			}
@@ -1134,7 +1134,7 @@ impl Router {
 			return (plan, None);
 		}
 		let reads = match &plan {
-			Plan::Refuse(_) | Plan::Local { .. } => true,
+			Plan::Refuse(_) | Plan::Local => true,
 			_ => self
 				.batch_statements(batch)
 				.is_some_and(|s| self.batch_reads(&s)),
@@ -1701,7 +1701,7 @@ impl Router {
 			Plan::EndTx { .. }
 			| Plan::Job(_)
 			| Plan::NeedIndexOwners(_)
-			| Plan::Local { .. }
+			| Plan::Local
 			| Plan::Refuse(_) => Vec::new(),
 		};
 		nodes.into_iter().find_map(|id| {
@@ -2086,6 +2086,41 @@ impl Router {
 			.find(|v| matches!(v, TxVerb::Commit | TxVerb::Rollback))
 			.copied();
 		let multi = self.participants.len() > 1;
+		// Nothing to run in a transaction that failed (a Sync of its own, a statement closed, an empty
+		// string): that is no error, and Lepis answers, for one of its nodes may not have failed. An empty
+		// statement that is bound is one, in Postgres.
+		let nothing = statements == 0
+			&& !data && tx_verbs.is_empty()
+			&& sessions.is_empty()
+			&& node.is_none();
+		if self.tx_status == b'E'
+			&& ((batch.iter()).all(|m| matches!(m.tag, b'C' | b'S' | b'H'))
+				|| nothing && (batch.iter()).all(|m| m.tag == b'Q') && self.begun(batch).is_some())
+		{
+			return Ok(Plan::Local);
+		}
+		// A transaction that failed on its only server: Postgres knows what still runs in it. Its end alone
+		// goes on below, and after one in the same batch only what that server has may follow.
+		if self.tx_status == b'E'
+			&& !multi && let Some(p) = self.pinned
+			&& match ends {
+				None => true,
+				Some(_) => {
+					node.is_none_or(|n| n == p)
+						&& (data
+							|| !sessions.is_empty()
+							|| tx_verbs.len() > 1 || (self.batch_runs(batch).iter())
+							.any(|sql| analyze::chains(sql)))
+				}
+			} {
+			return Ok(Plan::Node {
+				node: p,
+				sessions,
+				rolls_back: tx_verbs.contains(&TxVerb::Rollback),
+				begin: None,
+				join: false,
+			});
+		}
 		if multi && tx_verbs.contains(&TxVerb::Other) {
 			return Ok(Plan::Refuse(route::Refusal {
 				code: route::NOT_ACROSS_NODES,
@@ -2103,16 +2138,7 @@ impl Router {
 					hint: "Send COMMIT (or ROLLBACK) as a statement of its own.".into(),
 				}));
 			}
-			let chain = batch.iter().any(|m| {
-				let sql = match m.tag {
-					b'Q' => cstr(&m.body),
-					b'P' => parse_parse(&m.body).map(|(_, s)| s).unwrap_or_default(),
-					_ => String::new(),
-				}
-				.to_ascii_lowercase();
-				sql.contains("and chain") && !sql.contains("and no chain")
-			});
-			if chain {
+			if (self.batch_runs(batch).iter()).any(|sql| analyze::chains(sql)) {
 				return Ok(Plan::Refuse(route::Refusal {
 					code: route::NOT_ACROSS_NODES,
 					message:
@@ -2124,11 +2150,6 @@ impl Router {
 			return Ok(Plan::EndTx {
 				commit: v == TxVerb::Commit,
 			});
-		}
-		// Nothing to run in a transaction that failed (a Sync of its own, a statement closed): that is
-		// no error, and Lepis answers, for one of its nodes may not have failed.
-		if self.tx_status == b'E' && (batch.iter()).all(|m| matches!(m.tag, b'C' | b'S' | b'H')) {
-			return Ok(Plan::Local { tx_verbs });
 		}
 		// In a transaction across nodes that failed, everything but its end fails as Postgres
 		// fails it.
@@ -2187,11 +2208,14 @@ impl Router {
 				join: false,
 			}),
 			(None, None)
-				if statements == 0 && !data && !tx_verbs.is_empty() && sessions.is_empty() =>
+				if statements == 0
+					&& !data && !tx_verbs.is_empty()
+					&& sessions.is_empty()
+					&& self.begun(batch).is_some() =>
 			{
 				// Only transaction control, with no node yet: Lepis answers. Not a statement that
 				// names no table, in the batch with its BEGIN (pgJDBC's way): that has rows to return.
-				Ok(Plan::Local { tx_verbs })
+				Ok(Plan::Local)
 			}
 			(None, None) => {
 				let home = self.home();
@@ -2223,35 +2247,8 @@ impl Router {
 			Plan::Job(sql) => self.job(sql, batch).await,
 			Plan::Copy { nodes, sql } => self.copy_start(nodes, sql, batch).await,
 			Plan::NeedIndexOwners(_) => unreachable!("plan() answers it"),
-			Plan::Local { tx_verbs } => {
-				for v in &tx_verbs {
-					match v {
-						TxVerb::Begin => {
-							if self.unbound_begin.is_none() {
-								self.unbound_begin = Some("BEGIN".into());
-							}
-						}
-						TxVerb::Commit | TxVerb::Rollback => self.unbound_begin = None,
-						TxVerb::Other => {}
-					}
-				}
-				// Re-read the BEGIN's own text, so its isolation level and modes reach the node.
-				for m in &batch {
-					let sql = match m.tag {
-						b'Q' => Some(cstr(&m.body)),
-						b'P' => parse_parse(&m.body).ok().map(|(_, s)| s),
-						_ => None,
-					};
-					if let Some(sql) = sql
-						&& let Ok(stmts) = &*self.analyze(&sql)
-					{
-						for s in stmts {
-							if s.tx == Some(TxVerb::Begin) && self.unbound_begin.is_some() {
-								self.unbound_begin = Some(s.sql.clone());
-							}
-						}
-					}
-				}
+			Plan::Local => {
+				self.note_begun(&batch);
 				let status = self.tx_status_now();
 				self.local(&batch, status)
 			}
@@ -2276,85 +2273,87 @@ impl Router {
 					self.tx_begin = Some(b.clone());
 					self.internal(node, &b).await?;
 				}
-				let opens_tx = batch.iter().any(|m| {
-					let sql = match m.tag {
-						b'Q' => Some(cstr(&m.body)),
-						b'P' => parse_parse(&m.body).ok().map(|(_, s)| s),
-						_ => None,
-					};
-					sql.is_some_and(|sql| {
-						self.analyze(&sql)
-							.as_ref()
-							.as_ref()
-							.is_ok_and(|v| v.iter().any(|s| s.tx == Some(TxVerb::Begin)))
-					})
+				let runs = self.batch_runs(&batch);
+				let opens_tx = runs.iter().any(|sql| {
+					self.analyze(sql)
+						.as_ref()
+						.as_ref()
+						.is_ok_and(|v| v.iter().any(|s| s.tx == Some(TxVerb::Begin)))
 				});
 				let in_tx = self.pinned.is_some() || self.tx_status != b'I' || opens_tx;
 				// What the transaction needs replayed on a node it joins later: its BEGIN, its
 				// SETs; and whether it used a savepoint (which no join could follow).
-				for m in &batch {
-					let sql = match m.tag {
-						b'Q' => cstr(&m.body),
-						b'P' => parse_parse(&m.body).map(|(_, s)| s).unwrap_or_default(),
-						_ => continue,
-					};
-					let a = self.analyze(&sql);
+				let mut set = sessions.iter();
+				for sql in &runs {
+					let a = self.analyze(sql);
 					for s in a.as_ref().as_ref().map(Vec::as_slice).unwrap_or(&[]) {
 						match s.tx {
 							Some(TxVerb::Begin) if self.tx_begin.is_none() => {
 								self.tx_begin = Some(s.sql.clone());
 							}
-							Some(TxVerb::Other) if in_tx => self.tx_savepoint = true,
+							Some(TxVerb::Other) if in_tx => {
+								self.tx_savepoint = true;
+								self.note_savepoint(&s.sql);
+							}
 							Some(TxVerb::Commit) => self.committing = true,
 							_ => {}
 						}
-					}
-				}
-				for (verb, sql) in &sessions {
-					if in_tx && matches!(verb, SessionVerb::Set { .. } | SessionVerb::SetLocal) {
-						// This node runs it in the batch; the other participants before their next.
-						let n = self.tx_replay.len();
-						self.tx_replay.push(sql.clone());
-						if let Some(c) = self.conns.get_mut(&node)
-							&& c.tx_applied == n
+						if s.session.is_some()
+							&& let Some((verb, sql)) = set.next()
 						{
-							c.tx_applied = n + 1;
+							self.note_set(node, verb, sql, in_tx);
 						}
-					}
-					match verb {
-						SessionVerb::Set {
-							touches_search_path,
-						} => {
-							if in_tx {
-								self.pending_sets.push(sql.clone());
-							} else {
-								// The node runs it in this batch, after catching up.
-								self.sets.push(sql.clone());
-								let n = self.sets.len();
-								if let Some(c) = self.conns.get_mut(&node)
-									&& c.sets_applied + 1 == n
-								{
-									c.sets_applied = n;
-								}
-							}
-							if *touches_search_path {
-								self.search_path_dirty = true;
-							}
-						}
-						SessionVerb::ResetAll => {
-							self.sets.clear();
-							self.pending_sets.clear();
-							self.search_path_dirty = true;
-							for c in self.conns.values_mut() {
-								c.sets_applied = 0;
-							}
-						}
-						SessionVerb::SetLocal | SessionVerb::Other => {}
 					}
 				}
-				self.forward(node, batch, rolls_back).await?;
+				let next = self.next_block(&runs);
+				self.forward(node, batch, rolls_back, next).await?;
 				self.copy_roles().await
 			}
+		}
+	}
+
+	/// A session statement `node` is about to run in the batch, noted for the other nodes and for later: in the
+	/// open transaction until it commits, or for the session.
+	fn note_set(&mut self, node: NodeId, verb: &SessionVerb, sql: &str, in_tx: bool) {
+		if in_tx && matches!(verb, SessionVerb::Set { .. } | SessionVerb::SetLocal) {
+			// This node runs it in the batch; the other participants before their next.
+			let n = self.tx_replay.len();
+			self.tx_replay.push(sql.to_string());
+			if let Some(c) = self.conns.get_mut(&node)
+				&& c.tx_applied == n
+			{
+				c.tx_applied = n + 1;
+			}
+		}
+		match verb {
+			SessionVerb::Set {
+				touches_search_path,
+			} => {
+				if in_tx {
+					self.pending_sets.push(sql.to_string());
+				} else {
+					// The node runs it in this batch, after catching up.
+					self.sets.push(sql.to_string());
+					let n = self.sets.len();
+					if let Some(c) = self.conns.get_mut(&node)
+						&& c.sets_applied + 1 == n
+					{
+						c.sets_applied = n;
+					}
+				}
+				if *touches_search_path {
+					self.search_path_dirty = true;
+				}
+			}
+			SessionVerb::ResetAll => {
+				self.sets.clear();
+				self.pending_sets.clear();
+				self.search_path_dirty = true;
+				for c in self.conns.values_mut() {
+					c.sets_applied = 0;
+				}
+			}
+			SessionVerb::SetLocal | SessionVerb::Other => {}
 		}
 	}
 
@@ -2364,6 +2363,7 @@ impl Router {
 		node: NodeId,
 		batch: Vec<Message>,
 		rolls_back: bool,
+		mut next: Option<Block>,
 	) -> Result<(), WireError> {
 		self.retarget_cancel(node);
 		let mut out: Vec<Message> = Vec::with_capacity(batch.len());
@@ -2481,6 +2481,7 @@ impl Router {
 					VecDeque::new()
 				},
 				rolls_back,
+				next: next.take(),
 				retry: None,
 				replan: None,
 				sent: std::time::Instant::now(),
@@ -2739,14 +2740,19 @@ impl Router {
 
 	/// Answers a batch of transaction control as Postgres would have.
 	fn local(&mut self, batch: &[Message], status: u8) -> Result<(), WireError> {
-		let mut tag_for_execute = Vec::new();
+		// Of the statement parsed last: a batch whose statements are run later never comes here.
+		let mut tag = None;
 		for m in batch {
 			match m.tag {
 				b'Q' => {
 					let sql = cstr(&m.body);
 					if let Ok(stmts) = &*self.analyze(&sql) {
+						if stmts.is_empty() {
+							let empty = Message::new(b'I', vec![]);
+							self.out.extend_from_slice(&empty.encode());
+						}
 						for s in stmts {
-							let tag = command_tag(s.tx);
+							let tag = command_tag(s.tx, &s.sql);
 							self.out
 								.extend_from_slice(&Body::new().cstr(tag).message(b'C').encode());
 						}
@@ -2755,10 +2761,11 @@ impl Router {
 						.extend_from_slice(&Body::new().byte(status).message(b'Z').encode());
 				}
 				b'P' => {
-					let (name, sql) = parse_parse(&m.body)?;
-					if let Ok(stmts) = &*self.analyze(&sql) {
-						tag_for_execute.push((name, stmts.first().and_then(|s| s.tx)));
-					}
+					let (_, sql) = parse_parse(&m.body)?;
+					tag = match &*self.analyze(&sql) {
+						Ok(stmts) => stmts.first().map(|s| command_tag(s.tx, &s.sql)),
+						Err(_) => None,
+					};
 					self.out
 						.extend_from_slice(&Message::new(b'1', vec![]).encode());
 				}
@@ -2778,10 +2785,11 @@ impl Router {
 						.extend_from_slice(&Message::new(b'n', vec![]).encode());
 				}
 				b'E' => {
-					let verb = tag_for_execute.first().and_then(|(_, v)| *v);
-					self.out.extend_from_slice(
-						&Body::new().cstr(command_tag(verb)).message(b'C').encode(),
-					);
+					let done = match tag {
+						Some(t) => Body::new().cstr(t).message(b'C'),
+						None => Message::new(b'I', vec![]),
+					};
+					self.out.extend_from_slice(&done.encode());
 				}
 				b'C' => {
 					if m.body.first() == Some(&b'S') {
@@ -2851,6 +2859,7 @@ impl Router {
 					owner: Owner::ErrorOnly,
 					swallow: VecDeque::new(),
 					rolls_back: false,
+					next: None,
 					retry: None,
 					replan: None,
 					sent: std::time::Instant::now(),
@@ -4567,6 +4576,7 @@ impl Router {
 		self.participants.clear();
 		self.tx_begin = None;
 		self.tx_replay.clear();
+		self.saves.clear();
 		self.tx_savepoint = false;
 		self.pinned = None;
 		self.unbound_begin = None;
@@ -7641,9 +7651,8 @@ enum Plan {
 		nodes: Vec<NodeId>,
 		sql: String,
 	},
-	Local {
-		tx_verbs: Vec<TxVerb>,
-	},
+	/// Transaction control before any server is in the transaction, or nothing to run: Lepis answers.
+	Local,
 	/// A read that needs rows from several nodes at once (join.rs): copied where they are
 	/// needed, then answered; refused as `why` when it cannot be.
 	Join {
@@ -7660,12 +7669,17 @@ enum Plan {
 	Refuse(route::Refusal),
 }
 
-fn command_tag(v: Option<TxVerb>) -> &'static str {
+fn command_tag(v: Option<TxVerb>, sql: &str) -> &'static str {
 	match v {
-		Some(TxVerb::Begin) => "BEGIN",
+		Some(TxVerb::Begin) => analyze::begins(sql).unwrap_or("BEGIN"),
 		Some(TxVerb::Commit) => "COMMIT",
 		Some(TxVerb::Rollback) => "ROLLBACK",
-		_ => "SET",
+		Some(TxVerb::Other) => match analyze::savepoint(sql) {
+			Some(Savepoint::Made(_)) => "SAVEPOINT",
+			Some(Savepoint::BackTo(_)) => "ROLLBACK",
+			_ => "RELEASE",
+		},
+		None => "SET",
 	}
 }
 
