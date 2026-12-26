@@ -293,13 +293,8 @@ impl Router {
 	pub(super) fn settle_pending(&mut self, node: NodeId, undone: bool) {
 		if undone {
 			self.pending_sets.clear();
-		} else if !self.pending_sets.is_empty() {
-			let up_to_date =
-				(self.conns.get(&node)).is_some_and(|c| c.sets_applied == self.sets.len());
-			self.sets.append(&mut self.pending_sets);
-			if up_to_date && let Some(c) = self.conns.get_mut(&node) {
-				c.sets_applied = self.sets.len();
-			}
+		} else {
+			self.keep_pending(Some(node));
 		}
 	}
 

@@ -1,0 +1,322 @@
+//! A session's settings, the same on every server it uses.
+//!
+//! Its SETs are one list (`sets`), in the order they came: a server runs those it has not run yet before its
+//! next statement (`catch_up_sets`). RESET ALL and DISCARD ALL are entries of the list too, so a server that
+//! ran none of them is cleaned as the first was, and one that is rolled back takes nothing away. What a batch
+//! set stands when the batch did not fail (`settle_sets`).
+
+use super::*;
+
+pub(super) const RESET_ALL: &str = "reset all";
+/// What DISCARD ALL does to a session's settings: its user and role go back too.
+pub(super) const DISCARD_ALL: &str = "set session authorization default;\nreset all";
+
+/// Whether an entry of the list is a RESET ALL or a DISCARD ALL.
+pub(super) fn resets(sql: &str) -> bool {
+	sql == RESET_ALL || sql == DISCARD_ALL
+}
+
+/// What a client gave at its login that a RESET brings back, as one text: clients that gave the same can
+/// take over each other's connections. The name an application gives itself is not part of it.
+pub(super) fn given_at_login(startup: &[(String, String)]) -> String {
+	let mut given: Vec<String> = startup
+		.iter()
+		.filter(|(k, _)| {
+			!matches!(
+				k.as_str(),
+				"user" | "database" | "replication" | "application_name"
+			)
+		})
+		.map(|(k, v)| format!("{k}\0{v}\0"))
+		.collect();
+	given.sort();
+	given.concat()
+}
+
+/// What of these a RESET ALL leaves: the last user, and the last role set after it.
+fn outliving(sets: &[String]) -> Vec<String> {
+	let (mut user, mut role) = (None, None);
+	for s in sets {
+		match analyze::outlives_reset_all(s) {
+			_ if s == DISCARD_ALL => (user, role) = (Some(s), None),
+			Some(analyze::Outlives::User) => (user, role) = (Some(s), None),
+			Some(analyze::Outlives::Role) => role = Some(s),
+			None => {}
+		}
+	}
+	user.into_iter().chain(role).cloned().collect()
+}
+
+/// The entries of `Router::sets` one batch added, of the list they are in.
+pub(super) struct Noted {
+	list: u64,
+	from: usize,
+	to: usize,
+}
+
+impl Router {
+	/// A session statement `node` is about to run in the batch, noted for the other servers: in the open
+	/// transaction until it commits, or for the session.
+	pub(super) fn note_set(&mut self, node: NodeId, verb: &SessionVerb, sql: &str, in_tx: bool) {
+		let (sql, stays) = match verb {
+			SessionVerb::Set {
+				touches_search_path,
+			} => {
+				self.search_path_dirty |= touches_search_path;
+				(sql, true)
+			}
+			SessionVerb::SetLocal => (sql, false),
+			SessionVerb::ResetAll | SessionVerb::DiscardAll => {
+				self.search_path_dirty = true;
+				let all = *verb == SessionVerb::DiscardAll;
+				(if all { DISCARD_ALL } else { RESET_ALL }, true)
+			}
+			SessionVerb::Other => return,
+		};
+		if in_tx {
+			// This node runs it in the batch; the other participants before their next.
+			let n = self.tx_replay.len();
+			self.tx_replay.push(sql.into());
+			if let Some(c) = self.conns.get_mut(&node)
+				&& c.tx_applied == n
+			{
+				c.tx_applied = n + 1;
+			}
+			if stays {
+				self.pending_sets.push(sql.into());
+			}
+		} else if stays {
+			let n = self.sets.len();
+			self.sets.push(sql.into());
+			if let Some(c) = self.conns.get_mut(&node)
+				&& c.sets_list == self.sets_list
+				&& c.sets_applied == n
+			{
+				c.sets_applied = n + 1;
+			}
+		}
+	}
+
+	/// What the batch added to `sets`, which had `from` entries before it.
+	pub(super) fn noted_since(&self, from: usize) -> Option<Noted> {
+		let to = self.sets.len();
+		(from < to).then_some(Noted {
+			list: self.sets_list,
+			from,
+			to,
+		})
+	}
+
+	/// The batch that added these has ended. One that failed was rolled back whole, what it had set before
+	/// the error included.
+	pub(super) fn settle_sets(&mut self, n: Noted, failed: bool) {
+		if failed {
+			if n.list == self.sets_list {
+				self.sets[n.from..n.to].iter_mut().for_each(String::clear);
+			}
+			self.search_path_dirty = true;
+			return;
+		}
+		self.shorten_sets();
+	}
+
+	/// The transaction committed: what it set is the session's. `ran`: the only server it was on, which has it.
+	pub(super) fn keep_pending(&mut self, ran: Option<NodeId>) {
+		if self.pending_sets.is_empty() {
+			return;
+		}
+		let had = self.sets.len();
+		self.sets.append(&mut self.pending_sets);
+		if let Some(c) = ran.and_then(|n| self.conns.get_mut(&n))
+			&& c.sets_list == self.sets_list
+			&& c.sets_applied == had
+		{
+			c.sets_applied = self.sets.len();
+		}
+		self.shorten_sets();
+	}
+
+	/// Leaves out what a later RESET ALL took away, so that a pool that cleans its connections at every use
+	/// does not make the list grow. The user and role of before it stay (`outlives_reset_all`).
+	fn shorten_sets(&mut self) {
+		let Some(at) = self.sets.iter().rposition(|s| resets(s)) else {
+			return;
+		};
+		let kept = if self.sets[at] == DISCARD_ALL {
+			Vec::new()
+		} else {
+			outliving(&self.sets[..at])
+		};
+		let gone = at - kept.len();
+		if gone == 0 {
+			return;
+		}
+		self.sets.splice(..at, kept);
+		let old = self.sets_list;
+		self.sets_list += 1;
+		let parked = self.parked.iter_mut().map(|(_, c)| c);
+		for c in self.conns.values_mut().chain(parked) {
+			if c.sets_list == old {
+				c.sets_list = self.sets_list;
+				c.sets_applied = if c.sets_applied > at {
+					c.sets_applied - gone
+				} else {
+					0
+				};
+			}
+		}
+	}
+
+	/// Brings `node` up to the session's settings before a statement of it runs there.
+	pub(super) async fn catch_up_sets(&mut self, node: NodeId) -> Result<(), WireError> {
+		// A SET still on its way to another server may fail: it is not one of the session's then.
+		if (self.inflight.iter()).any(|f| f.noted.is_some() && f.node != node) {
+			self.wait_idle().await?;
+		}
+		let Some(c) = self.conns.get_mut(&node) else {
+			return Ok(());
+		};
+		if c.sets_list != self.sets_list {
+			c.sets_list = self.sets_list;
+			c.sets_applied = 0;
+		}
+		let applied = c.sets_applied;
+		if applied < self.sets.len() {
+			let due: Vec<String> = (self.sets[applied..].iter())
+				.filter(|s| !s.is_empty())
+				.cloned()
+				.collect();
+			// Each of them ran where the client's statement did. A session whose settings can't be the same
+			// here ends, and this connection with it: its statement would run with another role or value.
+			if !due.is_empty() && !self.internal_ok(node, &due.join(";\n")).await? {
+				return Err(WireError::Protocol(
+					"the session's settings could not be set on a server".into(),
+				));
+			}
+			let n = self.sets.len();
+			self.conns.get_mut(&node).expect("ensured").sets_applied = n;
+		}
+		Ok(())
+	}
+}
+
+impl Conn {
+	/// Runs DISCARD ALL here. False: it could not, and the connection is not to be used again.
+	pub(super) async fn discard_all(&mut self) -> bool {
+		let ran = async {
+			let q = wire::query("DISCARD ALL").encode();
+			self.reader.get_mut().write_all(&q).await?;
+			self.reader.get_mut().flush().await?;
+			let mut ok = true;
+			loop {
+				let m = self.reader.next().await?;
+				match m.tag {
+					b'E' => ok = false,
+					b'Z' => return Ok::<bool, WireError>(ok && m.body.first() == Some(&b'I')),
+					_ => {}
+				}
+			}
+		};
+		if !matches!(ran.await, Ok(true)) {
+			return false;
+		}
+		self.prepared.clear();
+		self.closes_owed.clear();
+		self.sets_applied = 0;
+		self.tx_applied = 0;
+		true
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn clients_that_gave_the_same_at_their_login_share_connections() {
+		let of = |v: &[(&str, &str)]| {
+			let v: Vec<(String, String)> = v
+				.iter()
+				.map(|(k, v)| (k.to_string(), v.to_string()))
+				.collect();
+			given_at_login(&v)
+		};
+		let a = of(&[("user", "u"), ("timezone", "UTC"), ("search_path", "a")]);
+		assert_eq!(
+			a,
+			of(&[
+				("search_path", "a"),
+				("application_name", "x"),
+				("timezone", "UTC")
+			])
+		);
+		assert_ne!(a, of(&[("timezone", "UTC"), ("search_path", "b")]));
+		assert_ne!(
+			a,
+			of(&[("options", "-c search_path=a"), ("timezone", "UTC")])
+		);
+		assert_ne!(of(&[("a", "b"), ("c", "d")]), of(&[("a", "bc"), ("", "d")]));
+	}
+
+	#[test]
+	fn the_last_user_and_role_outlive_reset_all_and_nothing_else_does() {
+		let of = |v: &[&str]| outliving(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+		assert_eq!(of(&["set role x"]), ["set role x"]);
+		assert_eq!(of(&["set role x", "reset role"]), ["reset role"]);
+		assert_eq!(
+			of(&[
+				"set role a",
+				"SET SESSION AUTHORIZATION x",
+				"set timezone = 'UTC'",
+				"set role b",
+				"set role c",
+			]),
+			["SET SESSION AUTHORIZATION x", "set role c"]
+		);
+		assert_eq!(of(&["set role a", DISCARD_ALL]), [DISCARD_ALL]);
+		let nothing = [
+			"set timezone = 'UTC'",
+			"set search_path = role",
+			"",
+			RESET_ALL,
+		];
+		assert!(of(&nothing).is_empty());
+	}
+
+	/// A server's connection that answers DISCARD ALL with these messages.
+	async fn cleaned(answers: Vec<Message>) -> (bool, Conn) {
+		let (near, mut far) = tokio::io::duplex(1 << 12);
+		let mut c = Conn {
+			reader: FrameReader::of_server(Box::new(near)),
+			pid: 1,
+			key: Vec::new(),
+			prepared: [("n".to_string(), 1)].into(),
+			sets_applied: 3,
+			sets_list: 0,
+			closes_owed: vec!["m".into()],
+			tx_applied: 0,
+			slot: None,
+		};
+		for m in answers {
+			far.write_all(&m.encode()).await.unwrap();
+		}
+		far.shutdown().await.unwrap();
+		let ok = c.discard_all().await;
+		(ok, c)
+	}
+
+	#[tokio::test]
+	async fn a_connection_that_cannot_be_cleaned_is_not_used_again() {
+		let ready = |s: u8| Body::new().byte(s).message(b'Z');
+		let done = || Body::new().cstr("DISCARD ALL").message(b'C');
+		let (ok, c) = cleaned(vec![done(), ready(b'I')]).await;
+		assert!(ok && c.prepared.is_empty() && c.sets_applied == 0);
+		let refused = refusal_message("25001", "no", "");
+		assert!(!cleaned(vec![refused, ready(b'I')]).await.0, "refused");
+		assert!(
+			!cleaned(vec![done(), ready(b'T')]).await.0,
+			"still in a transaction"
+		);
+		assert!(!cleaned(vec![done()]).await.0, "gone in the middle");
+	}
+}

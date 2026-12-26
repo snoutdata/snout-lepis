@@ -56,6 +56,7 @@ use crate::wire::{self, Body, ErrorFields, Message, WireError};
 mod block;
 mod join_exec;
 mod pipeline;
+mod session;
 
 use block::Block;
 use pipeline::Turned;
@@ -89,8 +90,10 @@ struct Conn {
 	key: Vec<u8>,
 	/// Statement name → the generation of the Parse this node holds.
 	prepared: HashMap<String, u64>,
-	/// How many of the session's SETs this node has run.
+	/// How many of the session's SETs this node has run, of the list `sets_list` names.
 	sets_applied: usize,
+	/// Which of the session's lists that is (`Router::sets_list`): of an older one it has run none.
+	sets_list: u64,
 	/// Statements closed by the client that this node still holds.
 	closes_owed: Vec<String>,
 	/// How many of the open transaction's SETs this node has run.
@@ -129,6 +132,9 @@ struct InFlight {
 	rolls_back: bool,
 	/// The transaction it leaves open after the end of the one before it.
 	next: Option<Block>,
+	/// The SETs of the batch, outside a transaction: they stand if it did not fail.
+	noted: Option<session::Noted>,
+	failed: bool,
 	/// A read sent to a replica: its answers are held back until its ReadyForQuery, so one the
 	/// replica refuses as a write (25006) is run again on the primary unseen (replica.rs).
 	retry: Option<Retry>,
@@ -204,6 +210,11 @@ pub struct Router {
 	pending_sets: Vec<String>,
 	/// The open transaction's savepoints, each with how many of `pending_sets` were before it.
 	saves: Vec<(String, usize)>,
+	/// Counts the times `sets` was shortened (`shorten_sets`): a node session kept in the pool meanwhile
+	/// counts its place in the list it knew.
+	sets_list: u64,
+	/// Where in `sets` the batch being sent noted its own (`InFlight::noted`).
+	noted: Option<session::Noted>,
 	search_path: Vec<String>,
 	/// Statement text → its analysis, for the catalog epoch and search_path it was made under
 	/// (`analysed_for`): a prepared statement's Bind or a repeated query never parses again.
@@ -313,6 +324,7 @@ impl Router {
 				key: home.key,
 				prepared: HashMap::new(),
 				sets_applied: 0,
+				sets_list: 0,
 				closes_owed: Vec::new(),
 				tx_applied: 0,
 				slot,
@@ -340,6 +352,8 @@ impl Router {
 			sets: Vec::new(),
 			pending_sets: Vec::new(),
 			saves: Vec::new(),
+			sets_list: 0,
+			noted: None,
 			search_path: vec!["public".into()],
 			analysed: Default::default(),
 			analysed_for: Default::default(),
@@ -648,6 +662,9 @@ impl Router {
 				}
 				let status = m.body.first().copied().unwrap_or(b'I');
 				self.after_ready(done.node, status, done.rolls_back, done.next);
+				if let Some(n) = done.noted {
+					self.settle_sets(n, done.failed);
+				}
 				self.copy_in = None;
 				if let Some(f) = self.flushing.take() {
 					self.flush_answered(f).await?;
@@ -657,6 +674,7 @@ impl Router {
 				return Ok(());
 			}
 			b'E' => {
+				front.failed = true;
 				if let Some(f) = self.flushing.as_mut() {
 					f.failed = true;
 				}
@@ -2327,6 +2345,7 @@ impl Router {
 				let in_tx = self.pinned.is_some() || self.tx_status != b'I' || opens_tx;
 				// What the transaction needs replayed on a node it joins later: its BEGIN, its
 				// SETs; and whether it used a savepoint (which no join could follow).
+				let noted_from = self.sets.len();
 				let mut set = sessions.iter();
 				for sql in &runs {
 					let a = self.analyze(sql);
@@ -2349,56 +2368,12 @@ impl Router {
 						}
 					}
 				}
+				self.noted = self.noted_since(noted_from);
 				let next = self.next_block(&runs);
 				let rolls_back = tx_verbs.contains(&TxVerb::Rollback);
 				self.forward(node, batch, rolls_back, next).await?;
 				self.copy_roles().await
 			}
-		}
-	}
-
-	/// A session statement `node` is about to run in the batch, noted for the other nodes and for later: in the
-	/// open transaction until it commits, or for the session.
-	fn note_set(&mut self, node: NodeId, verb: &SessionVerb, sql: &str, in_tx: bool) {
-		if in_tx && matches!(verb, SessionVerb::Set { .. } | SessionVerb::SetLocal) {
-			// This node runs it in the batch; the other participants before their next.
-			let n = self.tx_replay.len();
-			self.tx_replay.push(sql.to_string());
-			if let Some(c) = self.conns.get_mut(&node)
-				&& c.tx_applied == n
-			{
-				c.tx_applied = n + 1;
-			}
-		}
-		match verb {
-			SessionVerb::Set {
-				touches_search_path,
-			} => {
-				if in_tx {
-					self.pending_sets.push(sql.to_string());
-				} else {
-					// The node runs it in this batch, after catching up.
-					self.sets.push(sql.to_string());
-					let n = self.sets.len();
-					if let Some(c) = self.conns.get_mut(&node)
-						&& c.sets_applied + 1 == n
-					{
-						c.sets_applied = n;
-					}
-				}
-				if *touches_search_path {
-					self.search_path_dirty = true;
-				}
-			}
-			SessionVerb::ResetAll => {
-				self.sets.clear();
-				self.pending_sets.clear();
-				self.search_path_dirty = true;
-				for c in self.conns.values_mut() {
-					c.sets_applied = 0;
-				}
-			}
-			SessionVerb::SetLocal | SessionVerb::Other => {}
 		}
 	}
 
@@ -2515,6 +2490,7 @@ impl Router {
 			}
 		}
 		self.send(node, &out).await?;
+		let mut noted = self.noted.take();
 		// One InFlight per Sync / Query; the swallow list belongs to the first.
 		for i in 0..syncs {
 			self.inflight.push_back(InFlight {
@@ -2527,6 +2503,8 @@ impl Router {
 				},
 				rolls_back,
 				next: next.take(),
+				noted: noted.take(),
+				failed: false,
 				retry: None,
 				replan: None,
 				sent: std::time::Instant::now(),
@@ -2649,20 +2627,27 @@ impl Router {
 
 	/// Lepis's own statement on a node, its answers dropped. Waits for it.
 	async fn internal(&mut self, node: NodeId, sql: &str) -> Result<(), WireError> {
+		self.internal_ok(node, sql).await.map(|_| ())
+	}
+
+	/// `internal`, and whether the node ran it without an error.
+	async fn internal_ok(&mut self, node: NodeId, sql: &str) -> Result<bool, WireError> {
 		self.wait_idle().await?;
 		self.send(node, &[wire::query(sql)]).await?;
 		let conn = self.conns.get_mut(&node).expect("ensured");
 		conn.prepared.remove("");
+		let mut ok = true;
 		loop {
 			let m = conn.reader.next().await?;
 			match m.tag {
+				b'E' => ok = false,
 				b'Z' => {
 					let status = m.body.first().copied().unwrap_or(b'I');
 					if status != b'I' {
 						self.pinned = Some(node);
 						self.tx_status = status;
 					}
-					return Ok(());
+					return Ok(ok);
 				}
 				// A ParameterStatus is the client's to see (SET TimeZone replayed on a node).
 				b'S' => put_message(&mut self.out, &m),
@@ -2683,17 +2668,6 @@ impl Router {
 				.next()
 				.await?;
 			Box::pin(self.on_node(n, m)).await?;
-		}
-		Ok(())
-	}
-
-	async fn catch_up_sets(&mut self, node: NodeId) -> Result<(), WireError> {
-		let applied = self.conns.get(&node).map_or(0, |c| c.sets_applied);
-		if applied < self.sets.len() {
-			let sql = self.sets[applied..].join(";\n");
-			self.internal(node, &sql).await?;
-			let n = self.sets.len();
-			self.conns.get_mut(&node).expect("ensured").sets_applied = n;
 		}
 		Ok(())
 	}
@@ -2753,6 +2727,7 @@ impl Router {
 				key: b.key,
 				prepared: HashMap::new(),
 				sets_applied: 0,
+				sets_list: self.sets_list,
 				closes_owed: Vec::new(),
 				tx_applied: 0,
 				slot,
@@ -2931,6 +2906,8 @@ impl Router {
 					swallow: VecDeque::new(),
 					rolls_back: false,
 					next: None,
+					noted: None,
+					failed: false,
 					retry: None,
 					replan: None,
 					sent: std::time::Instant::now(),
@@ -4610,7 +4587,7 @@ impl Router {
 		// The transaction is over everywhere: its SETs stand if it committed (each node is
 		// brought up to date before it runs anything else).
 		if committed {
-			self.sets.append(&mut self.pending_sets);
+			self.keep_pending(None);
 		} else {
 			self.pending_sets.clear();
 		}
@@ -6230,8 +6207,9 @@ mod pool {
 
 	use super::Conn;
 
-	/// (node address and database, role).
-	pub type Key = (String, String);
+	/// (node address and database, role, what the client gave at its login (`given_at_login`)): a RESET
+	/// brings back what the backend was opened with, so it goes only to a client that gave the same.
+	pub type Key = (String, String, String);
 
 	/// Every idle backend past its time is closed, whoever asks. Each gives back its node's slot.
 	pub(super) fn close_old() {
@@ -6242,25 +6220,17 @@ mod pool {
 		});
 	}
 
-	/// Closes the longest-idle backend of this key, if there is one.
-	pub(super) fn close_one(key: &Key) {
-		let mut p = pools().lock().expect("pool");
-		if let Some(idle) = p.get_mut(key) {
-			if !idle.is_empty() {
-				idle.remove(0);
-			}
-			if idle.is_empty() {
-				p.remove(key);
-			}
-		}
+	/// Closes the longest-idle backend of this role on this node, if there is one.
+	pub(super) fn close_one(node: &str, role: &str) {
+		close_oldest(&mut pools().lock().expect("pool"), |k| {
+			k.0 == node && k.1 == role
+		});
 	}
 
-	/// Closes the longest-idle backend on this node, of any role. False if it holds none.
-	pub(super) fn evict(node: &str) -> bool {
-		let mut p = pools().lock().expect("pool");
+	fn close_oldest(p: &mut Pools, of: impl Fn(&Key) -> bool) -> bool {
 		let oldest = p
 			.iter()
-			.filter(|((address, _), idle)| address == node && !idle.is_empty())
+			.filter(|(key, idle)| of(key) && !idle.is_empty())
 			.min_by_key(|(_, idle)| idle[0].0)
 			.map(|(key, _)| key.clone());
 		let Some(key) = oldest else {
@@ -6273,6 +6243,11 @@ mod pool {
 			}
 		}
 		true
+	}
+
+	/// Closes the longest-idle backend on this node, of any role. False if it holds none.
+	pub(super) fn evict(node: &str) -> bool {
+		close_oldest(&mut pools().lock().expect("pool"), |k| k.0 == node)
 	}
 
 	/// Idle backends kept per key; more are closed.
@@ -6310,9 +6285,13 @@ mod pool {
 		}
 	}
 
-	/// How many idle backends the pool holds for `key` (tests).
-	pub fn idle(key: &Key) -> usize {
-		pools().lock().expect("pool").get(key).map_or(0, Vec::len)
+	/// How many idle backends the pool holds for a node address and role (tests).
+	pub fn idle(node: &str, role: &str) -> usize {
+		let p = pools().lock().expect("pool");
+		(p.iter())
+			.filter(|((n, r, _), _)| n == node && r == role)
+			.map(|(_, idle)| idle.len())
+			.sum()
 	}
 }
 
@@ -6361,7 +6340,7 @@ pub async fn sign_in_slot(
 	let Some(gate) = app.gates.of(node) else {
 		return Ok(None);
 	};
-	pool::close_one(&(node.to_string(), role.to_string()));
+	pool::close_one(node, role);
 	let deadline = tokio::time::Instant::now() + app.gates.wait;
 	let ticket = gate.join();
 	loop {
@@ -6381,7 +6360,7 @@ pub async fn sign_in_slot(
 
 /// Idle backends in the pool for a node address (`host:port/database`) and role, for tests.
 pub fn pooled(node: &str, role: &str) -> usize {
-	pool::idle(&(node.to_string(), role.to_string()))
+	pool::idle(node, role)
 }
 
 impl Router {
@@ -6395,6 +6374,7 @@ impl Router {
 		Some((
 			format!("{}:{}/{}", n.host, n.port, n.dbname),
 			self.role.clone(),
+			session::given_at_login(&self.startup),
 		))
 	}
 
@@ -6519,29 +6499,10 @@ impl Router {
 			return Ok(true);
 		}
 		// Another session's: DISCARD ALL, then this client's own startup parameters.
-		let reset = async {
-			c.reader
-				.get_mut()
-				.write_all(&wire::query("DISCARD ALL").encode())
-				.await?;
-			c.reader.get_mut().flush().await?;
-			let mut ok = true;
-			loop {
-				let m = c.reader.next().await?;
-				match m.tag {
-					b'E' => ok = false,
-					b'Z' => return Ok::<bool, WireError>(ok && m.body.first() == Some(&b'I')),
-					_ => {}
-				}
-			}
-		};
-		if !matches!(reset.await, Ok(true)) {
+		if !c.discard_all().await {
 			return Ok(false);
 		}
-		c.prepared.clear();
-		c.sets_applied = 0;
-		c.closes_owed.clear();
-		c.tx_applied = 0;
+		c.sets_list = self.sets_list;
 		let sets: Vec<String> = self
 			.startup
 			.iter()

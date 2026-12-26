@@ -96,8 +96,10 @@ pub enum SessionVerb {
 	Set { touches_search_path: bool },
 	/// `SET LOCAL`, `SET CONSTRAINTS`, `SET TRANSACTION`: this transaction's node only.
 	SetLocal,
-	/// `RESET ALL`, `DISCARD ALL`: clears what is replayed.
+	/// `RESET ALL`: replayed as a SET is.
 	ResetAll,
+	/// `DISCARD ALL`: the same, and the session's user and role go back too.
+	DiscardAll,
 	/// `SHOW`, `LISTEN`, `UNLISTEN`, `NOTIFY`, `LOAD`, … : home (or the transaction's node).
 	Other,
 }

@@ -341,7 +341,7 @@ impl Analyzer<'_> {
 			}
 			N::DiscardStmt(d) => {
 				let verb = if d.target == DiscardMode::DiscardAll as i32 {
-					SessionVerb::ResetAll
+					SessionVerb::DiscardAll
 				} else {
 					SessionVerb::Other
 				};
@@ -2009,6 +2009,29 @@ pub fn jwt_claims(sql: &str, params: &[crate::route::ParamValue]) -> Option<(Str
 	}
 }
 
+/// What RESET ALL leaves as it is.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outlives {
+	/// `SET SESSION AUTHORIZATION`: the role goes back with it.
+	User,
+	Role,
+}
+
+/// Whether what this statement set outlives a RESET ALL: the session's user and role.
+pub fn outlives_reset_all(sql: &str) -> Option<Outlives> {
+	let parsed = pg_query::parse(sql).ok()?;
+	(parsed.protobuf.stmts.iter())
+		.filter_map(|raw| raw.stmt.as_deref().and_then(|n| n.node.as_ref()))
+		.find_map(|n| match n {
+			NodeEnum::VariableSetStmt(v) => match v.name.as_str() {
+				"session_authorization" => Some(Outlives::User),
+				"role" => Some(Outlives::Role),
+				_ => None,
+			},
+			_ => None,
+		})
+}
+
 /// COMMIT AND CHAIN, ROLLBACK AND CHAIN: the next transaction begins with it.
 pub fn chains(sql: &str) -> bool {
 	control(sql, |t| t.chain.then_some(())).is_some()
@@ -2634,7 +2657,7 @@ mod tests {
 		);
 		assert_eq!(verb("set constraints all deferred"), SessionVerb::SetLocal);
 		assert_eq!(verb("reset all"), SessionVerb::ResetAll);
-		assert_eq!(verb("discard all"), SessionVerb::ResetAll);
+		assert_eq!(verb("discard all"), SessionVerb::DiscardAll);
 		assert_eq!(verb("discard plans"), SessionVerb::Other);
 		for sql in [
 			"show work_mem",
