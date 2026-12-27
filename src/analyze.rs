@@ -2024,7 +2024,7 @@ pub fn jwt_claims(sql: &str, params: &[crate::route::ParamValue]) -> Option<(Str
 					Some(NodeEnum::String(s)) => Some(s.sval.as_str()),
 					_ => None,
 				});
-				if name != Some("set_config") || f.args.len() != 3 {
+				if name != Some(SETS) || f.args.len() != 3 {
 					continue;
 				}
 				let arg = |i: usize| f.args[i].node.as_ref().and_then(|n| text(n, params));
@@ -2155,6 +2155,13 @@ pub fn session_bound(sql: &str) -> Option<&'static str> {
 		.find_map(|node| session_state(node, sql))
 }
 
+/// A lock that is the session's, and a function that sets: by their names, which all have one of these in them.
+const SESSION_LOCK: &str = "advisory_lock";
+const SETS: &str = "set_config";
+/// What a function may leave in the session, for a statement that isn't read (`pieces.rs`): whatever is looked for by
+/// a function's name when it is read belongs here.
+pub(crate) const LEAVES: [&str; 2] = [SESSION_LOCK, SETS];
+
 /// `session_bound` for one statement already parsed.
 fn session_state(node: &NodeEnum, sql: &str) -> Option<&'static str> {
 	{
@@ -2184,7 +2191,7 @@ fn session_state(node: &NodeEnum, sql: &str) -> Option<&'static str> {
 			_ => {}
 		}
 	}
-	if !sql.contains("advisory_lock") {
+	if !sql.contains(SESSION_LOCK) {
 		return None;
 	}
 	let session_locks = [

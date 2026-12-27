@@ -49,13 +49,7 @@ pub(crate) fn unread(
 	reads: bool,
 ) -> Option<Vec<Statement>> {
 	let one_server = catalog.nodes.len() < 2 && catalog.relations.is_empty();
-	// What a function may leave in the session is told by its name, and that may be written with escapes.
-	let has = |word: &str| {
-		let word = word.as_bytes();
-		(sql.as_bytes().windows(word.len())).any(|w| w.eq_ignore_ascii_case(word))
-	};
-	let leaves = ["advisory_lock", "set_config", "u&\"", "u&'"];
-	if sql.len() <= LONG || !one_server || leaves.into_iter().any(has) {
+	if sql.len() <= LONG || !one_server {
 		return None;
 	}
 	let all = cut(sql);
@@ -70,12 +64,26 @@ pub(crate) fn unread(
 	(all.into_iter())
 		.map(|(at, first)| {
 			if rows(first) {
-				return Some(UNTOLD);
+				return (!may_leave(sql.get(at)?)).then_some(UNTOLD);
 			}
 			let mut one = analyze::read(sql.get(at)?, catalog, search_path).ok()?;
 			(one.len() == 1).then(|| one.remove(0))
 		})
 		.collect()
+}
+
+/// Whether a function named in it may leave something in the session (`analyze::LEAVES`), or a name is written with
+/// escapes and may be anything.
+fn may_leave(sql: &str) -> bool {
+	let b = sql.as_bytes();
+	let here = |at: usize, word: &str| {
+		(b.get(at..at + word.len())).is_some_and(|w| w.eq_ignore_ascii_case(word.as_bytes()))
+	};
+	let first = |c: u8| analyze::LEAVES.iter().any(|w| w.as_bytes()[0] == c);
+	(b.iter().enumerate()).any(|(at, c)| match c.to_ascii_lowercase() {
+		b'u' => here(at, "u&\"") || here(at, "u&'"),
+		c => first(c) && analyze::LEAVES.iter().any(|w| here(at, w)),
+	})
 }
 
 /// Whether a statement that begins with this word may be one of the transaction's or the session's settings.
