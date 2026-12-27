@@ -452,6 +452,7 @@ mod tests {
 			closes_owed: vec!["m".into()],
 			tx_applied: 0,
 			slot: None,
+			since: tokio::time::Instant::now(),
 		};
 		for m in answers {
 			far.write_all(&m.encode()).await.unwrap();

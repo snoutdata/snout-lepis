@@ -5,12 +5,17 @@
 //! given back when its backend closes, and an idle backend is closed to make room for a client of
 //! another role (`router.rs`, `slot_for`). A session that keeps its own connection is not counted
 //! here: session mode and `LEPIS_SESSION_ROLES` hold what they connect with, up to the node's limit.
+//!
+//! After a transaction a session keeps its backends aside for a moment (`router.rs`, `PARK`). While
+//! somebody waits here it keeps them for the rest of a short turn, and only if its client comes right
+//! back (`TURN`); and who begins to wait asks the session idle longest for its own.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use tokio::sync::futures::Notified;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
@@ -18,13 +23,30 @@ use tokio::time::Instant;
 pub struct Gate {
 	slots: Arc<Semaphore>,
 	line: Mutex<VecDeque<(u64, Arc<Notify>)>>,
+	/// How many of the line found nothing and wait, for a look without its lock after every transaction.
+	/// One that is served as it comes is not among them: it would cost the others their own backends.
+	waiting: AtomicUsize,
 	next: AtomicU64,
+	/// The sessions that keep a backend aside, the one idle longest first.
+	aside: Notify,
 }
 
 /// A slot of a node, held for as long as its backend is open.
 pub struct Slot {
 	permit: Option<OwnedSemaphorePermit>,
 	gate: Arc<Gate>,
+}
+
+impl Slot {
+	/// Whether somebody waits for a backend of this node.
+	pub fn wanted(&self) -> bool {
+		self.gate.waiting.load(Ordering::SeqCst) > 0
+	}
+
+	/// Ends when the client at the front of the line wants this backend, which nobody is using.
+	pub fn asked_for(&self) -> Notified<'_> {
+		self.gate.aside.notified()
+	}
 }
 
 impl Drop for Slot {
@@ -65,8 +87,20 @@ impl Ticket {
 			.is_some_and(|(one, _)| *one == self.id)
 	}
 
-	/// Waits to be woken. False once the deadline has passed.
+	/// Waits to be woken, and is counted as waiting meanwhile. At the front it asks for a backend a session
+	/// keeps aside; where none is, the next to be set aside is given back. False once the deadline has passed.
 	pub async fn wait(&self, deadline: Instant) -> bool {
+		struct Counted<'a>(&'a AtomicUsize);
+		impl Drop for Counted<'_> {
+			fn drop(&mut self) {
+				self.0.fetch_sub(1, Ordering::SeqCst);
+			}
+		}
+		self.gate.waiting.fetch_add(1, Ordering::SeqCst);
+		let _counted = Counted(&self.gate.waiting);
+		if self.first() {
+			self.gate.aside.notify_one();
+		}
 		tokio::time::timeout_at(deadline, self.notify.notified())
 			.await
 			.is_ok()
@@ -78,7 +112,9 @@ impl Gate {
 		Arc::new(Gate {
 			slots: Arc::new(Semaphore::new(size)),
 			line: Mutex::new(VecDeque::new()),
+			waiting: AtomicUsize::new(0),
 			next: AtomicU64::new(0),
+			aside: Notify::new(),
 		})
 	}
 
@@ -189,6 +225,34 @@ mod tests {
 		drop(first);
 		assert!(second.first());
 		assert!(second.wait(soon()).await, "leaving wakes the next");
+	}
+
+	#[tokio::test]
+	async fn who_waits_is_known_and_asks_for_one_set_aside() {
+		let gate = Gates::new(1, Duration::ZERO).of("a:1/d").unwrap();
+		let aside = gate.try_slot().unwrap();
+		let ticket = gate.join();
+		assert!(!aside.wanted(), "it has not found nothing yet");
+		let waits = ticket.wait(soon());
+		tokio::pin!(waits);
+		assert!(
+			!std::future::poll_fn(|cx| std::task::Poll::Ready(waits.as_mut().poll(cx).is_ready()))
+				.await
+		);
+		assert!(aside.wanted());
+		// It asked before the backend was set aside: not lost.
+		assert!(
+			tokio::time::timeout_at(soon(), aside.asked_for())
+				.await
+				.is_ok()
+		);
+		assert!(
+			tokio::time::timeout_at(soon(), aside.asked_for())
+				.await
+				.is_err()
+		);
+		assert!(!waits.await);
+		assert!(!aside.wanted(), "it waits no longer");
 	}
 
 	#[tokio::test]

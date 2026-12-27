@@ -101,8 +101,17 @@ struct Conn {
 	/// How many of the open transaction's SETs this node has run.
 	tx_applied: usize,
 	/// Its node's slot, given back when this closes (`gate.rs`). None outside transaction mode.
-	#[allow(dead_code)] // Held for its Drop.
 	slot: Option<crate::gate::Slot>,
+	/// Since when this client has had it (`TURN`).
+	since: tokio::time::Instant,
+}
+
+impl Conn {
+	/// This client's from now on.
+	fn taken(mut self) -> Conn {
+		self.since = tokio::time::Instant::now();
+		self
+	}
 }
 
 /// A statement the client prepared (Parse), kept so it can be parsed again on another node.
@@ -285,6 +294,8 @@ pub struct Router {
 	/// the pool.
 	parked: Vec<(NodeId, Conn)>,
 	parked_until: Option<tokio::time::Instant>,
+	/// They are kept for the rest of a turn, though others wait.
+	in_turn: bool,
 	/// The JWT claim the transaction (or session) is routed by.
 	claim: Option<Claim>,
 	/// The session sent something that may write: its reads stay on the primaries from now on,
@@ -334,6 +345,7 @@ impl Router {
 				closes_owed: Vec::new(),
 				tx_applied: 0,
 				slot,
+				since: tokio::time::Instant::now(),
 			},
 		);
 		Router {
@@ -394,6 +406,7 @@ impl Router {
 			home_id,
 			parked: Vec::new(),
 			parked_until: None,
+			in_turn: false,
 			claim: None,
 			wrote: false,
 			rewrites_due: Vec::new(),
@@ -467,6 +480,8 @@ impl Router {
 			let Router {
 				client_r,
 				conns,
+				parked,
+				in_turn,
 				shutdown,
 				..
 			} = self;
@@ -487,6 +502,7 @@ impl Router {
 				(None, Some(until)) => tokio::select! {
 					m = client_r.next(), if room => Event::client(m),
 					() = tokio::time::sleep_until(until) => Event::Idle,
+					() = asked_for(parked), if !*in_turn => Event::Idle,
 					() = shutdown.wait() => Event::Shutdown,
 				},
 				(None, None) => tokio::select! {
@@ -2779,6 +2795,7 @@ impl Router {
 				closes_owed: Vec::new(),
 				tx_applied: 0,
 				slot,
+				since: tokio::time::Instant::now(),
 			},
 		);
 		Ok(())
@@ -5436,6 +5453,13 @@ const FLUSH_AT: usize = 64 * 1024;
 /// transaction, before they go to the pool for any client.
 const PARK: std::time::Duration = std::time::Duration::from_millis(50);
 
+/// While others wait, a client that comes right back keeps its node sessions for a turn of this length: each
+/// change of hands costs the round trips that clean the session.
+const TURN: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// How soon "right back" is.
+const RIGHT_BACK: std::time::Duration = std::time::Duration::from_millis(1);
+
 /// What one window brought.
 enum Pulled {
 	/// The portal has more rows.
@@ -6451,13 +6475,23 @@ impl Router {
 			&& self.roles_owed.is_empty()
 	}
 
-	/// Sets the node sessions aside at the end of a transaction. They go to the pool only when
-	/// the client stays idle for `PARK` (`publish`): a busy client takes its own back without
-	/// touching the pool, and its cancel key keeps pointing at them meanwhile, since nobody else
-	/// can have them.
+	/// Sets the node sessions aside at the end of a transaction. They go to the pool when the client
+	/// stays idle for `PARK` (`publish`): a busy client takes its own back without touching the pool,
+	/// and its cancel key keeps pointing at them meanwhile, since nobody else can have them. While
+	/// another client waits for a backend of one of their nodes, they go as soon as this one does not
+	/// come right back, and at the end of its `TURN` at the latest.
 	async fn release(&mut self) -> Result<(), WireError> {
 		self.parked.extend(self.conns.drain());
-		self.parked_until = Some(tokio::time::Instant::now() + PARK);
+		let now = tokio::time::Instant::now();
+		let wanted = |c: &Conn| c.slot.as_ref().is_some_and(crate::gate::Slot::wanted);
+		self.in_turn = self.parked.iter().any(|(_, c)| wanted(c));
+		if !self.in_turn {
+			self.parked_until = Some(now + PARK);
+		} else if (self.parked.iter()).any(|(_, c)| wanted(c) && now - c.since >= TURN) {
+			self.publish();
+		} else {
+			self.parked_until = Some(now + RIGHT_BACK);
+		}
 		Ok(())
 	}
 
@@ -6550,7 +6584,7 @@ impl Router {
 		};
 		if owner == self.cancel_pid {
 			// The backend this session left: still exactly as it was.
-			self.conns.insert(node, c);
+			self.conns.insert(node, c.taken());
 			return Ok(true);
 		}
 		// Another session's: DISCARD ALL, then this client's own startup parameters.
@@ -6596,7 +6630,7 @@ impl Router {
 				return Ok(false);
 			}
 		}
-		self.conns.insert(node, c);
+		self.conns.insert(node, c.taken());
 		Ok(true)
 	}
 
@@ -7621,6 +7655,20 @@ struct Fanout {
 	tag_at: usize,
 }
 
+/// Ends when a client waits for one of the backends a session has set aside.
+fn asked_for(parked: &[(NodeId, Conn)]) -> impl Future<Output = ()> + use<'_> {
+	let mut asked: Vec<_> = (parked.iter())
+		.filter_map(|(_, c)| c.slot.as_ref())
+		.map(|s| Box::pin(s.asked_for()))
+		.collect();
+	std::future::poll_fn(
+		move |cx| match asked.iter_mut().any(|a| a.as_mut().poll(cx).is_ready()) {
+			true => std::task::Poll::Ready(()),
+			false => std::task::Poll::Pending,
+		},
+	)
+}
+
 enum Event {
 	Client(Message),
 	/// Reading from the client failed: it is gone, and nothing more is said to it.
@@ -7628,7 +7676,7 @@ enum Event {
 	Node(NodeId, Message),
 	/// Reading from this node's connection failed.
 	NodeLost(NodeId, WireError),
-	/// The client stayed idle past `PARK`: its node sessions go to the pool.
+	/// The client stayed idle past `PARK`, or another waits for one: its node sessions go to the pool.
 	Idle,
 	/// The router is stopping.
 	Shutdown,

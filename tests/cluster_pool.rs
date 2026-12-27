@@ -385,3 +385,134 @@ async fn one_client_signing_in_again_and_again_holds_few_connections() {
 		"{held} connections held for one client"
 	);
 }
+
+/// More clients than connections. One that a client is done with goes to who waits for it, at once: kept aside
+/// for its client meanwhile, a full pool sleeps more than it works, and clients that never pause keep the others
+/// out. One that nobody waits for stays with its client.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_pool_goes_round() {
+	use std::time::{Duration, Instant};
+	let b = need_bed!();
+	clear_settings(&b).await;
+	let lepis = start_lepis_with(&b, &[("LEPIS_POOL_SIZE", "2")]).await;
+	const ASKS: &str = "select code from oracle.countries limit 1";
+	let mut clients = Vec::new();
+	for i in 0..12 {
+		clients.push(connect_as(&lepis, &format!("round-{i}")).await);
+	}
+
+	// Each pauses after a statement, as an app does: 240 statements.
+	let began = Instant::now();
+	let mut tasks = Vec::new();
+	for c in clients {
+		tasks.push(tokio::spawn(async move {
+			for _ in 0..20 {
+				c.simple_query(ASKS).await.unwrap();
+				tokio::time::sleep(Duration::from_millis(20)).await;
+			}
+			c
+		}));
+	}
+	let mut clients = Vec::new();
+	for t in tasks {
+		clients.push(t.await.unwrap());
+	}
+	let paused = began.elapsed();
+
+	// None pauses: how many statements each has in the same second, twelve for the two connections and two.
+	let mut had = Vec::new();
+	for busy in [12, 2] {
+		let until = Instant::now() + Duration::from_secs(1);
+		let mut tasks = Vec::new();
+		for c in clients.drain(..busy) {
+			tasks.push(tokio::spawn(async move {
+				let mut n = 0;
+				while Instant::now() < until {
+					c.simple_query(ASKS).await.unwrap();
+					n += 1;
+				}
+				(c, n)
+			}));
+		}
+		let mut each = Vec::new();
+		for t in tasks {
+			let (c, n) = t.await.unwrap();
+			clients.push(c);
+			each.push(n);
+		}
+		each.sort_unstable();
+		had.push(each);
+	}
+	let (alone, had) = (had[1].iter().sum::<i32>(), &had[0]);
+	let all = had.iter().sum::<i32>();
+
+	// Both connections are set aside, their clients idle, when a third asks.
+	let mut waits = Vec::new();
+	for _ in 0..15 {
+		tokio::time::sleep(Duration::from_millis(70)).await;
+		let (one, two) = tokio::join!(clients[0].simple_query(ASKS), clients[1].simple_query(ASKS));
+		one.and(two).unwrap();
+		let at = Instant::now();
+		clients[2].simple_query(ASKS).await.unwrap();
+		waits.push(at.elapsed());
+	}
+	waits.sort_unstable();
+
+	// One of the two is in a transaction: it keeps its connection, however many wait, and they share the other.
+	clients[4].simple_query("begin").await.unwrap();
+	let held = one(
+		&clients[4],
+		"select set_config('round.held', 'mine', true) || pg_backend_pid()",
+	)
+	.await;
+	let (kept, others) = tokio::join!(
+		async {
+			tokio::time::sleep(Duration::from_millis(200)).await;
+			one(
+				&clients[4],
+				"select current_setting('round.held') || pg_backend_pid()",
+			)
+			.await
+		},
+		async {
+			let at = Instant::now();
+			for _ in 0..10 {
+				for r in [
+					tokio::join!(clients[5].simple_query(ASKS), clients[6].simple_query(ASKS)),
+					tokio::join!(clients[7].simple_query(ASKS), clients[8].simple_query(ASKS)),
+				] {
+					r.0.and(r.1).unwrap();
+				}
+			}
+			at.elapsed()
+		}
+	);
+	clients[4].simple_query("commit").await.unwrap();
+
+	// Nobody waits: the client has its own connection each time.
+	let mut own = std::collections::BTreeSet::new();
+	for _ in 0..20 {
+		own.insert(one(&clients[3], "select pg_backend_pid()::text").await);
+		tokio::time::sleep(Duration::from_millis(5)).await;
+	}
+	println!(
+		"with pauses {paused:.2?}, without {had:?}, {all} for all and {alone} for two alone, beside a transaction {others:.2?}, a third waited {:.1?} (middle), {:.1?} (most), {} own",
+		waits[7],
+		waits[14],
+		own.len()
+	);
+	assert!(paused < Duration::from_secs(2), "{paused:?}");
+	assert!(had[0] * 3 > had[11], "some had hardly a turn: {had:?}");
+	assert!(
+		all * 2 > alone,
+		"the changes of hands cost more than half: {all} of {alone}"
+	);
+	assert!(waits[7] < Duration::from_millis(20), "{waits:?}");
+	assert!(
+		waits[14] < Duration::from_millis(45),
+		"one waited its 50 ms out: {waits:?}"
+	);
+	assert_eq!(held, kept, "the transaction kept its connection");
+	assert!(others < Duration::from_millis(600), "{others:?}");
+	assert_eq!(own.len(), 1);
+}
