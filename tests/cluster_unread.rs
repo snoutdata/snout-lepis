@@ -535,6 +535,154 @@ async fn a_set_waits_for_the_end_of_the_transaction_before_it() {
 	compared_later(&b, &at, cases).await;
 }
 
+/// What has to be the first in a transaction still is, whatever was before it and whatever goes in between that takes no
+/// snapshot: every answer beside a plain Postgres, and the level the transaction has.
+#[tokio::test]
+async fn a_transaction_gets_its_level_as_on_postgres() {
+	let b = need_bed!();
+	let (_, at) = one_server(&b, "1").await;
+	const LEVEL: &str = "set transaction isolation level serializable";
+	let one = |s: &str| vec![q(s)];
+	let pipe = |sqls: &[&str]| {
+		let mut v: Vec<Message> = (sqls.iter()).flat_map(|s| run("", s, &[])).collect();
+		v.push(just(b'S'));
+		v
+	};
+	let role = || vec![one("begin"), one("set role un_weak")];
+	let before: [(&str, Vec<Vec<Message>>); 8] = [
+		("a begin", vec![one("begin")]),
+		(
+			"a chain behind an error",
+			["begin", "rollback to a", "rollback and chain"]
+				.map(one)
+				.to_vec(),
+		),
+		(
+			"an error, a commit, a chain",
+			["begin", "select 1/0", "select 2", "commit and chain"]
+				.map(one)
+				.to_vec(),
+		),
+		(
+			"an end and a begin in a pipeline",
+			[role(), vec![pipe(&["commit", "begin"])]].concat(),
+		),
+		(
+			"the same in one string",
+			[role(), vec![one("commit; begin")]].concat(),
+		),
+		(
+			"a path",
+			vec![one("begin"), one("set search_path = un, public")],
+		),
+		("reset all", vec![one("begin"), one("reset all")]),
+		(
+			"a path, and all in one string",
+			vec![one("begin; set search_path = un, public")],
+		),
+	];
+	let close = Body::new().byte(b'S').cstr("gone").message(b'C');
+	let between: [(&str, Vec<Vec<Message>>); 9] = [
+		("nothing", vec![]),
+		("a SHOW", vec![one("show timezone")]),
+		("a Close", vec![vec![close, just(b'S')]]),
+		("a Sync", vec![vec![just(b'S')]]),
+		("a SET LOCAL", vec![one("set local timezone = 'UTC+5'")]),
+		("an empty one", vec![one("")]),
+		("SET CONSTRAINTS", vec![one("set constraints all deferred")]),
+		("a NOTIFY", vec![one("notify un")]),
+		(
+			"several",
+			vec![one("show role; notify un"), pipe(&["show role", ""])],
+		),
+	];
+	let levels: [(&str, Vec<Message>); 6] = [
+		("alone", one(LEVEL)),
+		(
+			"read only",
+			one("set transaction isolation level serializable, read only, deferrable"),
+		),
+		(
+			"a second BEGIN",
+			one("begin isolation level repeatable read"),
+		),
+		("in a string", one(&format!("{LEVEL}; select 1"))),
+		("in a pipeline", pipe(&[LEVEL, "select 1"])),
+		("too late", pipe(&["select 1", LEVEL])),
+	];
+	let mut wrong = Vec::new();
+	let mut set = 0;
+	for (first, start) in &before {
+		for (then, middle) in &between {
+			for (how, level) in &levels {
+				let mut said = Vec::new();
+				for to in [&b.reference, &at] {
+					let mut c = Raw::new(to, "lepis_app", "app-pw").await;
+					let mut out = Vec::new();
+					for w in start.iter().chain(middle).chain([level]) {
+						out.extend(c.say(w).await);
+					}
+					// Only the new path has this table.
+					let after = ["show transaction_isolation", "select count(*) from late"];
+					for s in after.into_iter().chain(["commit", STATE]) {
+						out.extend(c.say(&[q(s)]).await);
+					}
+					said.push(out);
+				}
+				set += usize::from(said[0].iter().any(|a| a == "(serializable)"));
+				if said[0] != said[1] {
+					wrong.push(format!(
+						"{first}, {then}, {how}\n\tLepis    {:?}\n\tPostgres {:?}",
+						said[1], said[0]
+					));
+				}
+			}
+		}
+	}
+	assert!(set > 200, "only {set} transactions got their level");
+	let n = wrong.len();
+	wrong.truncate(12);
+	assert!(n == 0, "{n} wrong\n{}", wrong.join("\n"));
+}
+
+/// The same with several servers. The path set before the level still counts for the statement behind it.
+#[tokio::test]
+async fn a_path_set_before_the_level_counts_on_several_servers() {
+	let b = need_bed!();
+	let at = start_lepis(&b).await;
+	let mut wrong = Vec::new();
+	for tenant in one_per_node(&b) {
+		for level in [
+			"set transaction isolation level repeatable read",
+			"show timezone",
+		] {
+			let mut said = Vec::new();
+			for to in [&b.reference, &at] {
+				let mut c = Raw::new(to, "lepis_app", "app-pw").await;
+				let mut out = Vec::new();
+				for s in [
+					"begin",
+					"set search_path = oracle, public",
+					level,
+					"show transaction_isolation",
+					&format!("select count(*) from orders where tenant_id = {tenant}"),
+					"commit",
+				] {
+					out.extend(c.say(&[q(s)]).await);
+				}
+				said.push(out);
+			}
+			if said[0] != said[1] {
+				wrong.push(format!(
+					"tenant {tenant}, {level}\n\tLepis    {:?}\n\tPostgres {:?}",
+					said[1], said[0]
+				));
+			}
+		}
+	}
+	assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
 /// A client that sends 20 MB of transactions in one go, each with a role, a savepoint and an end, and reads nothing
 /// before all of it is out: the router holds what has to wait and takes in the rest.
 #[tokio::test]

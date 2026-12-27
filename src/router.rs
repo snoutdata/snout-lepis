@@ -1959,7 +1959,7 @@ impl Router {
 	async fn plan_once(&mut self, batch: &[Message]) -> Result<Plan, WireError> {
 		self.refresh_settings().await;
 		self.refresh_catalog();
-		if self.search_path_dirty && self.inflight.is_empty() {
+		if self.search_path_dirty && self.inflight.is_empty() && self.may_ask_path(batch) {
 			self.refresh_search_path().await?;
 		}
 		let mut acc = Acc::default();
@@ -3196,6 +3196,48 @@ impl Router {
 				hint: "Lepis's SQL parser is older than the node's; rewrite the statement without the newest syntax.".into(),
 			},
 		}))
+	}
+
+	/// Whether the path is asked for before `batch`. The question is a SELECT: in an open transaction it takes the
+	/// snapshot, and what has to come before one (the transaction's level) is refused behind it. So it waits while
+	/// nothing names a table, and a transaction that failed answers none. On one server all goes there whatever the path
+	/// is; on several it is asked, and what comes too late then is refused.
+	fn may_ask_path(&self, batch: &[Message]) -> bool {
+		match self.tx_status {
+			b'I' => return true,
+			b'E' => return false,
+			_ => {}
+		}
+		let mut parsed: HashMap<String, String> = HashMap::new();
+		let mut quiet = Vec::new();
+		for m in batch {
+			let known = |name: &str| self.statements.get(name).map(|p| p.sql.clone());
+			let sql = match m.tag {
+				b'Q' => Some(cstr(&m.body)),
+				b'P' => parse_parse(&m.body).ok().map(|(name, sql)| {
+					parsed.insert(name, sql.clone());
+					sql
+				}),
+				b'B' => (bind_names(&m.body).ok())
+					.and_then(|(_, name)| parsed.get(&name).cloned().or_else(|| known(&name))),
+				b'D' if m.body.first() == Some(&b'S') => {
+					let name = cstr(&m.body[1..]);
+					parsed.get(&name).cloned().or_else(|| known(&name))
+				}
+				// A portal was looked at when it was bound.
+				b'D' | b'E' | b'C' | b'S' | b'H' => continue,
+				_ => None,
+			};
+			match sql {
+				Some(sql) => quiet.extend(takes_no_snapshot(&self.analyze(&sql))),
+				None => quiet.push(false),
+			}
+		}
+		match quiet.iter().position(|q| !q) {
+			None => false,
+			Some(0) => true,
+			Some(_) => !self.catalog.one_server(),
+		}
 	}
 
 	async fn refresh_search_path(&mut self) -> Result<(), WireError> {
@@ -7702,6 +7744,24 @@ impl Router {
 }
 
 type Analysed = Result<Vec<Statement>, AnalyzeError>;
+
+/// For each statement of a text whether Postgres runs it without a snapshot, and it names no table: what begins, ends or
+/// sets, SHOW, LISTEN and NOTIFY. LOCK takes none either, but names one.
+fn takes_no_snapshot(a: &Analysed) -> Vec<bool> {
+	let all = pieces::known(a);
+	if a.is_err() && all.is_empty() {
+		return vec![false];
+	}
+	(all.iter())
+		.map(|s| {
+			!s.unread
+				&& matches!(
+					s.facts.kind,
+					route::Kind::Transaction | route::Kind::Session
+				)
+		})
+		.collect()
+}
 
 fn row_too_long() -> route::Refusal {
 	route::Refusal {

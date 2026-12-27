@@ -48,8 +48,7 @@ pub(crate) fn unread(
 	search_path: &[String],
 	reads: bool,
 ) -> Option<Vec<Statement>> {
-	let one_server = catalog.nodes.len() < 2 && catalog.relations.is_empty();
-	if sql.len() <= LONG || !one_server {
+	if sql.len() <= LONG || !catalog.one_server() {
 		return None;
 	}
 	let all = cut(sql);

@@ -210,6 +210,11 @@ fn bad<T>(m: impl Into<String>) -> Result<T, CatalogError> {
 }
 
 impl Catalog {
+	/// Everything goes to the main server, whatever a statement says.
+	pub fn one_server(&self) -> bool {
+		self.nodes.len() < 2 && self.relations.is_empty()
+	}
+
 	pub fn home(&self) -> Option<&Node> {
 		self.nodes.values().find(|n| n.home)
 	}
