@@ -1039,6 +1039,39 @@ async fn leaves(at: &str, stmts: &[&str], goodbye: bool) {
 	tokio::time::sleep(Duration::from_secs(2)).await;
 }
 
+/// All were sent to the server, and it was still at the first when the client said goodbye: the others run too. The
+/// client's socket stays open until the other side ends it, so a plain Postgres is certain to run every one.
+#[tokio::test]
+async fn what_the_server_has_not_read_at_a_goodbye_runs() {
+	let b = need_bed!();
+	let (one, at) = one_server(&b, "1").await;
+	let there = connect(&one.home, "postgres", "x").await;
+	let plain = connect(&b.reference, "postgres", "x").await;
+	for (whose, at, looks) in [("Postgres", &b.reference, &plain), ("Lepis", &at, &there)] {
+		let mut c = Raw::new(at, "lepis_app", "app-pw").await;
+		let mut all = vec![q("select pg_sleep(0.3)")];
+		all.extend((400..410).map(|n| q(&format!("insert into un.plain values ({n}, 'left')"))));
+		all.push(just(b'X'));
+		let bytes: Vec<u8> = all.iter().flat_map(|m| m.encode()).collect();
+		tokio::io::AsyncWriteExt::write_all(c.0.get_mut(), &bytes)
+			.await
+			.unwrap();
+		let ends = async { while c.0.next().await.is_ok() {} };
+		tokio::time::timeout(Duration::from_secs(10), ends)
+			.await
+			.expect("the other side ends it");
+		tokio::time::sleep(Duration::from_secs(1)).await;
+		let row = looks
+			.query_one(
+				"select count(*) from un.plain where id between 400 and 409",
+				&[],
+			)
+			.await
+			.unwrap();
+		assert_eq!(row.get::<_, i64>(0), 10, "{whose}");
+	}
+}
+
 /// The same with statements for several servers in between: every answer in its place.
 #[tokio::test]
 async fn answers_come_in_order_from_several_servers() {
