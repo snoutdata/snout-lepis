@@ -115,6 +115,8 @@ pub struct Statement {
 	/// What it leaves in the node's session that transaction pooling cannot carry
 	/// (`analyze::session_bound`).
 	pub session_bound: Option<&'static str>,
+	/// Only its place in the text is known, not what it says (`pieces.rs`): all else here is empty.
+	pub unread: bool,
 }
 
 /// Why a statement could not be analysed.

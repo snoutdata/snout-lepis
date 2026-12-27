@@ -35,6 +35,49 @@ pub(crate) fn pieces(sql: &str, catalog: &Catalog, search_path: &[String]) -> Ve
 		.collect()
 }
 
+/// A text longer than this is not read if it needn't be (`unread`).
+const LONG: usize = 16 * 1024;
+
+/// The statements of a long text that goes to its one server whatever its rows are, without reading those that change
+/// or, where `reads` says so, read rows: a tree takes hundreds of times its text. None when the text has to be read:
+/// it is short, a table is spread or in chunks, or it may leave something in the session that only reading shows.
+/// What it returns stands for a text that was read: its server gets the same bytes either way.
+pub(crate) fn unread(
+	sql: &str,
+	catalog: &Catalog,
+	search_path: &[String],
+	reads: bool,
+) -> Option<Vec<Statement>> {
+	let one_server = catalog.nodes.len() < 2 && catalog.relations.is_empty();
+	// What a function may leave in the session is told by its name, and that may be written with escapes.
+	let has = |word: &str| {
+		let word = word.as_bytes();
+		(sql.as_bytes().windows(word.len())).any(|w| w.eq_ignore_ascii_case(word))
+	};
+	let leaves = ["advisory_lock", "set_config", "u&\"", "u&'"];
+	if sql.len() <= LONG || !one_server || leaves.into_iter().any(has) {
+		return None;
+	}
+	let all = cut(sql);
+	let rows = |first| match first {
+		Token::Insert | Token::Update | Token::DeleteP | Token::Merge => true,
+		Token::Select | Token::Values => reads,
+		_ => false,
+	};
+	if !all.iter().any(|(_, first)| rows(*first)) {
+		return None;
+	}
+	(all.into_iter())
+		.map(|(at, first)| {
+			if rows(first) {
+				return Some(UNTOLD);
+			}
+			let mut one = analyze::read(sql.get(at)?, catalog, search_path).ok()?;
+			(one.len() == 1).then(|| one.remove(0))
+		})
+		.collect()
+}
+
 /// Whether a statement that begins with this word may be one of the transaction's or the session's settings.
 fn tells(first: Token) -> bool {
 	use Token as T;
@@ -68,6 +111,7 @@ const UNTOLD: Statement = Statement {
 	tx: None,
 	session: None,
 	session_bound: None,
+	unread: true,
 };
 
 /// Where each statement stands, and its first word: between the semicolons that are in no parenthesis (a rule's
@@ -125,6 +169,80 @@ mod tests {
 	/// A statement Postgres runs and Lepis can't read.
 	fn long() -> String {
 		format!("select 1{}", "+1".repeat(200))
+	}
+
+	/// `count` rows for an INSERT.
+	fn rows(count: usize) -> String {
+		let all: Vec<String> = (0..count).map(|n| format!("({n}, 'a; b')")).collect();
+		all.join(", ")
+	}
+
+	#[test]
+	fn a_long_text_leaves_the_same_whether_it_is_read_or_not() {
+		let (none, path) = (Catalog::default(), ["public".to_string()]);
+		let long = format!("insert into t values {} returning 1", rows(3000));
+		let ids: Vec<String> = (0..5000).map(|n| n.to_string()).collect();
+		let list = format!("select * from t where id in ({})", ids.join(", "));
+		for text in [
+			long.clone(),
+			format!("{list}; {long}"),
+			format!("begin; set local a.b = 1; {long}; commit; set role x; {list}"),
+			format!("SET a.b = 'x;y'; {long}; reset a.b; savepoint s; rollback to s"),
+			format!("listen c; {long}"),
+			format!("create temp table u (a int); {long};;"),
+			format!("/* a; b */ -- c\n{long} -- d"),
+			format!("(select 1); {long}"),
+		] {
+			let read = analyze::read(&text, &none, &path).unwrap();
+			let not = unread(&text, &none, &path, true).expect(&text[..40]);
+			let left = |s: &Statement| (s.tx, s.session, s.session_bound);
+			assert_eq!(
+				read.iter().map(left).collect::<Vec<_>>(),
+				not.iter().map(left).collect::<Vec<_>>()
+			);
+			for (a, b) in read
+				.iter()
+				.zip(&not)
+				.filter(|(a, _)| a.tx.is_some() || a.session.is_some())
+			{
+				assert_eq!(a.sql, b.sql);
+			}
+		}
+	}
+
+	#[test]
+	fn a_text_that_has_to_be_read_is_read() {
+		let (none, path) = (Catalog::default(), ["public".to_string()]);
+		let read = |sql: &str, c: &Catalog, reads| unread(sql, c, &path, reads).is_none();
+		let long = format!("insert into t values {}", rows(3000));
+		assert!(!read(&long, &none, false));
+		assert!(read("insert into t values (1)", &none, true), "short");
+		for text in [
+			format!("create temp table u as values {}", rows(3000)),
+			format!("prepare p as {long}"),
+			format!("explain {long}"),
+			format!("{long}; select pg_advisory_lock(1)"),
+			format!("{long}; select set_config('a.b', 'c', false)"),
+			format!("{long}; select SET_Config('a.b', 'c', false)"),
+			format!("{long}; select U&\"set\\005fconfig\"('a.b', 'c', false)"),
+			format!("with a as (select 1) {long}"),
+			format!("{long}; select 'a"),
+			format!("{long}; select 'a'\n--\n'b'"),
+			format!("{long}; what is this"),
+		] {
+			assert!(read(&text, &none, true), "{}", &text[text.len() - 40..]);
+		}
+		let list = format!("select {}", vec!["1"; 9000].join(", "));
+		assert!(read(&list, &none, false) && !read(&list, &none, true));
+		let mut chunks = Catalog::default();
+		let t = crate::catalog::RelationName {
+			schema: "public".into(),
+			table: "u".into(),
+		};
+		chunks
+			.relations
+			.insert(t, crate::catalog::RelationKind::Reference);
+		assert!(read(&long, &chunks, true));
 	}
 
 	fn of(sql: &str) -> Vec<Statement> {

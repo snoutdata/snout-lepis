@@ -1328,6 +1328,12 @@ impl Router {
 				continue;
 			}
 			acc.statements += 1;
+			// All it could be about is on the one server.
+			if s.unread {
+				acc.data = true;
+				acc.targets.push(self.home());
+				continue;
+			}
 			// Schema changes and role statements: where and how (ddl.rs, roles.rs).
 			if matches!(s.facts.kind, route::Kind::Ddl | route::Kind::Other) {
 				let names: Vec<crate::catalog::RelationName> =
@@ -3026,7 +3032,13 @@ impl Router {
 		if let Some(a) = self.known.borrow().get(q) {
 			return a;
 		}
-		let a = Arc::new(analyze::analyze(sql, &self.catalog, &self.search_path));
+		// What only reads has to be told apart where it may go to a replica.
+		let reads = self.settings.read_replicas.is_empty();
+		let unread = pieces::unread(sql, &self.catalog, &self.search_path, reads);
+		let a = Arc::new(unread.map_or_else(
+			|| analyze::analyze(sql, &self.catalog, &self.search_path),
+			Ok,
+		));
 		self.known.borrow_mut().put(q, &a);
 		a
 	}

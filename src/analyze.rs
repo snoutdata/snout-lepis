@@ -103,6 +103,7 @@ pub(crate) fn read(
 			facts: a.finish(kind)?,
 			tx,
 			session,
+			unread: false,
 		});
 	}
 	Ok(out)
