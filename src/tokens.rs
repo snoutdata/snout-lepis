@@ -1,0 +1,344 @@
+//! The tokens of a text, one after the other, without a list of them all: such a list takes thirty times the text.
+//! The parser library's scanner reads it, in slices that overlap; nothing here knows what a string or a comment is.
+//!
+//! What a slice says of its last two tokens is not used: the next slice begins with them. Every other token is what it
+//! is in the whole text, because the scanner had seen what ends it. It looks further than one token only in `$tag` and
+//! `U&`, which are two tokens until their quote is there; behind a string, where another part of it may follow after
+//! spaces, so a comment doesn't count as a token; and in a row of operator signs, inside which no slice ends.
+//!
+//! It is Postgres's scanner but for one thing: a string that goes on behind a comment is two strings here.
+
+use std::ops::Range;
+
+use pg_query::protobuf::Token;
+
+/// How long a slice is, unless a string or a comment in it goes on for longer.
+const SLICE: usize = 64 * 1024;
+
+/// Every token of `sql` with its place in it, without the comments. An error where the scanner has one, after the tokens
+/// before it.
+pub fn each(sql: &str, seen: impl FnMut(Token, Range<usize>)) -> pg_query::Result<()> {
+	in_slices(sql, SLICE, seen)
+}
+
+fn in_slices(
+	sql: &str,
+	least: usize,
+	mut seen: impl FnMut(Token, Range<usize>),
+) -> pg_query::Result<()> {
+	let (mut from, mut size) = (0, least);
+	loop {
+		let to = end(sql, from + size);
+		let last = to == sql.len();
+		let scanned = match pg_query::scan(&sql[from..to]) {
+			Ok(s) => s,
+			Err(pg_query::Error::Scan(m)) if last => return Err(pg_query::Error::Parse(m)),
+			Err(e) if last => return Err(e),
+			// What is open at the end of the slice may be closed behind it.
+			Err(_) => {
+				size += size / 2 + 1;
+				continue;
+			}
+		};
+		let told = || {
+			(scanned.tokens.iter())
+				.map(|t| (Token::try_from(t.token).unwrap_or(Token::Nul), t))
+				.filter(|(token, _)| !matches!(token, Token::SqlComment | Token::CComment))
+		};
+		let place = |n: i32| from + usize::try_from(n).unwrap_or(0);
+		let sure = if last {
+			usize::MAX
+		} else {
+			told().count().saturating_sub(2)
+		};
+		for (token, t) in told().take(sure) {
+			seen(token, place(t.start)..place(t.end));
+		}
+		if last {
+			return Ok(());
+		}
+		from = told().nth(sure).map_or(from, |(_, t)| place(t.start));
+		size = if sure == 0 {
+			size + size / 2 + 1
+		} else {
+			least
+		};
+	}
+}
+
+/// The first place from `at` on where a slice may end: between two characters, and not after an operator sign.
+fn end(sql: &str, at: usize) -> usize {
+	let sign = |b: u8| b"~!@#^&|`?+-*/%<>=".contains(&b);
+	(at..sql.len())
+		.find(|&n| sql.is_char_boundary(n) && !sign(sql.as_bytes()[n - 1]))
+		.unwrap_or(sql.len())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	type Seen = (Vec<(Token, Range<usize>)>, Option<String>);
+
+	/// The scanner's own list, or its error.
+	fn whole(sql: &str) -> Seen {
+		let place = |n: i32| usize::try_from(n).unwrap();
+		match pg_query::scan(sql) {
+			Ok(s) => (
+				(s.tokens.iter())
+					.map(|t| {
+						let token = Token::try_from(t.token).unwrap_or(Token::Nul);
+						(token, place(t.start)..place(t.end))
+					})
+					.filter(|(t, _)| !matches!(t, Token::SqlComment | Token::CComment))
+					.collect(),
+				None,
+			),
+			Err(pg_query::Error::Scan(m)) => (Vec::new(), Some(m)),
+			Err(e) => panic!("{e}"),
+		}
+	}
+
+	fn sliced(sql: &str, least: usize) -> Seen {
+		let mut all = Vec::new();
+		match in_slices(sql, least, |t, at| all.push((t, at))) {
+			Ok(()) => (all, None),
+			Err(pg_query::Error::Parse(m)) => (Vec::new(), Some(m)),
+			Err(e) => panic!("{e}"),
+		}
+	}
+
+	/// What begins, ends or holds something, whole and in parts.
+	const PARTS: [&str; 80] = [
+		"select",
+		" ",
+		"\n",
+		"  \t",
+		"\r",
+		",",
+		";",
+		"(",
+		")",
+		"[",
+		"]",
+		".",
+		"..",
+		":",
+		"::int",
+		":=",
+		"=>",
+		"1",
+		"1.5",
+		".5",
+		"1.",
+		"1..2",
+		"1e5",
+		"1e+5",
+		"1E-5",
+		"1e",
+		"0xff",
+		"0x",
+		"1_000",
+		"e",
+		"E",
+		"u",
+		"U&",
+		"n",
+		"N",
+		"+",
+		"-",
+		"*",
+		"/",
+		"<",
+		">=",
+		"<>",
+		"||",
+		"@",
+		"a",
+		"a$b",
+		"é",
+		"\"",
+		"\"a;\"\"b\"",
+		"'",
+		"''",
+		"'s'",
+		"'a\\'",
+		"E'\\''",
+		"e'a''\\'c'",
+		"E'\\\\'",
+		"U&'d\\0061'",
+		"U&\"d\\0061\"",
+		"b'101'",
+		"x'1f'",
+		"$",
+		"$1",
+		"$$",
+		"$a$",
+		"$a",
+		"$é$ x $é$",
+		"--",
+		"-- c ' ; \n",
+		"/*",
+		"*/",
+		"/* a /* ' */ b */",
+		"\\",
+		"?",
+		"+-+-@",
+		"%",
+		"--\n",
+		"--1\r\n",
+		"€",
+		"😀",
+		"uescape '!'",
+	];
+
+	/// The same rows of numbers in every run.
+	fn numbers() -> impl FnMut(usize) -> usize {
+		let mut state = 0x2545_f491_4f6c_dd1d_u64;
+		move |n| {
+			state ^= state << 13;
+			state ^= state >> 7;
+			state ^= state << 17;
+			usize::try_from(state % n as u64).unwrap()
+		}
+	}
+
+	#[test]
+	fn slices_have_the_tokens_of_the_whole_text() {
+		let mut next = numbers();
+		let (mut read, mut refused) = (0, 0);
+		for _ in 0..40_000 {
+			let sql: String = (0..=next(14)).map(|_| PARTS[next(PARTS.len())]).collect();
+			let want = whole(&sql);
+			for least in [1, 2, 5] {
+				assert_eq!(sliced(&sql, least), want, "{sql:?} in slices of {least}");
+			}
+			*(if want.1.is_none() {
+				&mut read
+			} else {
+				&mut refused
+			}) += 1;
+		}
+		assert!(
+			read > 8_000 && refused > 8_000,
+			"{read} read, {refused} refused"
+		);
+	}
+
+	#[test]
+	fn any_signs_side_by_side() {
+		let signs: Vec<char> = "'\"$$-+/*\\@.:;,()eEuUnNxXbB&019_ \n\raé".chars().collect();
+		let mut next = numbers();
+		for _ in 0..60_000 {
+			let sql: String = (0..=next(18)).map(|_| signs[next(signs.len())]).collect();
+			let least = 1 + next(6);
+			assert_eq!(
+				sliced(&sql, least),
+				whole(&sql),
+				"{sql:?} in slices of {least}"
+			);
+		}
+	}
+
+	#[test]
+	fn every_two_parts_side_by_side_wherever_they_are_cut() {
+		for a in PARTS {
+			for b in PARTS {
+				for c in ["", "x", "'"] {
+					let sql = format!("{a}{b}{c}");
+					let want = whole(&sql);
+					for least in 1..=sql.len() {
+						assert_eq!(sliced(&sql, least), want, "{sql:?} in slices of {least}");
+					}
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn a_string_goes_on_behind_comments() {
+		for open in ["", "E", "e", "U&", "B", "X", "N"] {
+			for comments in 0..=5 {
+				for ends in ["\n", " \n ", "\r\n"] {
+					let between: String = (0..comments).map(|n| format!("--{n}{ends}")).collect();
+					for (one, two) in [("a", "b\\"), ("1", "0"), ("a", "€😀")] {
+						let sql = format!(
+							"select {open}'{one}'{ends}{between}'{two}'; set role x; --'\n, 2"
+						);
+						let want = whole(&sql);
+						for least in 1..=sql.len() {
+							assert_eq!(sliced(&sql, least), want, "{sql:?} in slices of {least}");
+						}
+					}
+				}
+			}
+		}
+	}
+
+	/// `cargo test --release … -- --ignored --nocapture`: what very long values cost beside one plain scan.
+	#[test]
+	#[ignore = "prints times"]
+	fn long_values_in_time() {
+		const LONG: usize = 30_000_000;
+		let parts = "'a'\n--\n";
+		for (what, sql) in [
+			("one string", format!("select '{}', 1", "x".repeat(LONG))),
+			(
+				"one comment",
+				format!("select 1 /* {} */, 1", "x".repeat(LONG)),
+			),
+			(
+				"a string in parts",
+				format!("select {}, 1", parts.repeat(LONG / parts.len())),
+			),
+			(
+				"small values",
+				format!("select {}1", "'a', ".repeat(LONG / 50)),
+			),
+		] {
+			let from = std::time::Instant::now();
+			let want = whole(&sql);
+			let plain = from.elapsed();
+			let from = std::time::Instant::now();
+			let mut n = 0;
+			each(&sql, |_, _| n += 1).unwrap();
+			println!(
+				"{what}, {} MB: plain {plain:?}, in slices {:?}",
+				sql.len() / 1_000_000,
+				from.elapsed()
+			);
+			assert_eq!(n, want.0.len());
+		}
+	}
+
+	#[test]
+	fn a_long_text_is_the_same_in_slices() {
+		for one in [
+			"(select * from ",
+			"+1",
+			"::int",
+			" + 1",
+			"(1, 'a b'), ",
+			"a or ",
+			"/* ; */ x ",
+			"-- x\n",
+			"not ",
+			"||'a'",
+			"'a'\n",
+			"$$;$$ ",
+			"\"a b\".",
+		] {
+			let sql = one.repeat(3 * SLICE / one.len());
+			assert!(sliced(&sql, SLICE) == whole(&sql), "{one}");
+		}
+		let value = "x".repeat(5 * SLICE);
+		for sql in [
+			format!("insert into t values (1, '{value}'), (2, 'a');"),
+			format!("select $a${value}$a$, 1 /* {value} */ + 2"),
+			format!("select '{value}"),
+			"''".repeat(SLICE),
+		] {
+			assert!(sliced(&sql, SLICE) == whole(&sql), "{}", &sql[..40]);
+		}
+	}
+}

@@ -70,29 +70,32 @@ const UNTOLD: Statement = Statement {
 	session_bound: None,
 };
 
-/// Where each statement stands, and its first word: between the semicolons that are in no parenthesis (a rule's actions) and in no
-/// function's body. Such a body ends with the END that follows a semicolon.
+/// Where each statement stands, and its first word: between the semicolons that are in no parenthesis (a rule's
+/// actions) and in no function's body. Such a body ends with the END that follows a semicolon.
+///
+/// None at all when one string follows another: with a comment between them they are one to Postgres and two to the
+/// scanner here (`tokens.rs`), and what seems to stand behind the first may stand in it.
 fn cut(sql: &str) -> Vec<(Range<usize>, Token)> {
-	let Ok(scanned) = crate::parse::scan(sql) else {
-		return Vec::new();
-	};
 	let (mut out, mut open, mut body) = (Vec::new(), 0usize, false);
 	// The statement so far, and the word before this one.
 	let mut one: Option<(Range<usize>, Token)> = None;
 	let mut before = Token::Nul;
-	for t in &scanned.tokens {
-		let token = Token::try_from(t.token).unwrap_or(Token::Nul);
-		if matches!(token, Token::SqlComment | Token::CComment) {
-			continue;
-		}
+	let string = |t: Token| {
+		matches!(
+			t,
+			Token::Sconst | Token::Usconst | Token::Bconst | Token::Xconst
+		)
+	};
+	let mut unsure = false;
+	let read = crate::parse::tokens(sql, |token, place| {
+		unsure |= string(token) && string(before);
 		if token == Token::Ascii59 && open == 0 && !body {
 			out.extend(one.take());
 			before = token;
-			continue;
+			return;
 		}
-		let place = |n: i32| usize::try_from(n).unwrap_or(0);
-		let (at, first) = one.get_or_insert((place(t.start)..0, token));
-		at.end = place(t.end);
+		let (at, first) = one.get_or_insert((place.clone(), token));
+		at.end = place.end;
 		match token {
 			Token::Ascii40 => open += 1,
 			Token::Ascii41 => open = open.saturating_sub(1),
@@ -105,6 +108,9 @@ fn cut(sql: &str) -> Vec<(Range<usize>, Token)> {
 			_ => {}
 		}
 		before = token;
+	});
+	if read.is_err() || unsure {
+		return Vec::new();
 	}
 	out.extend(one);
 	out
@@ -200,6 +206,31 @@ mod tests {
 				assert_eq!(all[n + 1].sql, "set role other");
 			}
 		}
+	}
+
+	/// Postgres goes on with a string behind a comment, by the rules of its first part.
+	#[test]
+	fn what_may_stand_in_a_string_is_no_statement() {
+		let long = long();
+		for open in ["", "E", "U&", "B", "X", "N"] {
+			for comments in 1..=5 {
+				let between = "--c\n".repeat(comments);
+				let string = format!("{open}'a'\n{between}'b\\'; set role x; --'");
+				for sql in [
+					format!("select {string}; {long}"),
+					format!("{long}; select {string}"),
+					format!("set role other; {long}; do {string}"),
+				] {
+					assert_eq!(of(&sql), [], "{sql}");
+				}
+			}
+		}
+		// Without a comment it is one string here too.
+		let all = of(&format!(
+			"select E'a'\n \n'b\\'; set role x; --'; {long}; set role other"
+		));
+		assert_eq!(all.len(), 3);
+		assert_eq!(all[2].sql, "set role other");
 	}
 
 	#[test]

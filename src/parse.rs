@@ -2,8 +2,9 @@
 //! deep back as one that can't be read. Nothing else in this crate calls the parser (a test looks).
 
 use std::borrow::Cow;
+use std::ops::Range;
 
-use pg_query::protobuf::{ScanResult, Token};
+use pg_query::protobuf::Token;
 
 /// The stack of the threads that parse (`main.rs`).
 pub const STACK: usize = 8 << 20;
@@ -97,26 +98,18 @@ fn signs_cut(sql: &str) -> Cow<'_, str> {
 	)
 }
 
-/// The tokens of `sql`, at their places in it.
-pub fn scan(sql: &str) -> pg_query::Result<ScanResult> {
-	pg_query::scan(&signs_cut(sql)).map_err(|e| match e {
-		pg_query::Error::Scan(m) => pg_query::Error::Parse(m),
-		e => e,
-	})
+/// Every token of `sql` with its place in it, without the comments; an error where Postgres's scanner has one.
+pub fn tokens(sql: &str, seen: impl FnMut(Token, Range<usize>)) -> pg_query::Result<()> {
+	crate::tokens::each(&signs_cut(sql), seen)
 }
 
 /// The most levels the tree of `sql` can have, never fewer than it has. Every token counts as a level, except that
 /// what stands side by side in one list (between commas, ANDs, ORs, WHENs and semicolons) counts once.
 pub fn depth(sql: &str) -> pg_query::Result<usize> {
-	let scanned = scan(sql)?;
 	let mut open = vec![Open::default()];
 	// A keyword after a dot or AS is a name, and what comes after that one is not.
 	let mut name_next = false;
-	for t in &scanned.tokens {
-		let token = Token::try_from(t.token).unwrap_or(Token::Nul);
-		if matches!(token, Token::SqlComment | Token::CComment) {
-			continue;
-		}
+	tokens(sql, |token, _| {
 		let name = name_next;
 		name_next = !name && matches!(token, Token::Ascii46 | Token::As);
 		let top = open.len() - 1;
@@ -174,7 +167,7 @@ pub fn depth(sql: &str) -> pg_query::Result<usize> {
 			}
 			_ => here.run += 1,
 		}
-	}
+	})?;
 	Ok(open.iter().map(Open::depth).sum())
 }
 
