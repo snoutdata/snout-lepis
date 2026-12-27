@@ -299,7 +299,7 @@ impl Router {
 	}
 
 	/// The steps of a batch whose effect on the session's settings is known when it was answered: of several statements
-	/// that begin or end a transaction, with something set among them or before, and of one of a savepoint, which a
+	/// that begin or end a transaction, with something set among them or before, and of any of a savepoint, which a
 	/// failed transaction refuses.
 	pub(super) fn settled_later(
 		&self,
@@ -311,6 +311,7 @@ impl Router {
 		if tx_verbs.is_empty()
 			|| self.pending_sets.is_empty()
 				&& self.saves.is_empty()
+				&& !tx_verbs.contains(&TxVerb::Other)
 				&& !sessions.iter().any(|(v, _)| sets(v))
 		{
 			return None;

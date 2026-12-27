@@ -347,6 +347,10 @@ async fn a_pipeline_that_ends_a_transaction_leaves_what_postgres_leaves() {
 		];
 		all.map(|s| vec![q(s)]).to_vec()
 	};
+	let never = |first: Vec<Message>| {
+		let then = [ROLE, "rollback to s", "commit"].map(one);
+		[vec![first], then.to_vec()].concat()
+	};
 	let cases: Vec<(&str, Vec<Vec<Message>>)> = vec![
 		("rows in two portions, and a COMMIT that fails", {
 			let part = |max| Body::new().cstr("").i32(max).message(b'E');
@@ -444,7 +448,81 @@ async fn a_pipeline_that_ends_a_transaction_leaves_what_postgres_leaves() {
 			"the same, and the COMMIT fails",
 			and(one(&format!("rollback to s; {TWICE}; commit"))),
 		),
+		// The error comes before the last of them, which never runs. A SET is refused then, and goes with the way back.
+		(
+			"a release that never came",
+			never(pipe(&["begin", "savepoint s", "select 1/0", "release s"])),
+		),
+		(
+			"the same in one string",
+			never(one("begin; savepoint s; select 1/0; release s")),
+		),
+		(
+			"the same, and a SET in it",
+			never(pipe(&[
+				"begin",
+				"savepoint s",
+				ZONE,
+				"select 1/0",
+				"release s",
+			])),
+		),
+		(
+			"the same, and the savepoint before it",
+			[
+				vec![one("begin"), one("savepoint s")],
+				never(pipe(&["select 1/0", "release s"])),
+			]
+			.concat(),
+		),
+		(
+			"a savepoint that never came",
+			[
+				vec![one("begin")],
+				never(pipe(&["savepoint s", "select 1/0", "savepoint t"])),
+			]
+			.concat(),
+		),
+		(
+			"a way back that never came",
+			never(pipe(&[
+				"begin",
+				"savepoint s",
+				"rollback to t",
+				"release s",
+			])),
+		),
 	];
+	compared_later(&b, &at, cases).await;
+}
+
+/// A SET sent without waiting for the end of the transaction before it is the next one's, or the session's; and one
+/// behind an error is what it is on Postgres.
+#[tokio::test]
+async fn a_set_waits_for_the_end_of_the_transaction_before_it() {
+	let b = need_bed!();
+	let (_, at) = one_server(&b, "1").await;
+	const ROLE: &str = "set role un_weak";
+	const ZONE: &str = "set timezone = 'UTC+3'";
+	let mut cases = Vec::new();
+	for (first, stmts, end) in [
+		("begin", &["commit", "begin", ZONE][..], "rollback"),
+		("begin", &["select 1/0", "commit", ROLE], "rollback"),
+		(
+			"begin",
+			&["commit", ROLE, "begin", "reset role"],
+			"rollback",
+		),
+		("begin; reset timezone", &["savepoint a", ROLE], "commit"),
+	] {
+		for (way, all) in without_waiting(stmts) {
+			let name = format!("{way}: {first} | {} | {end}", stmts.join("; "));
+			cases.push((name, vec![vec![q(first)], all, vec![q(end)]]));
+		}
+	}
+	let cases = (cases.iter())
+		.map(|(name, writes)| (name.as_str(), writes.clone()))
+		.collect();
 	compared_later(&b, &at, cases).await;
 }
 
