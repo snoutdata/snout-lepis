@@ -148,8 +148,8 @@ struct InFlight {
 	failed: bool,
 	/// How many statements of it were completed. One that failed before the first did nothing at all.
 	completed: usize,
-	/// What it set and ended in one string, instead of `noted`.
-	string: Option<session::InOneString>,
+	/// What it set and ended in one, instead of `noted`.
+	set_and_ended: Option<session::InOneBatch>,
 	/// A read sent to a replica: its answers are held back until its ReadyForQuery, so one the
 	/// replica refuses as a write (25006) is run again on the primary unseen (replica.rs).
 	retry: Option<Retry>,
@@ -234,8 +234,8 @@ pub struct Router {
 	sets_stood: usize,
 	/// Where in `sets` the batch being sent noted its own (`InFlight::noted`).
 	noted: Option<session::Noted>,
-	/// The same of a string that ends a transaction as well (`InFlight::string`).
-	in_one_string: Option<session::InOneString>,
+	/// The same of one that ends a transaction as well (`InFlight::set_and_ended`).
+	in_one_batch: Option<session::InOneBatch>,
 	search_path: Vec<String>,
 	/// What was understood of the statements it runs, and of all sessions' (known.rs).
 	known: std::cell::RefCell<known::Known>,
@@ -378,7 +378,7 @@ impl Router {
 			sets_list: 0,
 			sets_stood: 0,
 			noted: None,
-			in_one_string: None,
+			in_one_batch: None,
 			search_path: vec!["public".into()],
 			known: Default::default(),
 			tls: Default::default(),
@@ -691,10 +691,10 @@ impl Router {
 					crate::timing::record(done.node, done.sent.elapsed());
 				}
 				let status = m.body.first().copied().unwrap_or(b'I');
-				let undone = match done.string {
-					Some(s) => {
+				let undone = match done.set_and_ended {
+					Some(b) => {
 						let whole = !done.failed;
-						self.settle_string(done.node, s, done.completed, whole, status);
+						self.settle_batch(done.node, b, done.completed, whole, status);
 						false
 					}
 					// A text Postgres can't read runs nothing, and a COMMIT that fails is a ROLLBACK.
@@ -713,7 +713,8 @@ impl Router {
 				self.at_rest();
 				return Ok(());
 			}
-			b'C' => front.completed += 1,
+			// `s`: it has more rows, and is executed again for them. `I`: there was nothing in it.
+			b'C' | b's' | b'I' => front.completed += 1,
 			b'E' => {
 				front.failed = true;
 				if let Some(f) = self.flushing.as_mut() {
@@ -1866,7 +1867,8 @@ impl Router {
 	}
 
 	fn depends_on_tx(&self, p: &Plan, batch: &[Message]) -> bool {
-		let plain = matches!(p, Plan::Node { join: false, begin: None, sessions, .. } if sessions.is_empty());
+		let plain = matches!(p, Plan::Node { join: false, begin: None, sessions, tx_verbs, .. }
+			if sessions.is_empty() && tx_verbs.is_empty());
 		if !plain
 			|| self.pinned.is_some()
 			|| self.tx_status != b'I'
@@ -2438,19 +2440,9 @@ impl Router {
 				} else {
 					self.batch_runs(&batch)
 				};
-				// A string that ends a transaction, with something set in it or before it: what stands is known when
-				// it was answered, so nothing else is under way meanwhile (`search_path_dirty` holds the next back).
-				let mut before = None;
-				if matches!(&batch[..], [m] if m.tag == b'Q')
-					&& tx_verbs.iter().any(|v| *v != TxVerb::Begin)
-					&& (runs.iter()).any(|sql| pieces::known(&self.analyze(sql)).len() > 1)
-					&& (!self.pending_sets.is_empty()
-						|| (sessions.iter())
-							.any(|(v, _)| !matches!(v, SessionVerb::SetLocal | SessionVerb::Other)))
-				{
-					self.wait_idle().await?;
-					before = Some((self.pending_sets.clone(), self.saves.clone()));
-				}
+				// What stands of it is noted when it was answered; nothing else is under way (`depends_on_tx`).
+				let before = (self.settled_later(&batch, &tx_verbs, &sessions))
+					.map(|steps| (steps, (self.pending_sets.clone(), self.saves.clone())));
 				let opens_tx = runs.iter().any(|sql| {
 					(pieces::known(&self.analyze(sql)).iter()).any(|s| s.tx == Some(TxVerb::Begin))
 				});
@@ -2481,9 +2473,8 @@ impl Router {
 					}
 				}
 				self.noted = self.noted_since(noted_from);
-				if let (Some(before), [sql]) = (before, &runs[..]) {
-					let steps = session::steps(pieces::known(&self.analyze(sql)));
-					self.note_string(node, steps, before, noted_from);
+				if let Some((steps, before)) = before {
+					self.note_batch(node, steps, before, noted_from);
 				}
 				let next = self.next_block(&runs);
 				let rolls_back = tx_verbs.contains(&TxVerb::Rollback);
@@ -2607,7 +2598,7 @@ impl Router {
 		}
 		self.send(node, &out).await?;
 		let mut noted = self.noted.take();
-		let mut string = self.in_one_string.take();
+		let mut set_and_ended = self.in_one_batch.take();
 		// One InFlight per Sync / Query; the swallow list belongs to the first.
 		for i in 0..syncs {
 			self.inflight.push_back(InFlight {
@@ -2623,7 +2614,7 @@ impl Router {
 				noted: noted.take(),
 				failed: false,
 				completed: 0,
-				string: string.take(),
+				set_and_ended: set_and_ended.take(),
 				retry: None,
 				replan: None,
 				sent: std::time::Instant::now(),
@@ -3029,7 +3020,7 @@ impl Router {
 					noted: None,
 					failed: false,
 					completed: 0,
-					string: None,
+					set_and_ended: None,
 					retry: None,
 					replan: None,
 					sent: std::time::Instant::now(),

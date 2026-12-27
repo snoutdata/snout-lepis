@@ -196,8 +196,8 @@ pub(super) enum Step {
 	Nothing,
 }
 
-/// A string that sets something and ends a transaction, by statement.
-pub(super) fn steps(stmts: &[Statement]) -> Vec<Step> {
+/// The statements of a text that sets something and ends a transaction.
+fn steps(stmts: &[Statement]) -> Vec<Step> {
 	(stmts.iter())
 		.map(|s| match (s.tx, &s.session) {
 			(Some(TxVerb::Commit), _) => Step::Commit,
@@ -218,16 +218,16 @@ pub(super) fn steps(stmts: &[Statement]) -> Vec<Step> {
 /// The settings of an open transaction, and its savepoints with how many of them were before each.
 type Pending = (Vec<String>, Vec<(String, usize)>);
 
-/// Such a string on its way. Where in it an error came decides what stands of it, as Postgres has it: what was set
-/// before a COMMIT that was completed, and nothing after the last one.
-pub(super) struct InOneString {
+/// Such a string or pipeline on its way. Where in it an error came decides what stands of it, as Postgres has it: what
+/// was set before a COMMIT that was completed, and nothing after the last one.
+pub(super) struct InOneBatch {
 	steps: Vec<Step>,
 	/// The transaction it was sent in, and whether that had failed.
 	before: Pending,
 	failed: bool,
 }
 
-impl InOneString {
+impl InOneBatch {
 	/// Of the first `completed` statements: what stands, and what is still open after them.
 	fn after(self, completed: usize) -> (Vec<String>, Pending) {
 		let (mut open, mut saves) = self.before;
@@ -235,7 +235,10 @@ impl InOneString {
 		for step in self.steps.into_iter().take(completed) {
 			match step {
 				Step::Set(sql) => open.push(sql),
-				Step::Savepoint(s) => block::saved(&mut open, &mut saves, s),
+				Step::Savepoint(s) => {
+					failed &= !matches!(s, analyze::Savepoint::BackTo(_));
+					block::saved(&mut open, &mut saves, s);
+				}
 				Step::Commit | Step::Rollback => {
 					if matches!(step, Step::Commit) && !failed {
 						stands.append(&mut open);
@@ -295,9 +298,59 @@ impl Router {
 		}
 	}
 
-	/// Takes back what `note_set` noted of a string about to be sent to `node`: it is settled when it was answered.
+	/// The steps of a batch whose effect on the session's settings is known when it was answered: of several statements
+	/// that begin or end a transaction, with something set among them or before, and of one of a savepoint, which a
+	/// failed transaction refuses.
+	pub(super) fn settled_later(
+		&self,
+		batch: &[Message],
+		tx_verbs: &[TxVerb],
+		sessions: &[(SessionVerb, String)],
+	) -> Option<Vec<Step>> {
+		let sets = |v: &SessionVerb| !matches!(v, SessionVerb::SetLocal | SessionVerb::Other);
+		if tx_verbs.is_empty()
+			|| self.pending_sets.is_empty()
+				&& self.saves.is_empty()
+				&& !sessions.iter().any(|(v, _)| sets(v))
+		{
+			return None;
+		}
+		let steps = self.steps_of(batch);
+		(steps.len() > 1 || matches!(steps[..], [Step::Savepoint(_)])).then_some(steps)
+	}
+
+	/// What each statement that `batch` runs does to the session's settings, in the order they are answered.
+	pub(super) fn steps_of(&self, batch: &[Message]) -> Vec<Step> {
+		let known = |sql: &str| steps(pieces::known(&self.analyze(sql)));
+		let mut parsed: HashMap<String, String> = HashMap::new();
+		let mut bound: HashMap<String, String> = HashMap::new();
+		let mut out = Vec::new();
+		for m in batch {
+			match m.tag {
+				b'Q' => out.extend(known(&cstr(&m.body))),
+				b'P' => parsed.extend(parse_parse(&m.body).ok()),
+				b'B' => {
+					if let Ok((portal, name)) = bind_names(&m.body) {
+						let of = || self.statements.get(&name).map(|p| p.sql.clone());
+						let sql = parsed.get(&name).cloned().or_else(of);
+						bound.insert(portal, sql.unwrap_or_default());
+					}
+				}
+				// One that goes on with its rows, or was bound in an earlier batch, sets nothing.
+				b'E' => match take_cstr(&m.body).ok().and_then(|(p, _)| bound.remove(&p)) {
+					// One answer, whatever the text is.
+					Some(sql) => out.push(known(&sql).pop().unwrap_or(Step::Nothing)),
+					None => out.push(Step::Nothing),
+				},
+				_ => {}
+			}
+		}
+		out
+	}
+
+	/// Takes back what `note_set` noted of a batch about to be sent to `node`: it is settled when it was answered.
 	/// Before it the open transaction had set `before`, and `sets` had `from` entries.
-	pub(super) fn note_string(
+	pub(super) fn note_batch(
 		&mut self,
 		node: NodeId,
 		steps: Vec<Step>,
@@ -309,25 +362,30 @@ impl Router {
 		if let Some(c) = self.conns.get_mut(&node) {
 			c.sets_applied = c.sets_applied.min(from);
 		}
-		self.pending_sets.clone_from(&before.0);
-		self.search_path_dirty = true;
-		self.in_one_string = Some(InOneString {
+		// What it sets says so itself (`note_set`), and what fails (`settle_batch`).
+		self.search_path_dirty |= steps.iter().any(|s| {
+			let back = matches!(s, Step::Savepoint(analyze::Savepoint::BackTo(_)));
+			back || matches!(s, Step::Commit | Step::Rollback)
+		});
+		(self.pending_sets, self.saves) = before.clone();
+		self.in_one_batch = Some(InOneBatch {
 			steps,
 			before,
 			failed: self.tx_status == b'E',
 		});
 	}
 
-	/// `node` answered such a string: this many of its statements were completed, or the whole of it.
-	pub(super) fn settle_string(
+	/// `node` answered such a batch: this many of its statements were completed, or the whole of it.
+	pub(super) fn settle_batch(
 		&mut self,
 		node: NodeId,
-		string: InOneString,
+		batch: InOneBatch,
 		completed: usize,
 		whole: bool,
 		status: u8,
 	) {
-		let (mut stands, mut open) = string.after(completed);
+		self.search_path_dirty |= !whole;
+		let (mut stands, mut open) = batch.after(completed);
 		if status == b'I' {
 			// What came after its last end was a transaction of its own.
 			if whole {
@@ -502,9 +560,11 @@ mod tests {
 	fn after(before: &[&str], failed: bool, string: &str, completed: usize) -> (String, String) {
 		let all = analyze::analyze(string, &Catalog::default(), &["public".into()]).unwrap();
 		let before: Vec<String> = before.iter().map(|s| s.to_string()).collect();
-		let string = InOneString {
+		// The savepoint `b` was made after all of it.
+		let saves = vec![("b".to_string(), before.len())];
+		let string = InOneBatch {
 			steps: steps(&all),
-			before: (before, Vec::new()),
+			before: (before, saves),
 			failed,
 		};
 		let (stands, (open, _)) = string.after(completed);
@@ -531,6 +591,11 @@ mod tests {
 		assert_eq!(
 			after(&["set a.z = 0"], true, next, 3),
 			("set a.a = 1".into(), String::new())
+		);
+		// Unless it went back to a savepoint before.
+		assert_eq!(
+			after(&["set a.z = 0"], true, "rollback to b; commit", 2),
+			("set a.z = 0".into(), String::new())
 		);
 		let back = "set a.a = 1; rollback; set local a.b = 2; reset all";
 		assert_eq!(

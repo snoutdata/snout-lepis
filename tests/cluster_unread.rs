@@ -13,13 +13,14 @@ use std::time::{Duration, Instant};
 
 use common::raw::*;
 use common::*;
-use lepis::wire::Message;
+use lepis::wire::{Body, Message};
 
 /// What a session has set, as a statement tells it.
 const STATE: &str = "select session_user, current_setting('role'), current_setting('search_path'), \
 	current_setting('timezone'), coalesce(current_setting('app.who', true), '')";
 
-const MADE: &str = "drop schema if exists un cascade; drop role if exists un_weak; create role un_weak nologin; \
+const MADE: &str = "set scram_iterations = 1; alter role lepis_app password 'app-pw'; reset scram_iterations; \
+	drop schema if exists un cascade; drop role if exists un_weak; create role un_weak nologin; \
 	grant un_weak to lepis_app; create schema un authorization lepis_app; grant usage on schema un to un_weak; \
 	create table un.late (id int unique deferrable initially deferred); \
 	create table un.plain (id int primary key, role text, session text, n int default 0); \
@@ -167,7 +168,7 @@ async fn a_transaction_that_ends_leaves_what_postgres_leaves() {
 		v
 	};
 	let twice = "insert into un.late values (1), (1)";
-	let cases: Vec<(&str, Vec<Vec<lepis::wire::Message>>)> = vec![
+	let cases: Vec<(&str, Vec<Vec<Message>>)> = vec![
 		(
 			"a COMMIT that fails",
 			vec![
@@ -248,11 +249,17 @@ async fn a_transaction_that_ends_leaves_what_postgres_leaves() {
 			]],
 		),
 	];
-	let mut other = Raw::new(&at, "lepis_app", "app-pw").await;
+	compared_later(&b, &at, cases).await;
+}
+
+/// Each case beside a plain Postgres: every answer, and what the session has at once and after another client had the
+/// connection.
+async fn compared_later(b: &Bed, at: &str, cases: Vec<(&str, Vec<Vec<Message>>)>) {
+	let mut other = Raw::new(at, "lepis_app", "app-pw").await;
 	let mut wrong = Vec::new();
 	for (name, writes) in cases {
 		let mut plain = Raw::new(&b.reference, "lepis_app", "app-pw").await;
-		let mut ours = Raw::new(&at, "lepis_app", "app-pw").await;
+		let mut ours = Raw::new(at, "lepis_app", "app-pw").await;
 		let (mut got, mut want) = (Vec::new(), Vec::new());
 		for w in &writes {
 			got.extend(ours.say(w).await);
@@ -269,6 +276,176 @@ async fn a_transaction_that_ends_leaves_what_postgres_leaves() {
 		}
 	}
 	assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// The next transaction begins in the batch that ends the first, and its own COMMIT fails or it is rolled back: what
+/// the first one set stands.
+#[tokio::test]
+async fn what_one_transaction_set_outlives_the_failure_of_the_next() {
+	let b = need_bed!();
+	let (_, at) = one_server(&b, "1").await;
+	let twice = "insert into un.late values (1), (1)";
+	let mut cases: Vec<(&str, Vec<Vec<Message>>)> = Vec::new();
+	for (pipeline, string, end) in [
+		(
+			"a pipeline, a COMMIT that fails",
+			"a string, a COMMIT that fails",
+			"commit",
+		),
+		("a pipeline, a ROLLBACK", "a string, a ROLLBACK", "rollback"),
+	] {
+		let batch = ["commit", "begin", twice];
+		let mut one: Vec<Message> = (batch.iter()).flat_map(|s| run("", s, &[])).collect();
+		one.push(just(b'S'));
+		for (name, batch) in [(pipeline, one), (string, vec![q(&batch.join("; "))])] {
+			let first = [vec![q("begin")], vec![q("set role un_weak")]];
+			cases.push((
+				name,
+				first.into_iter().chain([batch, vec![q(end)]]).collect(),
+			));
+		}
+	}
+	compared_later(&b, &at, cases).await;
+}
+
+/// The same where the statements that end it come in one pipeline, and what goes back to a savepoint.
+#[tokio::test]
+async fn a_pipeline_that_ends_a_transaction_leaves_what_postgres_leaves() {
+	let b = need_bed!();
+	let (_, at) = one_server(&b, "1").await;
+	const TWICE: &str = "insert into un.late values (1), (1)";
+	const ROLE: &str = "set role un_weak";
+	const ZONE: &str = "set timezone = 'UTC+3'";
+	let pipe = |sqls: &[&str]| {
+		let mut v: Vec<Message> = (sqls.iter()).flat_map(|s| run("", s, &[])).collect();
+		v.push(just(b'S'));
+		v
+	};
+	let named = |sqls: &[&str]| {
+		let mut first: Vec<Vec<Message>> = Vec::new();
+		let mut then = Vec::new();
+		for (i, s) in sqls.iter().enumerate() {
+			first.push(vec![parse(&format!("n{i}"), s), just(b'S')]);
+			then.extend(bound(&format!("n{i}"), &[]));
+		}
+		then.push(just(b'S'));
+		(first, then)
+	};
+	let (parsed, by_name) = named(&["select 1", "commit"]);
+	let one = |s: &str| vec![q(s)];
+	let back = ["begin", ROLE, "savepoint s", "select 1/0"].map(one);
+	let and = |more: Vec<Message>| [back.to_vec(), vec![more]].concat();
+	let refused = |s: &str| {
+		let all = [
+			"begin",
+			"savepoint s",
+			ROLE,
+			"select 1/0",
+			s,
+			"rollback to s",
+			"commit",
+		];
+		all.map(|s| vec![q(s)]).to_vec()
+	};
+	let cases: Vec<(&str, Vec<Vec<Message>>)> = vec![
+		("rows in two portions, and a COMMIT that fails", {
+			let part = |max| Body::new().cstr("").i32(max).message(b'E');
+			let mut all = run("", "begin", &[]);
+			all.extend(run("", ROLE, &[]));
+			all.extend(run("", TWICE, &[]));
+			all.extend([
+				parse("", "select generate_series(1, 5)"),
+				bound("", &[]).remove(0),
+			]);
+			all.extend([part(2), part(2)]);
+			all.extend([run("", "commit", &[]), vec![just(b'S')]].concat());
+			vec![all]
+		}),
+		(
+			"a savepoint a failed transaction refuses",
+			refused("savepoint s"),
+		),
+		("a release it refuses", refused("release s")),
+		(
+			"a SET and a COMMIT that fails",
+			vec![one("begin"), one(TWICE), pipe(&[ROLE, "commit"])],
+		),
+		(
+			"all of it, and the COMMIT fails",
+			vec![pipe(&["begin", ROLE, TWICE, "commit"])],
+		),
+		(
+			"a read and a COMMIT that fails",
+			vec![
+				one("begin"),
+				one(ROLE),
+				one(TWICE),
+				pipe(&["select 1", "commit"]),
+			],
+		),
+		(
+			"the same by their names",
+			[parsed, vec![one("begin"), one(ROLE), one(TWICE), by_name]].concat(),
+		),
+		(
+			"a SET and a COMMIT that stands",
+			vec![one("begin"), pipe(&[ROLE, "commit"])],
+		),
+		(
+			"a COMMIT that stands, then an error",
+			vec![one("begin"), pipe(&[ROLE, "commit", "select 1/0"])],
+		),
+		(
+			"a SET behind the COMMIT, then an error",
+			vec![one("begin"), pipe(&["commit", ROLE, "select 1/0"])],
+		),
+		(
+			"a SET and a ROLLBACK, then an error",
+			vec![one("begin"), pipe(&[ROLE, "rollback", "select 1/0"])],
+		),
+		(
+			"no transaction, and an error",
+			vec![pipe(&[ROLE, "select 1/0"])],
+		),
+		(
+			"no transaction, and its end fails",
+			vec![pipe(&[ROLE, TWICE])],
+		),
+		(
+			"a COMMIT without one, and its end fails",
+			vec![pipe(&["commit", ROLE, TWICE])],
+		),
+		(
+			"back to a savepoint in it",
+			vec![
+				one("begin"),
+				pipe(&[ROLE, "savepoint s", ZONE, "rollback to s", "commit"]),
+			],
+		),
+		(
+			"two, and the second one's COMMIT fails",
+			vec![pipe(&[
+				"begin", ROLE, "commit", "begin", ZONE, TWICE, "commit",
+			])],
+		),
+		(
+			"failed, back and COMMIT in a pipeline",
+			and(pipe(&["rollback to s", "commit"])),
+		),
+		(
+			"failed, back and COMMIT in one string",
+			and(one("rollback to s; commit")),
+		),
+		(
+			"the same, and an error behind it",
+			and(one("rollback to s; commit; select 1/0")),
+		),
+		(
+			"the same, and the COMMIT fails",
+			and(one(&format!("rollback to s; {TWICE}; commit"))),
+		),
+	];
+	compared_later(&b, &at, cases).await;
 }
 
 /// It is one text for its server, not one statement after the other: what fails late takes all of it back. And what
@@ -606,6 +783,590 @@ async fn wait_and_go_on(at: &str, first: &str, long: impl Fn(usize) -> String) {
 			out.last().unwrap() == "ready I" && !out[0].starts_with("error"),
 			"{first}: {out:?}"
 		);
+	}
+}
+
+/// Random transactions, in every way a client can send one: what a session has afterwards is what Postgres says.
+mod sequences {
+	use super::*;
+	use std::collections::BTreeMap;
+
+	/// A statement Lepis can't read, one whose COMMIT fails, one with a larger answer, and none.
+	const UNREAD: &str = "UNREAD";
+	const LATE: &str = "LATE";
+	const LARGE: &str = "LARGE";
+	const EMPTY: &str = "";
+	const WORDS: [&str; 34] = [
+		EMPTY,
+		"begin",
+		"begin",
+		"commit",
+		"commit",
+		"rollback",
+		"commit and chain",
+		"rollback and chain",
+		"savepoint a",
+		"savepoint a",
+		"savepoint b",
+		"release a",
+		"release a",
+		"release b",
+		"rollback to a",
+		"rollback to a",
+		"rollback to b",
+		"set role un_weak",
+		"set role un_weak",
+		"set role none",
+		"reset role",
+		"set timezone = 'UTC+3'",
+		"set timezone = 'UTC+4'",
+		"set local timezone = 'UTC+5'",
+		"set local role un_weak",
+		"reset timezone",
+		"reset all",
+		"select 1/0",
+		"select 1/0",
+		UNREAD,
+		LATE,
+		LATE,
+		LARGE,
+		"select 1",
+	];
+
+	#[derive(Clone, Copy, PartialEq, Debug)]
+	enum How {
+		/// Each as a message of its own, the next one after the answer.
+		Alone,
+		/// The same, all sent without waiting.
+		Rushed,
+		/// All in one query.
+		String,
+		/// All before one Sync, without names.
+		Pipeline,
+		/// The same, each with a name.
+		Named,
+		/// The same, and the names were parsed before that, as a driver does.
+		Prepared,
+		/// Each before a Sync of its own, all sent without waiting.
+		Synced,
+		/// Each before a Flush, and one Sync at the end; in a transaction, and up to its end. Outside of one Lepis opens a
+		/// block for them, and a savepoint works there that Postgres refuses.
+		Flushed,
+	}
+	const WAYS: [How; 8] = [
+		How::Alone,
+		How::Rushed,
+		How::String,
+		How::Pipeline,
+		How::Named,
+		How::Prepared,
+		How::Synced,
+		How::Flushed,
+	];
+
+	#[derive(Clone)]
+	struct Piece {
+		how: How,
+		words: Vec<&'static str>,
+		/// Whether the client asks for its settings after it, and whether another one has the connection then.
+		asks: bool,
+		shares: bool,
+	}
+
+	impl Piece {
+		/// What is sent of it when Postgres has said this.
+		fn fits(&self, ready: &str) -> Piece {
+			let mut fits = self.clone();
+			if self.how == How::Flushed && ready == "ready I" {
+				fits.how = How::Synced;
+			}
+			// Left out: beside the end of a failed transaction Lepis answers an empty statement as it does the end.
+			if ready == "ready E" && ![How::Alone, How::Rushed, How::Synced].contains(&fits.how) {
+				fits.words.retain(|w| *w != EMPTY);
+				if fits.words.is_empty() {
+					fits.words.push("select 1");
+				}
+			}
+			if fits.how == How::Flushed {
+				let end = |w: &&str| ["commit", "rollback"].contains(w);
+				let to = self.words.iter().position(end);
+				fits.words
+					.truncate(to.map_or(self.words.len(), |at| at + 1));
+			}
+			fits
+		}
+	}
+
+	fn shown(all: &[Piece]) -> String {
+		let one = |p: &Piece| {
+			let more = if p.shares { " / other" } else { "" };
+			format!("{:?} [{}]{more}", p.how, p.words.join("; "))
+		};
+		all.iter().map(one).collect::<Vec<_>>().join(" | ")
+	}
+
+	fn numbers(seed: u64) -> impl FnMut(usize) -> usize {
+		let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+		move |n| {
+			state ^= state << 13;
+			state ^= state >> 7;
+			state ^= state << 17;
+			usize::try_from((state >> 11) % n as u64).unwrap()
+		}
+	}
+
+	/// What makes sense next, by a rough idea of where the transaction is; every fourth word is any.
+	#[derive(Default)]
+	struct Sense {
+		open: bool,
+		failed: bool,
+		saves: Vec<&'static str>,
+	}
+
+	impl Sense {
+		fn word(&mut self, next: &mut impl FnMut(usize) -> usize) -> &'static str {
+			// How often each, by where it is; a failed one refuses `savepoint` and `release`.
+			let kinds: &[(&str, usize)] = match (self.open, self.failed, self.saves.is_empty()) {
+				_ if next(8) == 0 => &[("any", 1)],
+				(false, _, _) => &[
+					("begin", 5),
+					("set", 2),
+					(EMPTY, 1),
+					("select 1", 1),
+					("select 1/0", 1),
+				],
+				(true, false, true) => &[
+					("savepoint", 4),
+					("set", 3),
+					(EMPTY, 1),
+					("commit", 2),
+					(LATE, 1),
+					("select 1/0", 1),
+				],
+				(true, false, false) => &[
+					("set", 4),
+					("select 1/0", 4),
+					("commit", 2),
+					("back", 1),
+					("release", 1),
+					("savepoint", 1),
+					(LATE, 1),
+				],
+				(true, true, true) => {
+					&[("commit", 2), ("rollback", 1), ("savepoint", 1), ("set", 1)]
+				}
+				(true, true, false) => &[
+					("back", 4),
+					("savepoint", 2),
+					("release", 2),
+					("commit", 1),
+					("set", 1),
+				],
+			};
+			let mut at = next(kinds.iter().map(|k| k.1).sum());
+			let kind = (kinds.iter())
+				.find(|k| {
+					let here = at < k.1;
+					at = at.saturating_sub(k.1);
+					here
+				})
+				.unwrap()
+				.0;
+			let some = next(3);
+			let mut any = |of: &str| {
+				let of: Vec<_> = (WORDS.iter().copied())
+					.filter(|w| w.starts_with(of))
+					.collect();
+				of[next(of.len())]
+			};
+			let word = match kind {
+				"any" => any(""),
+				"set" => any(["set", "reset", "set role"][some]),
+				"back" => any("rollback to"),
+				"savepoint" => any("savepoint"),
+				"release" => any("release"),
+				word => WORDS.iter().copied().find(|w| *w == word).unwrap(),
+			};
+			self.after(word);
+			word
+		}
+
+		fn after(&mut self, word: &'static str) {
+			let name = word.rsplit(' ').next().unwrap();
+			let at = self.saves.iter().rposition(|n| *n == name);
+			match word {
+				"begin" => self.open = true,
+				"commit" | "rollback" => *self = Sense::default(),
+				"commit and chain" | "rollback and chain" => {
+					*self = Sense {
+						open: self.open,
+						..Sense::default()
+					}
+				}
+				"select 1/0" => self.failed = true,
+				_ if word.starts_with("rollback to") => {
+					if let Some(at) = at {
+						self.saves.truncate(at + 1);
+						self.failed = false;
+					}
+				}
+				_ if self.failed || !self.open => {}
+				_ if word.starts_with("savepoint") => self.saves.push(name),
+				_ if word.starts_with("release") => {
+					if let Some(at) = at {
+						self.saves.truncate(at);
+					}
+				}
+				_ => {}
+			}
+		}
+	}
+
+	fn sequence(seed: u64) -> Vec<Piece> {
+		let mut next = numbers(seed);
+		let mut sense = Sense::default();
+		(0..2 + next(6))
+			.map(|_| Piece {
+				how: WAYS[next(WAYS.len())],
+				words: (0..1 + next(5)).map(|_| sense.word(&mut next)).collect(),
+				asks: next(3) != 0,
+				shares: next(2) == 0,
+			})
+			.collect()
+	}
+
+	/// What a client sends for the piece, one write after the other. `lane`: the clients beside this one write
+	/// another number.
+	fn writes(piece: &Piece, at: usize, lane: usize) -> Vec<Vec<Message>> {
+		let text = |w: &&str| match *w {
+			UNREAD => unread(),
+			LATE => format!("insert into un.late values ({lane}), ({lane})"),
+			LARGE => "select repeat('x', 500) from generate_series(1, 400)".into(),
+			w => w.to_string(),
+		};
+		let texts: Vec<String> = piece.words.iter().map(text).collect();
+		let sync = |mut v: Vec<Message>| {
+			v.push(just(b'S'));
+			v
+		};
+		let each = |f: &dyn Fn(String, &String) -> Vec<Message>| -> Vec<Vec<Message>> {
+			let name = |i: usize| match piece.how {
+				How::Named | How::Prepared => format!("s{at}_{i}"),
+				_ => String::new(),
+			};
+			(texts.iter().enumerate())
+				.map(|(i, t)| f(name(i), t))
+				.collect()
+		};
+		match piece.how {
+			How::Alone => texts.iter().map(|t| vec![q(t)]).collect(),
+			How::Rushed => vec![texts.iter().map(|t| q(t)).collect()],
+			How::String => vec![vec![q(&texts.join("; "))]],
+			How::Pipeline | How::Named => vec![sync(each(&|n, t| run(&n, t, &[])).concat())],
+			How::Prepared => {
+				let mut all = each(&|n, t| sync(vec![parse(&n, t)]));
+				all.push(sync(each(&|n, _| bound(&n, &[])).concat()));
+				all
+			}
+			How::Synced => vec![each(&|n, t| sync(run(&n, t, &[]))).concat()],
+			How::Flushed => {
+				let flushed = |n: String, t: &String| {
+					let mut v = run(&n, t, &[]);
+					v.push(just(b'H'));
+					v
+				};
+				vec![sync(each(&flushed).concat())]
+			}
+		}
+	}
+
+	const SET: &str = "select current_setting('role'), current_setting('timezone')";
+
+	/// One client's answers, or that there was none in time.
+	async fn says(who: &str, c: &mut Raw, what: &[Message]) -> Result<Vec<String>, String> {
+		tokio::time::timeout(Duration::from_secs(8), c.say(what))
+			.await
+			.map_err(|_| format!("{who} has no answer"))
+	}
+
+	/// A lane's place: a router with one connection, the plain Postgres, the number it writes, and the two sessions that
+	/// stay from one sequence to the next: another client's, and the one on the plain Postgres, which is cleaned.
+	struct Lane {
+		at: String,
+		home: String,
+		plain_at: String,
+		number: usize,
+		other: Raw,
+		plain: Raw,
+	}
+
+	impl Lane {
+		async fn new(at: &str, home: &str, plain_at: &str, number: usize) -> Lane {
+			Lane {
+				at: at.into(),
+				home: home.into(),
+				plain_at: plain_at.into(),
+				number,
+				other: Raw::new(at, "lepis_app", "app-pw").await,
+				plain: Raw::new(plain_at, "lepis_app", "app-pw").await,
+			}
+		}
+	}
+
+	/// Plays it on a session of its own, beside one with a plain Postgres that gets the same bytes. The first
+	/// difference, if there is one. `heard`: how often each answer came.
+	async fn played(
+		on: &mut Lane,
+		all: &[Piece],
+		heard: &mut BTreeMap<String, usize>,
+	) -> Result<(), String> {
+		let mut ours = Raw::new(&on.at, "lepis_app", "app-pw").await;
+		let (lane, other, plain) = (on.number, &mut on.other, &mut on.plain);
+		says("Postgres", plain, &[q("rollback"), q("discard all")]).await?;
+		let last = Piece {
+			how: How::Alone,
+			words: vec!["rollback"],
+			asks: true,
+			shares: true,
+		};
+		let mut ready = "ready I".to_string();
+		for (n, piece) in all.iter().chain([&last]).enumerate() {
+			let here = |e: String| format!("piece {n}: {e}");
+			let piece = &piece.fits(&ready);
+			for write in &writes(piece, n, lane) {
+				let want = says("Postgres", plain, write).await.map_err(here)?;
+				let got = says("Lepis", &mut ours, write).await.map_err(here)?;
+				if got != want {
+					let at = got.iter().zip(&want).position(|(g, w)| g != w);
+					let at = at.unwrap_or(got.len().min(want.len()));
+					return Err(here(format!(
+						"answer {at} is {:?}, Postgres {:?}",
+						got.get(at),
+						want.get(at)
+					)));
+				}
+				ready = want.last().cloned().unwrap_or_default();
+				for w in want.into_iter().filter(|w| w.len() < 40) {
+					*heard.entry(w).or_default() += 1;
+				}
+			}
+			if piece.shares && ready == "ready I" {
+				let clean = says("the other", other, &[q(SET)]).await.map_err(here)?;
+				if clean[1] != "(none, Etc/UTC)" {
+					return Err(here(format!("then the other has {}", clean[1])));
+				}
+			}
+			if piece.asks {
+				let want = says("Postgres", plain, &[q(SET)]).await.map_err(here)?;
+				let got = says("Lepis", &mut ours, &[q(SET)]).await.map_err(here)?;
+				if got != want {
+					return Err(here(format!(
+						"then it has {}, Postgres {}",
+						got[got.len().min(2) - 1],
+						want[want.len().min(2) - 1]
+					)));
+				}
+			}
+		}
+		Ok(())
+	}
+
+	/// What each session on these servers does.
+	async fn sessions(of: [&str; 2]) -> String {
+		let mut out = String::new();
+		for at in of {
+			let rows = (connect(at, "postgres", "x").await)
+				.simple_query(
+					"select format('%s %s %s %s/%s, %s since %s: %s', application_name, pid, \
+					state, wait_event_type, wait_event, backend_xid, now() - state_change, left(query, 90)) \
+					from pg_stat_activity where usename = 'lepis_app'",
+				)
+				.await
+				.unwrap();
+			for r in rows {
+				if let tokio_postgres::SimpleQueryMessage::Row(r) = r {
+					out += &format!("\n      {at} {}", r.get(0).unwrap());
+				}
+			}
+		}
+		out
+	}
+
+	/// One that ends a session, or this program's own mistake, is a difference too; the lane begins anew after it.
+	async fn differs(
+		on: &mut Option<Lane>,
+		all: &[Piece],
+		heard: &mut BTreeMap<String, usize>,
+	) -> Option<String> {
+		let (mut lane, all) = (on.take().expect("a lane"), all.to_vec());
+		let (at, home, plain_at, number) = (
+			lane.at.clone(),
+			lane.home.clone(),
+			lane.plain_at.clone(),
+			lane.number,
+		);
+		let one = tokio::spawn(async move {
+			let mut heard = BTreeMap::new();
+			let said = played(&mut lane, &all, &mut heard).await;
+			(said.err(), heard, lane)
+		});
+		let (said, more) = match one.await {
+			Ok((said, more, lane)) => {
+				if !said.as_ref().is_some_and(|s| s.contains("no answer")) {
+					*on = Some(lane);
+				}
+				(said, more)
+			}
+			Err(e) => (Some(format!("it ended: {e}")), BTreeMap::new()),
+		};
+		if let Some(said) = said.as_ref().filter(|s| s.contains("no answer")) {
+			eprintln!("{number}: {said}{}", sessions([&home, &plain_at]).await);
+		}
+		if on.is_none() {
+			*on = Some(Lane::new(&at, &home, &plain_at, number).await);
+		}
+		for (k, v) in more {
+			*heard.entry(k).or_default() += v;
+		}
+		said
+	}
+
+	/// The same without what isn't needed for a difference: whole pieces first, then words, then how it is sent.
+	async fn smallest(
+		on: &mut Option<Lane>,
+		mut all: Vec<Piece>,
+		mut said: String,
+	) -> (Vec<Piece>, String) {
+		'again: loop {
+			let mut less = Vec::new();
+			for i in 0..all.len() {
+				let mut one = all.clone();
+				one.remove(i);
+				less.push(one);
+			}
+			for i in 0..all.len() {
+				for w in 0..all[i].words.len() {
+					if all[i].words.len() > 1 {
+						let mut one = all.clone();
+						one[i].words.remove(w);
+						less.push(one);
+					}
+				}
+			}
+			for i in 0..all.len() {
+				let mut one = all.clone();
+				if one[i].shares || one[i].asks {
+					(one[i].shares, one[i].asks) = (false, false);
+					less.push(one.clone());
+				}
+				if one[i].how != How::Alone {
+					one[i].how = How::Alone;
+					less.push(one);
+				}
+			}
+			for one in less {
+				if let Some(s) = differs(on, &one, &mut BTreeMap::new()).await {
+					(all, said) = (one, s);
+					continue 'again;
+				}
+			}
+			return (all, said);
+		}
+	}
+
+	fn number(name: &str) -> Option<u64> {
+		env(name).map(|v| v.parse().unwrap())
+	}
+
+	/// `LEPIS_GEN_N` of them for each of two seeds, a fixed one and `LEPIS_GEN_SEED` or one of the hour. A difference is
+	/// named with its number: `LEPIS_GEN_ONLY` plays that one alone, that many times.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+	async fn a_session_has_what_postgres_says_after_any_sequence() {
+		const LANES: usize = 8;
+		let b = need_bed!();
+		let (one, first) = one_server(&b, "1").await;
+		let mut routers = vec![first];
+		while routers.len() < LANES {
+			routers.push(start_lepis_with(&one, &[("LEPIS_POOL_SIZE", "1")]).await);
+		}
+		let (n, only) = (
+			number("LEPIS_GEN_N").unwrap_or(1500),
+			number("LEPIS_GEN_ONLY"),
+		);
+		// As many differences as a lane makes small before it ends.
+		let most = number("LEPIS_GEN_MOST").unwrap_or(3);
+		let now = std::time::SystemTime::now()
+			.duration_since(std::time::UNIX_EPOCH)
+			.unwrap()
+			.as_secs();
+		if let Some(only) = only {
+			eprintln!("{}", shown(&sequence(only)));
+		}
+		for seed in [5, number("LEPIS_GEN_SEED").unwrap_or(now)] {
+			let begun = Instant::now();
+			let lanes: Vec<_> = (routers.iter().cloned().enumerate())
+				.map(|(lane, at)| {
+					let (home, plain) = (one.home.clone(), b.reference.clone());
+					tokio::spawn(async move {
+						let (mut found, mut heard) = (Vec::new(), BTreeMap::new());
+						let mut on = Some(Lane::new(&at, &home, &plain, lane + 1).await);
+						// A closed connection keeps its port for a while: no more than a hundred of them in a second.
+						let mut pace = tokio::time::interval(Duration::from_millis(80));
+						pace.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+						for i in (lane as u64..n).step_by(LANES) {
+							pace.tick().await;
+							let number = only.unwrap_or(seed * 1_000_003 + i);
+							let all = sequence(number);
+							let Some(said) = differs(&mut on, &all, &mut heard).await else {
+								continue;
+							};
+							let (mut small, mut less) = (all.clone(), String::new());
+							if only.is_none() && !said.contains("no answer") {
+								(small, less) = smallest(&mut on, all, said.clone()).await;
+							}
+							found.push(format!(
+								"{number}: {}\n      {less} ({said})",
+								shown(&small)
+							));
+							if found.len() as u64 >= most {
+								break;
+							}
+						}
+						(found, heard)
+					})
+				})
+				.collect();
+			let (mut found, mut heard) = (Vec::new(), BTreeMap::new());
+			for l in lanes {
+				let (f, h) = l.await.unwrap();
+				found.extend(f);
+				for (k, v) in h {
+					*heard.entry(k).or_insert(0) += v;
+				}
+			}
+			eprintln!(
+				"seed {seed}: {n} sequences in {:?}, {} differences; answers: {heard:?}",
+				begun.elapsed(),
+				found.len()
+			);
+			found.sort_by_key(String::len);
+			for f in &found {
+				eprintln!("  {f}");
+			}
+			assert!(found.is_empty(), "seed {seed}: {} differences", found.len());
+			for said in [
+				"error 23505",
+				"error 22012",
+				"error 25P02",
+				"error 3B001",
+				"ready E",
+			] {
+				assert!(
+					heard.get(said).is_some_and(|n| *n >= 20) || n < 1000 || only.is_some(),
+					"too few with {said}"
+				);
+			}
+		}
 	}
 }
 
