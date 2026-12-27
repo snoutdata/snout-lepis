@@ -44,6 +44,7 @@ use crate::config::{CatalogMode, NodeAddress};
 use crate::ddl::{self, DdlPlan};
 use crate::frame::FrameReader;
 use crate::merge::{self, Gathered, MergeError, RankRequest, Ranks, Row};
+use crate::pieces;
 use crate::replica;
 use crate::roles::{self, RoleChange};
 use crate::route::{self, AnalyzeError, ParamValue, Route, SessionVerb, Statement, TxVerb};
@@ -135,6 +136,10 @@ struct InFlight {
 	/// The SETs of the batch, outside a transaction: they stand if it did not fail.
 	noted: Option<session::Noted>,
 	failed: bool,
+	/// How many statements of it were completed. One that failed before the first did nothing at all.
+	completed: usize,
+	/// What it set and ended in one string, instead of `noted`.
+	string: Option<session::InOneString>,
 	/// A read sent to a replica: its answers are held back until its ReadyForQuery, so one the
 	/// replica refuses as a write (25006) is run again on the primary unseen (replica.rs).
 	retry: Option<Retry>,
@@ -215,6 +220,8 @@ pub struct Router {
 	sets_list: u64,
 	/// Where in `sets` the batch being sent noted its own (`InFlight::noted`).
 	noted: Option<session::Noted>,
+	/// The same of a string that ends a transaction as well (`InFlight::string`).
+	in_one_string: Option<session::InOneString>,
 	search_path: Vec<String>,
 	/// Statement text → its analysis, for the catalog epoch and search_path it was made under
 	/// (`analysed_for`): a prepared statement's Bind or a repeated query never parses again.
@@ -354,6 +361,7 @@ impl Router {
 			saves: Vec::new(),
 			sets_list: 0,
 			noted: None,
+			in_one_string: None,
 			search_path: vec!["public".into()],
 			analysed: Default::default(),
 			analysed_for: Default::default(),
@@ -661,7 +669,16 @@ impl Router {
 					crate::timing::record(done.node, done.sent.elapsed());
 				}
 				let status = m.body.first().copied().unwrap_or(b'I');
-				self.after_ready(done.node, status, done.rolls_back, done.next);
+				let undone = match done.string {
+					Some(s) => {
+						let whole = !done.failed;
+						self.settle_string(done.node, s, done.completed, whole, status);
+						false
+					}
+					// A text Postgres can't read runs nothing, and a COMMIT that fails is a ROLLBACK.
+					None => self.undone(done.rolls_back) || done.failed && done.completed == 0,
+				};
+				self.after_ready(done.node, status, undone, done.next);
 				if let Some(n) = done.noted {
 					self.settle_sets(n, done.failed);
 				}
@@ -673,6 +690,7 @@ impl Router {
 				}
 				return Ok(());
 			}
+			b'C' => front.completed += 1,
 			b'E' => {
 				front.failed = true;
 				if let Some(f) = self.flushing.as_mut() {
@@ -750,7 +768,8 @@ impl Router {
 					return self.forward(retry.primary, retry.batch, false, None).await;
 				}
 				let status = m.body.first().copied().unwrap_or(b'I');
-				self.after_ready(done.node, status, done.rolls_back, done.next);
+				let undone = self.undone(done.rolls_back);
+				self.after_ready(done.node, status, undone, done.next);
 				self.out.extend_from_slice(&retry.held);
 				put_message(&mut self.out, &m);
 				return Ok(());
@@ -790,7 +809,8 @@ impl Router {
 				self.flush_due = true;
 				crate::timing::record(done.node, done.sent.elapsed());
 				let status = m.body.first().copied().unwrap_or(b'I');
-				self.after_ready(done.node, status, done.rolls_back, done.next);
+				let undone = self.undone(done.rolls_back);
+				self.after_ready(done.node, status, undone, done.next);
 				if replan.moved && status == b'I' && replan.tries < REPLAN_TRIES {
 					tracing::info!(
 						node = %done.node,
@@ -877,8 +897,12 @@ impl Router {
 		})
 	}
 
-	fn after_ready(&mut self, node: NodeId, status: u8, rolled_back: bool, next: Option<Block>) {
-		let undone = rolled_back || self.tx_status == b'E';
+	/// Whether the transaction that ends now is taken back: by the batch's ROLLBACK, or because it had failed.
+	fn undone(&self, rolls_back: bool) -> bool {
+		rolls_back || self.tx_status == b'E'
+	}
+
+	fn after_ready(&mut self, node: NodeId, status: u8, undone: bool, next: Option<Block>) {
 		self.tx_status = status;
 		self.committing = false;
 		// That transaction is over, and the next one is open there: AND CHAIN, or a BEGIN sent with its end.
@@ -1911,7 +1935,7 @@ impl Router {
 							.into(),
 					}));
 				}
-				Err(AnalyzeError::Syntax(_)) => {
+				Err(AnalyzeError::Syntax(_, pieces)) => {
 					// The home node decides: a real syntax error is its error to give; a statement
 					// it accepts and Lepis cannot read is refused rather than guessed at.
 					if self.catalog.nodes.len() > 1 {
@@ -1930,6 +1954,13 @@ impl Router {
 							return Ok(Plan::Refuse(r));
 						}
 					}
+					// It runs there as it is. What it does to the session and the transaction is noted all the
+					// same; nothing is refused for a part of it.
+					acc.tx_verbs.extend(pieces.iter().filter_map(|s| s.tx));
+					acc.sessions.extend(
+						(pieces.iter()).filter_map(|s| s.session.map(|v| (v, s.sql.clone()))),
+					);
+					acc.statements += 1;
 					acc.targets.push(self.pinned.unwrap_or(self.home()));
 				}
 			}
@@ -2336,11 +2367,21 @@ impl Router {
 				} else {
 					self.batch_runs(&batch)
 				};
+				// A string that ends a transaction, with something set in it or before it: what stands is known when
+				// it was answered, so nothing else is under way meanwhile (`search_path_dirty` holds the next back).
+				let mut before = None;
+				if matches!(&batch[..], [m] if m.tag == b'Q')
+					&& tx_verbs.iter().any(|v| *v != TxVerb::Begin)
+					&& (runs.iter()).any(|sql| pieces::known(&self.analyze(sql)).len() > 1)
+					&& (!self.pending_sets.is_empty()
+						|| (sessions.iter())
+							.any(|(v, _)| !matches!(v, SessionVerb::SetLocal | SessionVerb::Other)))
+				{
+					self.wait_idle().await?;
+					before = Some((self.pending_sets.clone(), self.saves.clone()));
+				}
 				let opens_tx = runs.iter().any(|sql| {
-					self.analyze(sql)
-						.as_ref()
-						.as_ref()
-						.is_ok_and(|v| v.iter().any(|s| s.tx == Some(TxVerb::Begin)))
+					(pieces::known(&self.analyze(sql)).iter()).any(|s| s.tx == Some(TxVerb::Begin))
 				});
 				let in_tx = self.pinned.is_some() || self.tx_status != b'I' || opens_tx;
 				// What the transaction needs replayed on a node it joins later: its BEGIN, its
@@ -2349,7 +2390,7 @@ impl Router {
 				let mut set = sessions.iter();
 				for sql in &runs {
 					let a = self.analyze(sql);
-					for s in a.as_ref().as_ref().map(Vec::as_slice).unwrap_or(&[]) {
+					for s in pieces::known(&a) {
 						match s.tx {
 							Some(TxVerb::Begin) if self.tx_begin.is_none() => {
 								self.tx_begin = Some(s.sql.clone());
@@ -2369,6 +2410,10 @@ impl Router {
 					}
 				}
 				self.noted = self.noted_since(noted_from);
+				if let (Some(before), [sql]) = (before, &runs[..]) {
+					let steps = session::steps(pieces::known(&self.analyze(sql)));
+					self.note_string(node, steps, before, noted_from);
+				}
 				let next = self.next_block(&runs);
 				let rolls_back = tx_verbs.contains(&TxVerb::Rollback);
 				self.forward(node, batch, rolls_back, next).await?;
@@ -2491,6 +2536,7 @@ impl Router {
 		}
 		self.send(node, &out).await?;
 		let mut noted = self.noted.take();
+		let mut string = self.in_one_string.take();
 		// One InFlight per Sync / Query; the swallow list belongs to the first.
 		for i in 0..syncs {
 			self.inflight.push_back(InFlight {
@@ -2505,6 +2551,8 @@ impl Router {
 				next: next.take(),
 				noted: noted.take(),
 				failed: false,
+				completed: 0,
+				string: string.take(),
 				retry: None,
 				replan: None,
 				sent: std::time::Instant::now(),
@@ -2908,6 +2956,8 @@ impl Router {
 					next: None,
 					noted: None,
 					failed: false,
+					completed: 0,
+					string: None,
 					retry: None,
 					replan: None,
 					sent: std::time::Instant::now(),
@@ -3054,6 +3104,9 @@ impl Router {
 				.filter(|s| !s.is_empty())
 				.map(str::to_string)
 				.collect();
+		} else {
+			// In a transaction that failed nobody is told: after it, then.
+			self.search_path_dirty = true;
 		}
 		Ok(())
 	}

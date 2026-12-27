@@ -107,8 +107,9 @@ for f in "$here"/../tests/cluster*.rs; do
 		cluster_tests+=(--test "$t")
 	fi
 done
+# The tests' routers run on the tests' own threads, which get the stack the router's threads have (parse.rs).
 cluster_run() {
-	STACK_DEV_ARGS="--network $net -e LEPIS_IT_HOME=${cluster[0]}:5432 -e LEPIS_IT_DATA_NODES=${cluster[1]}:5432,${cluster[2]}:5432 -e LEPIS_ORACLE_REFERENCE=$ref:5432 -e LEPIS_IT_HOME_REPLICA=$replica:5432 -e LEPIS_GEN_N -e LEPIS_GEN_SEED -e LEPIS_GEN_ONLY -e LEPIS_IT_CHUNKS" \
+	STACK_DEV_ARGS="--network $net -e RUST_MIN_STACK=8388608 -e LEPIS_IT_HOME=${cluster[0]}:5432 -e LEPIS_IT_DATA_NODES=${cluster[1]}:5432,${cluster[2]}:5432 -e LEPIS_ORACLE_REFERENCE=$ref:5432 -e LEPIS_IT_HOME_REPLICA=$replica:5432 -e LEPIS_GEN_N -e LEPIS_GEN_SEED -e LEPIS_GEN_ONLY -e LEPIS_IT_CHUNKS" \
 		bash "$stack/scripts/dev.sh" cargo test -p snout-lepis "$@" -- --test-threads 1 --nocapture
 }
 # The longest file takes 140 s, and all of them about 850 s together.

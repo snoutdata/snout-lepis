@@ -300,23 +300,25 @@ impl Router {
 
 	/// SAVEPOINT, RELEASE and ROLLBACK TO: what the transaction set after the savepoint goes with it.
 	pub(super) fn note_savepoint(&mut self, sql: &str) {
-		let at = |saves: &[(String, usize)], name: &str| saves.iter().rposition(|(n, _)| n == name);
-		match analyze::savepoint(sql) {
-			Some(Savepoint::Made(name)) => self.saves.push((name, self.pending_sets.len())),
-			Some(Savepoint::BackTo(name)) => {
-				if let Some(at) = at(&self.saves, &name) {
-					self.pending_sets.truncate(self.saves[at].1);
-					self.saves.truncate(at + 1);
-					self.search_path_dirty = true;
-				}
-			}
-			Some(Savepoint::Released(name)) => {
-				if let Some(at) = at(&self.saves, &name) {
-					self.saves.truncate(at);
-				}
-			}
-			None => {}
+		if let Some(s) = analyze::savepoint(sql) {
+			self.search_path_dirty |= matches!(s, Savepoint::BackTo(_));
+			saved(&mut self.pending_sets, &mut self.saves, s);
 		}
+	}
+}
+
+/// What a transaction has set, and its savepoints, after this one.
+pub(super) fn saved(sets: &mut Vec<String>, saves: &mut Vec<(String, usize)>, s: Savepoint) {
+	let (Savepoint::Made(name) | Savepoint::BackTo(name) | Savepoint::Released(name)) = &s;
+	let at = saves.iter().rposition(|(n, _)| n == name);
+	match (s, at) {
+		(Savepoint::Made(name), _) => saves.push((name, sets.len())),
+		(Savepoint::BackTo(_), Some(at)) => {
+			sets.truncate(saves[at].1);
+			saves.truncate(at + 1);
+		}
+		(Savepoint::Released(_), Some(at)) => saves.truncate(at),
+		(_, None) => {}
 	}
 }
 

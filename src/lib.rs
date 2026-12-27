@@ -27,6 +27,7 @@ pub mod notices;
 pub mod ops;
 pub mod parse;
 pub mod passthrough;
+pub mod pieces;
 pub mod reads;
 pub mod replica;
 pub mod roles;

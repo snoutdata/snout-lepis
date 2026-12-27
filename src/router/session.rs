@@ -47,6 +47,81 @@ fn outliving(sets: &[String]) -> Vec<String> {
 	user.into_iter().chain(role).cloned().collect()
 }
 
+/// What a session statement is on the list as, and whether it outlives the transaction. None: it sets nothing.
+fn listed<'a>(verb: &SessionVerb, sql: &'a str) -> Option<(&'a str, bool)> {
+	match verb {
+		SessionVerb::Set { .. } => Some((sql, true)),
+		SessionVerb::SetLocal => Some((sql, false)),
+		SessionVerb::ResetAll => Some((RESET_ALL, true)),
+		SessionVerb::DiscardAll => Some((DISCARD_ALL, true)),
+		SessionVerb::Other => None,
+	}
+}
+
+/// What one statement of a string does to the session's settings.
+pub(super) enum Step {
+	Set(String),
+	Commit,
+	Rollback,
+	Savepoint(analyze::Savepoint),
+	Nothing,
+}
+
+/// A string that sets something and ends a transaction, by statement.
+pub(super) fn steps(stmts: &[Statement]) -> Vec<Step> {
+	(stmts.iter())
+		.map(|s| match (s.tx, &s.session) {
+			(Some(TxVerb::Commit), _) => Step::Commit,
+			(Some(TxVerb::Rollback), _) => Step::Rollback,
+			(Some(TxVerb::Other), _) if analyze::prepares(&s.sql) => Step::Commit,
+			(Some(TxVerb::Other), _) => {
+				analyze::savepoint(&s.sql).map_or(Step::Nothing, Step::Savepoint)
+			}
+			(None, Some(verb)) => match listed(verb, &s.sql) {
+				Some((sql, true)) => Step::Set(sql.into()),
+				_ => Step::Nothing,
+			},
+			_ => Step::Nothing,
+		})
+		.collect()
+}
+
+/// The settings of an open transaction, and its savepoints with how many of them were before each.
+type Pending = (Vec<String>, Vec<(String, usize)>);
+
+/// Such a string on its way. Where in it an error came decides what stands of it, as Postgres has it: what was set
+/// before a COMMIT that was completed, and nothing after the last one.
+pub(super) struct InOneString {
+	steps: Vec<Step>,
+	/// The transaction it was sent in, and whether that had failed.
+	before: Pending,
+	failed: bool,
+}
+
+impl InOneString {
+	/// Of the first `completed` statements: what stands, and what is still open after them.
+	fn after(self, completed: usize) -> (Vec<String>, Pending) {
+		let (mut open, mut saves) = self.before;
+		let (mut stands, mut failed) = (Vec::new(), self.failed);
+		for step in self.steps.into_iter().take(completed) {
+			match step {
+				Step::Set(sql) => open.push(sql),
+				Step::Savepoint(s) => block::saved(&mut open, &mut saves, s),
+				Step::Commit | Step::Rollback => {
+					if matches!(step, Step::Commit) && !failed {
+						stands.append(&mut open);
+					}
+					open.clear();
+					saves.clear();
+					failed = false;
+				}
+				Step::Nothing => {}
+			}
+		}
+		(stands, (open, saves))
+	}
+}
+
 /// The entries of `Router::sets` one batch added, of the list they are in.
 pub(super) struct Noted {
 	list: u64,
@@ -58,20 +133,14 @@ impl Router {
 	/// A session statement `node` is about to run in the batch, noted for the other servers: in the open
 	/// transaction until it commits, or for the session.
 	pub(super) fn note_set(&mut self, node: NodeId, verb: &SessionVerb, sql: &str, in_tx: bool) {
-		let (sql, stays) = match verb {
+		let Some((sql, stays)) = listed(verb, sql) else {
+			return;
+		};
+		self.search_path_dirty |= match verb {
 			SessionVerb::Set {
 				touches_search_path,
-			} => {
-				self.search_path_dirty |= touches_search_path;
-				(sql, true)
-			}
-			SessionVerb::SetLocal => (sql, false),
-			SessionVerb::ResetAll | SessionVerb::DiscardAll => {
-				self.search_path_dirty = true;
-				let all = *verb == SessionVerb::DiscardAll;
-				(if all { DISCARD_ALL } else { RESET_ALL }, true)
-			}
-			SessionVerb::Other => return,
+			} => *touches_search_path,
+			_ => resets(sql),
 		};
 		if in_tx {
 			// This node runs it in the batch; the other participants before their next.
@@ -95,6 +164,51 @@ impl Router {
 				c.sets_applied = n + 1;
 			}
 		}
+	}
+
+	/// Takes back what `note_set` noted of a string about to be sent to `node`: it is settled when it was answered.
+	/// Before it the open transaction had set `before`, and `sets` had `from` entries.
+	pub(super) fn note_string(
+		&mut self,
+		node: NodeId,
+		steps: Vec<Step>,
+		before: Pending,
+		from: usize,
+	) {
+		self.noted = None;
+		self.sets.truncate(from);
+		if let Some(c) = self.conns.get_mut(&node) {
+			c.sets_applied = c.sets_applied.min(from);
+		}
+		self.pending_sets.clone_from(&before.0);
+		self.search_path_dirty = true;
+		self.in_one_string = Some(InOneString {
+			steps,
+			before,
+			failed: self.tx_status == b'E',
+		});
+	}
+
+	/// `node` answered such a string: this many of its statements were completed, or the whole of it.
+	pub(super) fn settle_string(
+		&mut self,
+		node: NodeId,
+		string: InOneString,
+		completed: usize,
+		whole: bool,
+		status: u8,
+	) {
+		let (mut stands, mut open) = string.after(completed);
+		if status == b'I' {
+			// What came after its last end was a transaction of its own.
+			if whole {
+				stands.append(&mut open.0);
+			}
+			open = Pending::default();
+		}
+		self.pending_sets = stands;
+		self.keep_pending(Some(node));
+		(self.pending_sets, self.saves) = open;
 	}
 
 	/// What the batch added to `sets`, which had `from` entries before it.
@@ -231,6 +345,48 @@ impl Conn {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// What stands of a string, and what is still open, when this many of its statements were completed. It is sent in
+	/// a transaction that has set `before`.
+	fn after(before: &[&str], failed: bool, string: &str, completed: usize) -> (String, String) {
+		let all = analyze::analyze(string, &Catalog::default(), &["public".into()]).unwrap();
+		let before: Vec<String> = before.iter().map(|s| s.to_string()).collect();
+		let string = InOneString {
+			steps: steps(&all),
+			before: (before, Vec::new()),
+			failed,
+		};
+		let (stands, (open, _)) = string.after(completed);
+		(stands.join(", "), open.join(", "))
+	}
+
+	#[test]
+	fn a_string_leaves_what_was_set_before_its_last_completed_commit() {
+		let two = "set a.a = 1; commit; begin; set a.b = 2; savepoint s; set a.c = 3; rollback to s; commit";
+		for (completed, stands, open) in [
+			(0, "", "set a.z = 0"),
+			(1, "", "set a.z = 0, set a.a = 1"),
+			(2, "set a.z = 0, set a.a = 1", ""),
+			(4, "set a.z = 0, set a.a = 1", "set a.b = 2"),
+			(6, "set a.z = 0, set a.a = 1", "set a.b = 2, set a.c = 3"),
+			(7, "set a.z = 0, set a.a = 1", "set a.b = 2"),
+			(8, "set a.z = 0, set a.a = 1, set a.b = 2", ""),
+		] {
+			let got = after(&["set a.z = 0"], false, two, completed);
+			assert_eq!(got, (stands.into(), open.into()), "{completed} completed");
+		}
+		// A COMMIT of a transaction that had failed is a ROLLBACK; the next one is not.
+		let next = "commit; set a.a = 1; commit";
+		assert_eq!(
+			after(&["set a.z = 0"], true, next, 3),
+			("set a.a = 1".into(), String::new())
+		);
+		let back = "set a.a = 1; rollback; set local a.b = 2; reset all";
+		assert_eq!(
+			after(&["set a.z = 0"], false, back, 4),
+			(String::new(), RESET_ALL.into())
+		);
+	}
 
 	#[test]
 	fn clients_that_gave_the_same_at_their_login_share_connections() {

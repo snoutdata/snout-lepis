@@ -120,8 +120,9 @@ pub struct Statement {
 /// Why a statement could not be analysed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AnalyzeError {
-	/// Lepis's parser rejected it. The home node decides whether it really is invalid.
-	Syntax(String),
+	/// Lepis's parser rejected it. The home node decides whether it really is invalid. With it the text's
+	/// statements, each as far as it can be read alone (`pieces.rs`).
+	Syntax(String, Vec<Statement>),
 	/// Valid, but uses something Lepis cannot route correctly yet; the sentence says what.
 	Unsupported(String),
 }

@@ -41,11 +41,26 @@ pub fn analyze(
 	catalog: &Catalog,
 	search_path: &[String],
 ) -> std::result::Result<Vec<Statement>, AnalyzeError> {
+	read(sql, catalog, search_path).map_err(|e| match e {
+		AnalyzeError::Syntax(said, _) => {
+			AnalyzeError::Syntax(said, crate::pieces::pieces(sql, catalog, search_path))
+		}
+		e => e,
+	})
+}
+
+/// `analyze` of a text that can be read as a whole.
+pub(crate) fn read(
+	sql: &str,
+	catalog: &Catalog,
+	search_path: &[String],
+) -> std::result::Result<Vec<Statement>, AnalyzeError> {
 	let parsed = crate::parse::parse(sql).map_err(|e| {
-		AnalyzeError::Syntax(match e {
+		let said = match e {
 			pg_query::Error::Parse(m) => m,
 			e => e.to_string(),
-		})
+		};
+		AnalyzeError::Syntax(said, Vec::new())
 	})?;
 	let sharded = catalog
 		.relations
@@ -2473,7 +2488,7 @@ mod tests {
 	fn a_parse_error_is_a_syntax_error() {
 		assert!(matches!(
 			analyze("selec 1", &cat(), &path()),
-			Err(AnalyzeError::Syntax(_))
+			Err(AnalyzeError::Syntax(..))
 		));
 	}
 
