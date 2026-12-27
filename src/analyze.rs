@@ -347,6 +347,8 @@ impl Analyzer<'_> {
 						touches_search_path: false,
 					},
 					Ok(V::VarSetMulti) => SessionVerb::SetLocal,
+					// It is that already; and another server may not know the name yet.
+					Ok(V::VarSetCurrent) => SessionVerb::Other,
 					_ if v.is_local => SessionVerb::SetLocal,
 					_ => SessionVerb::Set {
 						touches_search_path: v.name == "search_path",
@@ -2047,6 +2049,27 @@ pub fn outlives_reset_all(sql: &str) -> Option<Outlives> {
 		})
 }
 
+/// The setting that a SET or RESET is about, in small letters, and whether it sets all of it: not what is several
+/// settings, or a part of one. None: it is no such statement, or not alone.
+pub fn sets(sql: &str) -> Option<(String, bool)> {
+	use VariableSetKind as V;
+	let parsed = crate::parse::parse(sql).ok()?;
+	let [raw] = &parsed.protobuf.stmts[..] else {
+		return None;
+	};
+	let Some(NodeEnum::VariableSetStmt(v)) = raw.stmt.as_deref().and_then(|n| n.node.as_ref())
+	else {
+		return None;
+	};
+	let name = v.name.to_ascii_lowercase();
+	let whole = match V::try_from(v.kind).ok()? {
+		V::VarSetValue | V::VarSetDefault | V::VarReset => name != "datestyle",
+		V::VarSetMulti => false,
+		_ => return None,
+	};
+	Some((name, whole))
+}
+
 /// COMMIT AND CHAIN, ROLLBACK AND CHAIN: the next transaction begins with it.
 pub fn chains(sql: &str) -> bool {
 	control(sql, |t| t.chain.then_some(())).is_some()
@@ -2671,6 +2694,7 @@ mod tests {
 			}
 		);
 		assert_eq!(verb("set constraints all deferred"), SessionVerb::SetLocal);
+		assert_eq!(verb("set app.x from current"), SessionVerb::Other);
 		assert_eq!(verb("reset all"), SessionVerb::ResetAll);
 		assert_eq!(verb("discard all"), SessionVerb::DiscardAll);
 		assert_eq!(verb("discard plans"), SessionVerb::Other);

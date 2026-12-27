@@ -228,6 +228,8 @@ pub struct Router {
 	/// Counts the times `sets` was shortened (`shorten_sets`): a node session kept in the pool meanwhile
 	/// counts its place in the list it knew.
 	sets_list: u64,
+	/// How many entries `sets` had when it was last shortened.
+	sets_stood: usize,
 	/// Where in `sets` the batch being sent noted its own (`InFlight::noted`).
 	noted: Option<session::Noted>,
 	/// The same of a string that ends a transaction as well (`InFlight::string`).
@@ -371,6 +373,7 @@ impl Router {
 			pending_sets: Vec::new(),
 			saves: Vec::new(),
 			sets_list: 0,
+			sets_stood: 0,
 			noted: None,
 			in_one_string: None,
 			search_path: vec!["public".into()],

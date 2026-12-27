@@ -3,13 +3,17 @@
 //! Its SETs are one list (`sets`), in the order they came: a server runs those it has not run yet before its
 //! next statement (`catch_up_sets`). RESET ALL and DISCARD ALL are entries of the list too, so a server that
 //! ran none of them is cleaned as the first was, and one that is rolled back takes nothing away. What a batch
-//! set stands when the batch did not fail (`settle_sets`).
+//! set stands when the batch did not fail (`settle_sets`). Of each setting only what still counts stays on it
+//! (`standing`).
 
 use super::*;
 
 pub(super) const RESET_ALL: &str = "reset all";
 /// What DISCARD ALL does to a session's settings: its user and role go back too.
 pub(super) const DISCARD_ALL: &str = "set session authorization default;\nreset all";
+
+/// By how many entries the list grows before it is shortened again.
+const GROWS_BY: usize = 16;
 
 /// Whether an entry of the list is a RESET ALL or a DISCARD ALL.
 pub(super) fn resets(sql: &str) -> bool {
@@ -45,6 +49,127 @@ fn outliving(sets: &[String]) -> Vec<String> {
 		}
 	}
 	user.into_iter().chain(role).cloned().collect()
+}
+
+/// A setting that something else in the list may lean on: what comes after it means what it does because of it.
+const ROLE: &str = "role";
+const USER: &str = "session_authorization";
+const PATH: &str = "search_path";
+
+/// An entry of the list, for `standing`.
+#[derive(Debug, PartialEq, Eq)]
+struct Entry {
+	/// The setting, in small letters. Of what Lepis can't name: the whole text.
+	name: String,
+	/// It sets only a part of the setting: only the same text again replaces it.
+	part: bool,
+}
+
+impl Entry {
+	fn of(sql: &str) -> Entry {
+		if resets(sql) {
+			return Entry {
+				name: sql.into(),
+				part: true,
+			};
+		}
+		if let Some(name) = plainly_named(sql) {
+			return Entry {
+				part: name == "datestyle",
+				name,
+			};
+		}
+		let claims = sql.starts_with("select pg_catalog.set_config('request.jwt.claims', ");
+		let (name, part) = match analyze::sets(sql) {
+			_ if claims => ("request.jwt.claims".into(), false),
+			Some((name, whole)) => (name, !whole),
+			None => (sql.into(), true),
+		};
+		Entry { name, part }
+	}
+
+	/// What replaces it when it comes later: one of the same.
+	fn same<'a>(&'a self, sql: &'a str) -> (&'a str, &'a str) {
+		(&self.name, if self.part { sql } else { "" })
+	}
+
+	/// Whether it may do something else, or fail, when `setting` is another.
+	fn leans_on(&self, sql: &str, setting: &str) -> bool {
+		match setting {
+			// Who may set it. Anybody may set the search path, and the role is the user's.
+			ROLE => !matches!(&*self.name, PATH | ROLE | USER),
+			USER => !matches!(&*self.name, PATH | USER),
+			// It is looked up when it is set.
+			PATH => self.name == "default_text_search_config",
+			// How its text is read.
+			"standard_conforming_strings" | "backslash_quote" | "client_encoding" => {
+				sql.contains('\\') || !sql.is_ascii()
+			}
+			"intervalstyle" => self.name == "timezone",
+			_ => false,
+		}
+	}
+}
+
+/// The setting's name in a SET or RESET as most are written, without the parser. None: it has to look.
+fn plainly_named(sql: &str) -> Option<String> {
+	let is = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.');
+	let word = |s: &str| {
+		let s = s.trim_start_matches(' ');
+		let end = s.find(|c| !is(c)).unwrap_or(s.len());
+		(s[..end].to_ascii_lowercase(), s.len() - end)
+	};
+	let rest = |left: usize| &sql[sql.len() - left..];
+	let (verb, left) = word(sql);
+	let (name, left) = word(rest(left));
+	let after = rest(left).trim_start_matches(' ');
+	let starts = |s: &str| s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_');
+	// Words that are more than a name there.
+	let more = matches!(
+		&*name,
+		"session"
+			| "local" | "time"
+			| "role" | "names"
+			| "schema"
+			| "catalog"
+			| "seed" | "xml"
+			| "constraints"
+			| "transaction"
+			| "all"
+	);
+	let plain = match &*verb {
+		"set" => after.starts_with('=') || word(after).0 == "to" && after[2..].starts_with(' '),
+		"reset" => after.is_empty(),
+		_ => false,
+	};
+	(plain && !more && name.split('.').all(starts)).then_some(name)
+}
+
+/// Which of the session's entries still count: an entry goes when a later one of the same setting takes its place and
+/// nothing that stays between the two leans on it.
+fn standing(sets: &[String]) -> Vec<bool> {
+	let entries: Vec<Entry> = sets.iter().map(|s| Entry::of(s)).collect();
+	// The entries seen so far, from the last on, by what they replace; whether one that stays leans on it since.
+	let mut later: HashMap<(&str, &str), bool> = HashMap::new();
+	let mut stays = vec![false; sets.len()];
+	for (i, (e, sql)) in entries.iter().zip(sets).enumerate().rev() {
+		let whole = later.get(&(&*e.name, "")).copied();
+		let again = later.get(&e.same(sql)).copied();
+		if sql.is_empty() || whole == Some(false) || again == Some(false) {
+			continue;
+		}
+		stays[i] = true;
+		for ((name, _), leant) in &mut later {
+			*leant |= e.leans_on(sql, name);
+		}
+		later.insert(e.same(sql), false);
+	}
+	stays
+}
+
+/// How many of the entries that stay a server has run that had run the first `applied` of all.
+fn still_applied(stays: &[bool], applied: usize) -> usize {
+	stays.iter().take(applied).filter(|s| **s).count()
 }
 
 /// What a session statement is on the list as, and whether it outlives the transaction. None: it sets nothing.
@@ -250,9 +375,31 @@ impl Router {
 		self.shorten_sets();
 	}
 
-	/// Leaves out what a later RESET ALL took away, so that a pool that cleans its connections at every use
-	/// does not make the list grow. The user and role of before it stay (`outlives_reset_all`).
+	/// Leaves out what no longer counts, so that a client that sets something at every use does not make the list
+	/// grow: each server it comes to runs all of it.
 	fn shorten_sets(&mut self) {
+		self.leave_out_reset();
+		let noted = self.noted.is_some() || self.inflight.iter().any(|f| f.noted.is_some());
+		if self.sets.len() < self.sets_stood.min(self.sets.len()) + GROWS_BY || noted {
+			return;
+		}
+		let stays = standing(&self.sets);
+		let mut each = stays.iter();
+		self.sets.retain(|_| each.next() == Some(&true));
+		self.sets_stood = self.sets.len();
+		let old = self.sets_list;
+		self.sets_list += 1;
+		let parked = self.parked.iter_mut().map(|(_, c)| c);
+		for c in self.conns.values_mut().chain(parked) {
+			if c.sets_list == old {
+				c.sets_list = self.sets_list;
+				c.sets_applied = still_applied(&stays, c.sets_applied);
+			}
+		}
+	}
+
+	/// What a later RESET ALL took away goes, but the user and role of before it stay (`outlives_reset_all`).
+	fn leave_out_reset(&mut self) {
 		let Some(at) = self.sets.iter().rposition(|s| resets(s)) else {
 			return;
 		};
@@ -437,6 +584,287 @@ mod tests {
 			RESET_ALL,
 		];
 		assert!(of(&nothing).is_empty());
+	}
+
+	/// A server as far as the list goes: who the user is, and what the settings are. An error is Postgres's.
+	#[derive(Clone, Debug, PartialEq, Eq)]
+	struct Model {
+		user: &'static str,
+		role: &'static str,
+		of: std::collections::BTreeMap<&'static str, String>,
+	}
+
+	impl Model {
+		fn new() -> Model {
+			let of = [
+				("path", "p"),
+				("strings", "on"),
+				("style", "ISO"),
+				("order", "MDY"),
+			];
+			Model {
+				user: "boss",
+				role: "",
+				of: of.map(|(k, v)| (k, v.to_string())).into(),
+			}
+		}
+
+		fn run(&mut self, sql: &str) -> Result<(), ()> {
+			let now = if self.role.is_empty() {
+				self.user
+			} else {
+				self.role
+			};
+			let (path, plain) = (self.of["path"].clone(), self.of["strings"] == "on");
+			let mut set = |k, v: &str| drop(self.of.insert(k, v.to_string()));
+			match sql {
+				"set role boss" => self.role = "boss",
+				"set role low" => self.role = "low",
+				"reset role" => self.role = "",
+				"set session authorization low" => (self.user, self.role) = ("low", ""),
+				"reset session authorization" => (self.user, self.role) = ("boss", ""),
+				"set search_path = p" => set("path", "p"),
+				"SET search_path TO q" => set("path", "q"),
+				"set log_statement = 'all'" | "reset log_statement" if now != "boss" => {
+					return Err(());
+				}
+				"set log_statement = 'all'" => set("log", "all"),
+				"reset log_statement" => set("log", ""),
+				"set default_text_search_config = 'c'" => {
+					set("search", &format!("{path}.c"));
+				}
+				"set datestyle = 'SQL'" => set("style", "SQL"),
+				"set datestyle = 'ISO'" => set("style", "ISO"),
+				"set datestyle = 'DMY'" => set("order", "DMY"),
+				"set datestyle = 'ISO, MDY'" => {
+					set("style", "ISO");
+					set("order", "MDY");
+				}
+				"set standard_conforming_strings = off" => set("strings", "off"),
+				"set standard_conforming_strings = on" => set("strings", "on"),
+				r"set app.b = 'x\\y'" => {
+					let read = if plain { r"x\\y" } else { r"x\y" };
+					set("b", read);
+				}
+				"set session characteristics as transaction read only" => set("ro", "on"),
+				"set session characteristics as transaction read write" => set("ro", "off"),
+				"set session characteristics as transaction isolation level serializable" => {
+					set("level", "serializable");
+				}
+				"set default_transaction_read_only = on" => set("ro", "on"),
+				"set time zone 'UTC'" | "set timezone = 'UTC'" => set("zone", "UTC"),
+				"set time zone 'CET'" => set("zone", "CET"),
+				"reset timezone" => set("zone", ""),
+				_ => {
+					let n = sql.strip_prefix("set app.a = ").expect(sql);
+					set("a", n);
+				}
+			}
+			Ok(())
+		}
+	}
+
+	const COMMANDS: [&str; 29] = [
+		"set role boss",
+		"set role low",
+		"reset role",
+		"set session authorization low",
+		"reset session authorization",
+		"set search_path = p",
+		"SET search_path TO q",
+		"set log_statement = 'all'",
+		"reset log_statement",
+		"set default_text_search_config = 'c'",
+		"set datestyle = 'SQL'",
+		"set datestyle = 'ISO'",
+		"set datestyle = 'DMY'",
+		"set datestyle = 'ISO, MDY'",
+		"set standard_conforming_strings = off",
+		"set standard_conforming_strings = on",
+		r"set app.b = 'x\\y'",
+		"set session characteristics as transaction read only",
+		"set session characteristics as transaction read write",
+		"set session characteristics as transaction isolation level serializable",
+		"set default_transaction_read_only = on",
+		"set time zone 'UTC'",
+		"set timezone = 'UTC'",
+		"set time zone 'CET'",
+		"reset timezone",
+		"set app.a = 1",
+		"set app.a = 2",
+		"set app.a = 3",
+		"set app.a = 4",
+	];
+
+	#[test]
+	fn a_shorter_list_leaves_a_server_as_the_whole_one_does() {
+		let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+		let mut next = |n: usize| {
+			state ^= state << 13;
+			state ^= state >> 7;
+			state ^= state << 17;
+			usize::try_from(state % n as u64).unwrap()
+		};
+		let (mut longest, mut shorter) = (0, 0);
+		for row in 0..4000 {
+			// Few of them often, or all of them.
+			let some: Vec<&str> = (0..2 + next(29))
+				.map(|_| COMMANDS[next(COMMANDS.len())])
+				.collect();
+			let (mut whole, mut sets, mut after) = (Model::new(), Vec::new(), vec![Model::new()]);
+			for _ in 0..next(120) {
+				let sql = some[next(some.len())];
+				let mut then = whole.clone();
+				if then.run(sql).is_ok() {
+					whole = then;
+					sets.push(sql.to_string());
+					after.push(whole.clone());
+				}
+			}
+			let stays = standing(&sets);
+			let kept: Vec<&String> = (sets.iter().zip(&stays))
+				.filter(|(_, s)| **s)
+				.map(|(q, _)| q)
+				.collect();
+			// Each command once at most, but for those another one that stays leans on.
+			let twice = |q: &&&String| kept.iter().filter(|k| *k == *q).count() > 1;
+			assert!(kept.iter().filter(twice).all(|q| {
+				["role", "authorization", "path", "strings"]
+					.iter()
+					.any(|n| q.contains(n))
+			}));
+			longest = longest.max(kept.len());
+			shorter += sets.len() - kept.len();
+			// A new server, and one that had run some of the whole list.
+			for had in [0, next(sets.len() + 1), sets.len()] {
+				let mut server = after[had].clone();
+				for sql in &kept[still_applied(&stays, had)..] {
+					assert!(
+						server.run(sql).is_ok(),
+						"row {row}: {sql} after {had} of {sets:?}: {kept:?}"
+					);
+				}
+				assert_eq!(
+					server, whole,
+					"row {row}: after {had} of {sets:?}: {kept:?}"
+				);
+			}
+			// Nothing more to leave out.
+			let again: Vec<String> = kept.iter().map(|s| s.to_string()).collect();
+			assert!(standing(&again).iter().all(|s| *s), "row {row}: {again:?}");
+		}
+		assert!(
+			longest <= 2 * COMMANDS.len() && shorter > 100_000,
+			"{longest} at most, {shorter} left out"
+		);
+	}
+
+	#[test]
+	fn a_client_that_sets_its_tenant_each_time_has_a_short_list() {
+		let each = |n: usize| {
+			vec![
+				format!("set role tenant_{n}"),
+				format!("SET app.tenant TO '{n}'"),
+				format!("set search_path to t{n}, public"),
+				format!(
+					"select pg_catalog.set_config('request.jwt.claims', '{{\"sub\":{n}}}', false)"
+				),
+				"reset role".to_string(),
+			]
+		};
+		let sets: Vec<String> = (0..300).flat_map(each).collect();
+		let stays = standing(&sets);
+		let kept: Vec<&String> = (sets.iter().zip(&stays))
+			.filter(|(_, s)| **s)
+			.map(|(q, _)| q)
+			.collect();
+		assert_eq!(kept, each(299).iter().collect::<Vec<_>>());
+	}
+
+	#[test]
+	fn a_reset_all_and_an_entry_taken_back() {
+		let list = |v: &[&str]| -> Vec<String> { v.iter().map(|s| s.to_string()).collect() };
+		let sets = list(&[
+			DISCARD_ALL,
+			"set a.a = 1",
+			"",
+			"set session authorization x",
+			"set a.a = 2",
+		]);
+		assert_eq!(standing(&sets), [true, false, false, true, true]);
+		let sets = list(&["set role x", RESET_ALL, "set role y"]);
+		assert_eq!(standing(&sets), [true, true, true]);
+	}
+
+	#[test]
+	fn a_name_read_without_the_parser_is_the_parsers() {
+		let names = [
+			"work_mem",
+			"App.Tenant",
+			"search_path",
+			"role",
+			"time",
+			"timezone",
+			"session",
+			"local",
+			"names",
+			"seed",
+			"\"Q\"",
+			"a.b.c",
+			"a.",
+			"1a",
+			"xml",
+			"all",
+			"transaction",
+			"schema",
+			"datestyle",
+			"é",
+			"a$b",
+			"",
+		];
+		let (mut plain, mut asked) = (0, 0);
+		for verb in [
+			"set ",
+			"SET ",
+			"reset ",
+			"set session ",
+			"set local ",
+			"set\t",
+			"show ",
+		] {
+			for name in names {
+				for rest in [
+					"",
+					" = 1",
+					"=1",
+					" to 1",
+					" TO 'x'",
+					" to default",
+					"\tto 1",
+					" to",
+					" from current",
+					" = a, b",
+					"to 1",
+					" zone 'UTC'",
+					" authorization x",
+					" 'latin1'",
+					" = 1 -- c",
+					" =1; select 2",
+				] {
+					let sql = format!("{verb}{name}{rest}");
+					let Some(got) = plainly_named(&sql) else {
+						asked += 1;
+						continue;
+					};
+					// What Postgres doesn't take never stands on the list, nor do two statements.
+					if let Some((name, whole)) = analyze::sets(&sql) {
+						assert_eq!((&got, got != "datestyle"), (&name, whole), "{sql}");
+						plain += 1;
+					}
+				}
+			}
+		}
+		assert!(plain > 60 && asked > 1000, "{plain} plain, {asked} asked");
 	}
 
 	/// A server's connection that answers DISCARD ALL with these messages.
