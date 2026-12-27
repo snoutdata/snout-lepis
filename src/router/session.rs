@@ -106,7 +106,11 @@ impl Entry {
 				sql.contains('\\') || !sql.is_ascii()
 			}
 			"intervalstyle" => self.name == "timezone",
-			_ => false,
+			// One of these can't go on while another is.
+			_ => {
+				let stats = |n: &str| n.starts_with("log_") && n.ends_with("_stats");
+				stats(setting) && stats(&self.name) && *setting != *self.name
+			}
 		}
 	}
 }
@@ -794,6 +798,10 @@ mod tests {
 		assert_eq!(standing(&sets), [true, false, false, true, true]);
 		let sets = list(&["set role x", RESET_ALL, "set role y"]);
 		assert_eq!(standing(&sets), [true, true, true]);
+		// The second can't go on while the first is on, as the server may have it from the start.
+		let (off, on) = ("set log_parser_stats = off", "set log_statement_stats = on");
+		assert_eq!(standing(&list(&[off, on, off])), [true, true, true]);
+		assert_eq!(standing(&list(&[off, off, on])), [false, true, true]);
 	}
 
 	#[test]
