@@ -13,7 +13,7 @@ use std::ops::Range;
 use pg_query::protobuf::Token;
 
 /// How long a slice is, unless a string or a comment in it goes on for longer.
-const SLICE: usize = 64 * 1024;
+const SLICE: usize = 16 * 1024;
 
 /// Every token of `sql` with its place in it, without the comments. An error where the scanner has one, after the tokens
 /// before it.
