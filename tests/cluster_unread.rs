@@ -347,24 +347,33 @@ async fn a_pipeline_that_ends_a_transaction_leaves_what_postgres_leaves() {
 		];
 		all.map(|s| vec![q(s)]).to_vec()
 	};
+	let portions = |before: &str, then: &[&str]| {
+		let part = |max| Body::new().cstr("").i32(max).message(b'E');
+		let mut all: Vec<Message> = (["begin", ROLE, before].iter())
+			.flat_map(|s| run("", s, &[]))
+			.collect();
+		all.extend([
+			parse("", "select generate_series(1, 5)"),
+			bound("", &[]).remove(0),
+		]);
+		all.extend([part(2), part(2)]);
+		all.extend(then.iter().flat_map(|s| run("", s, &[])));
+		all.push(just(b'S'));
+		vec![all]
+	};
 	let never = |first: Vec<Message>| {
 		let then = [ROLE, "rollback to s", "commit"].map(one);
 		[vec![first], then.to_vec()].concat()
 	};
 	let cases: Vec<(&str, Vec<Vec<Message>>)> = vec![
-		("rows in two portions, and a COMMIT that fails", {
-			let part = |max| Body::new().cstr("").i32(max).message(b'E');
-			let mut all = run("", "begin", &[]);
-			all.extend(run("", ROLE, &[]));
-			all.extend(run("", TWICE, &[]));
-			all.extend([
-				parse("", "select generate_series(1, 5)"),
-				bound("", &[]).remove(0),
-			]);
-			all.extend([part(2), part(2)]);
-			all.extend([run("", "commit", &[]), vec![just(b'S')]].concat());
-			vec![all]
-		}),
+		(
+			"rows in two portions, and a COMMIT that fails",
+			portions(TWICE, &["commit"]),
+		),
+		(
+			"rows in two portions, a COMMIT that stands, then an error",
+			portions("select 1", &["commit", "select 1/0"]),
+		),
 		(
 			"a savepoint a failed transaction refuses",
 			refused("savepoint s"),
