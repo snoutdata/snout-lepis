@@ -32,6 +32,9 @@ USER 1000:1000
 # so uid 1000 cannot start in it ("chdir to /home/nonroot: Permission denied"). The router
 # writes no files; it starts in /.
 WORKDIR /
+# What a large statement took goes back to the system. glibc would raise both limits by itself once it freed something
+# larger, and keep as much from then on.
+ENV MALLOC_MMAP_THRESHOLD_=1048576 MALLOC_TRIM_THRESHOLD_=1048576
 EXPOSE 5432
 # How SnoutData Studio's "Find databases" knows this container is part of the SnoutData stack:
 # by label, never by guessing from the image name.
