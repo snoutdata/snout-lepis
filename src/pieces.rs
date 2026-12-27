@@ -1,19 +1,13 @@
 //! A text Lepis can't read as a whole, statement by statement. It goes to its server as it is, whole and unchanged; this
 //! is for what the session and the transaction keep of it: its SETs, its BEGIN and COMMIT, as if each had come alone.
 
+use std::ops::Range;
+
 use pg_query::protobuf::Token;
 
 use crate::analyze;
 use crate::catalog::Catalog;
 use crate::route::{AnalyzeError, Facts, Kind, Statement};
-
-/// One token, and its place in the text.
-#[derive(Clone, Copy)]
-struct Word {
-	token: Token,
-	from: usize,
-	to: usize,
-}
 
 /// The statements of an analysed text, also of one that could not be read as a whole.
 pub fn known(a: &Result<Vec<Statement>, AnalyzeError>) -> &[Statement] {
@@ -23,83 +17,96 @@ pub fn known(a: &Result<Vec<Statement>, AnalyzeError>) -> &[Statement] {
 	}
 }
 
-/// The statements of `sql`, which can't be read as a whole. One that can't be read alone either is there without
-/// anything known of it. None at all when Postgres's scanner can't take it apart: no server runs it then.
+/// The statements of `sql`, which can't be read as a whole. Those that may set something or begin or end a transaction
+/// are read alone; the others only count. None at all when Postgres's scanner can't take it apart: no server runs it.
 pub(crate) fn pieces(sql: &str, catalog: &Catalog, search_path: &[String]) -> Vec<Statement> {
-	let Ok(scanned) = crate::parse::scan(sql) else {
-		return Vec::new();
-	};
-	let words: Vec<Word> = (scanned.tokens.iter())
-		.map(|t| Word {
-			token: Token::try_from(t.token).unwrap_or(Token::Nul),
-			from: usize::try_from(t.start).unwrap_or(0),
-			to: usize::try_from(t.end).unwrap_or(0),
-		})
-		.filter(|w| !matches!(w.token, Token::SqlComment | Token::CComment))
-		.collect();
-	let all = cut(&words);
+	let all = cut(sql);
 	let alone = all.len() == 1;
 	(all.into_iter())
-		.map(|p| {
-			let text = sql.get(p[0].from..p[p.len() - 1].to).unwrap_or_default();
-			let read = (!alone).then(|| analyze::read(text, catalog, search_path));
+		.map(|(at, first)| {
+			let read = (!alone && tells(first))
+				.then(|| analyze::read(sql.get(at)?, catalog, search_path).ok())
+				.flatten();
 			match read {
-				Some(Ok(mut one)) if one.len() == 1 => one.remove(0),
-				_ => unread(text),
+				Some(mut one) if one.len() == 1 => one.remove(0),
+				_ => UNTOLD,
 			}
 		})
 		.collect()
 }
 
-fn unread(sql: &str) -> Statement {
-	Statement {
-		sql: sql.to_string(),
-		facts: Facts {
-			kind: Kind::Other,
-			tables: Vec::new(),
-			key_joins: Vec::new(),
-			assigns_key: false,
-			insert_keys: None,
-			needs_merge: Vec::new(),
-			rows_everywhere: false,
-		},
-		tx: None,
-		session: None,
-		session_bound: None,
-	}
+/// Whether a statement that begins with this word may be one of the transaction's or the session's settings.
+fn tells(first: Token) -> bool {
+	use Token as T;
+	matches!(
+		first,
+		T::Set
+			| T::Reset
+			| T::Discard
+			| T::BeginP
+			| T::Start
+			| T::Commit
+			| T::EndP | T::Rollback
+			| T::AbortP
+			| T::Savepoint
+			| T::Release
+			| T::Prepare
+	)
 }
 
-/// The words of each statement: between the semicolons that stand in no parenthesis (a rule's actions) and in no
+const UNTOLD: Statement = Statement {
+	sql: String::new(),
+	facts: Facts {
+		kind: Kind::Other,
+		tables: Vec::new(),
+		key_joins: Vec::new(),
+		assigns_key: false,
+		insert_keys: None,
+		needs_merge: Vec::new(),
+		rows_everywhere: false,
+	},
+	tx: None,
+	session: None,
+	session_bound: None,
+};
+
+/// Where each statement stands, and its first word: between the semicolons that are in no parenthesis (a rule's actions) and in no
 /// function's body. Such a body ends with the END that follows a semicolon.
-fn cut(words: &[Word]) -> Vec<&[Word]> {
-	let (mut out, mut from, mut open, mut body) = (Vec::new(), 0, 0usize, false);
-	for (i, w) in words.iter().enumerate() {
-		let before = i.checked_sub(1).map(|b| words[b].token);
-		match w.token {
+fn cut(sql: &str) -> Vec<(Range<usize>, Token)> {
+	let Ok(scanned) = crate::parse::scan(sql) else {
+		return Vec::new();
+	};
+	let (mut out, mut open, mut body) = (Vec::new(), 0usize, false);
+	// The statement so far, and the word before this one.
+	let mut one: Option<(Range<usize>, Token)> = None;
+	let mut before = Token::Nul;
+	for t in &scanned.tokens {
+		let token = Token::try_from(t.token).unwrap_or(Token::Nul);
+		if matches!(token, Token::SqlComment | Token::CComment) {
+			continue;
+		}
+		if token == Token::Ascii59 && open == 0 && !body {
+			out.extend(one.take());
+			before = token;
+			continue;
+		}
+		let place = |n: i32| usize::try_from(n).unwrap_or(0);
+		let (at, first) = one.get_or_insert((place(t.start)..0, token));
+		at.end = place(t.end);
+		match token {
 			Token::Ascii40 => open += 1,
 			Token::Ascii41 => open = open.saturating_sub(1),
-			Token::Atomic
-				if before == Some(Token::BeginP) && words[from].token == Token::Create =>
-			{
-				body = true;
-			}
+			Token::Atomic if before == Token::BeginP && *first == Token::Create => body = true,
 			Token::EndP
-				if body && open == 0 && matches!(before, Some(Token::Ascii59 | Token::Atomic)) =>
+				if body && open == 0 && matches!(before, Token::Ascii59 | Token::Atomic) =>
 			{
 				body = false;
 			}
-			Token::Ascii59 if open == 0 && !body => {
-				if from < i {
-					out.push(&words[from..i]);
-				}
-				from = i + 1;
-			}
 			_ => {}
 		}
+		before = token;
 	}
-	if from < words.len() {
-		out.push(&words[from..]);
-	}
+	out.extend(one);
 	out
 }
 
@@ -127,13 +134,12 @@ mod tests {
 			long()
 		));
 		let texts: Vec<&str> = all.iter().map(|s| s.sql.as_str()).collect();
-		let long = long();
 		assert_eq!(
 			texts,
 			[
 				"begin",
 				"set role other",
-				&long,
+				"",
 				"set local a.b = '; x'",
 				"reset all",
 				"commit"
@@ -193,6 +199,37 @@ mod tests {
 				);
 				assert_eq!(all[n + 1].sql, "set role other");
 			}
+		}
+	}
+
+	#[test]
+	fn every_statement_that_tells_something_is_read() {
+		for sql in [
+			"set role x",
+			"set session authorization x",
+			"set session characteristics as transaction read only",
+			"set constraints all deferred",
+			"reset role",
+			"discard all",
+			"discard plans",
+			"begin",
+			"start transaction read only",
+			"commit",
+			"end",
+			"rollback",
+			"abort",
+			"commit and chain",
+			"savepoint s",
+			"release s",
+			"rollback to s",
+			"prepare transaction 'x'",
+			"commit prepared 'x'",
+			"rollback prepared 'x'",
+		] {
+			let alone = analyze::analyze(sql, &Catalog::default(), &["public".into()]).unwrap();
+			let of = of(&format!("{}; {sql}", long()));
+			assert_eq!(of[1..], alone[..], "{sql}");
+			assert!(of[1].tx.is_some() || of[1].session.is_some(), "{sql}");
 		}
 	}
 
