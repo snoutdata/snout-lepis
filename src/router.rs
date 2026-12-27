@@ -460,6 +460,7 @@ impl Router {
 				self.flush_client().await?;
 				self.flush_due = false;
 				if self.inflight.is_empty() {
+					self.at_rest();
 					// Refused and never passed on (a read a replica gave back).
 					for c in self.conns.values_mut() {
 						c.reader.forget_refusal();
@@ -967,6 +968,10 @@ impl Router {
 			self.client_r.get_mut().write_all(&self.out).await?;
 			self.client_r.get_mut().flush().await?;
 			self.out.clear();
+		}
+		// What one large answer took is given back when nothing more is on its way.
+		if self.inflight.is_empty() && self.out.capacity() > OUT_KEPT {
+			self.out = Vec::new();
 		}
 		Ok(())
 	}
@@ -5464,6 +5469,8 @@ const WINDOW: i32 = 1000;
 const PORTAL: &str = "lepis_w";
 /// Rows are sent to the client whenever this much is waiting.
 const FLUSH_AT: usize = 64 * 1024;
+/// The room for answers that a client keeps while nothing runs for it.
+const OUT_KEPT: usize = 4 * FLUSH_AT;
 /// How long a client in transaction pooling keeps its node sessions to itself after a
 /// transaction, before they go to the pool for any client.
 const PARK: std::time::Duration = std::time::Duration::from_millis(50);
