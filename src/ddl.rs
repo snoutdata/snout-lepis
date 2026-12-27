@@ -839,25 +839,36 @@ pub const LOAD_STRIPED_SQL: &str = "select schema_name, seq_name from lepis.sequ
 pub fn sequence_calls(sql: &str) -> Vec<(String, String)> {
 	// Postgres's own lexer: a call is `name ( 'literal'`, wherever the statement holds it (the
 	// tree walk misses VALUES lists and other corners; the token stream has no corners).
-	let Ok(scanned) = pg_query::scan(sql) else {
-		return Vec::new();
-	};
-	let text: Vec<&str> = scanned
-		.tokens
-		.iter()
-		.map(|t| sql.get(t.start as usize..t.end as usize).unwrap_or(""))
-		.collect();
 	let mut out = Vec::new();
-	for (i, t) in text.iter().enumerate() {
-		let name = t.trim_matches('"').to_ascii_lowercase();
-		if (name != "nextval" && name != "setval") || text.get(i + 1) != Some(&"(") {
-			continue;
+	// The function named last, and whether its parenthesis is open.
+	let mut call: Option<(String, bool)> = None;
+	let read = crate::parse::tokens(sql, |_, at| {
+		let t = &sql[at];
+		match call.take() {
+			Some((name, false)) if t == "(" => {
+				call = Some((name, true));
+				return true;
+			}
+			Some((name, true)) => {
+				let arg = (t.strip_prefix('\'')).and_then(|t| t.strip_suffix('\''));
+				out.push((name, arg.unwrap_or_default().replace("''", "'")));
+			}
+			_ => {}
 		}
-		let arg = text
-			.get(i + 2)
-			.filter(|a| a.len() >= 2 && a.starts_with('\'') && a.ends_with('\''))
-			.map(|a| a[1..a.len() - 1].replace("''", "'"));
-		out.push((name, arg.unwrap_or_default()));
+		let name = t.trim_matches('"');
+		if ["nextval", "setval"]
+			.iter()
+			.any(|f| name.eq_ignore_ascii_case(f))
+		{
+			call = Some((name.to_ascii_lowercase(), false));
+		}
+		true
+	});
+	if read.is_err() {
+		return Vec::new();
+	}
+	if let Some((name, true)) = call {
+		out.push((name, String::new()));
 	}
 	out
 }

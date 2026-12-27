@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use common::raw::*;
 use common::*;
+use lepis::wire::Message;
 
 /// What a session has set, as a statement tells it.
 const STATE: &str = "select session_user, current_setting('role'), current_setting('search_path'), \
@@ -333,6 +334,278 @@ async fn a_client_sees_only_its_own_rows_when_another_had_its_connection() {
 			assert_eq!(other.say(&read).await[1], "(1)", "turn {turn}");
 			tokio::time::sleep(Duration::from_millis(150)).await;
 		}
+	}
+}
+
+/// A row of signs that takes the scanner too long is refused by name and reaches no server. For the client it is as
+/// if Postgres had found a syntax error there: none of its string ran, its transaction failed, its name means nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_too_long_to_read_is_refused_whole() {
+	let b = need_bed!();
+	let (one, at) = one_server(&b, "1").await;
+	// Postgres runs it.
+	let long = format!("select {}1", "/**/".repeat(20_000));
+	let sync = || just(b'S');
+	let with = |mut v: Vec<Message>, more: Vec<Message>| {
+		v.extend(more);
+		v
+	};
+	const LEFT: &str = "select count(*) from un.plain where id > 1000";
+	let cases = |bad: &str| -> Vec<(&str, Vec<Vec<Message>>)> {
+		let add = |id: u32| format!("insert into un.plain (id) values ({id})");
+		vec![
+			("alone", vec![vec![q(bad)]]),
+			(
+				"in a transaction",
+				vec![
+					vec![q("begin")],
+					vec![q(&add(1001))],
+					vec![q("set role un_weak")],
+					vec![q(bad)],
+					vec![q("select 1")],
+					vec![q("commit")],
+				],
+			),
+			(
+				"first in a transaction",
+				vec![
+					vec![q("begin")],
+					vec![q(bad)],
+					vec![q("select 1")],
+					vec![q("commit")],
+				],
+			),
+			(
+				"back to a savepoint",
+				vec![
+					vec![q("begin")],
+					vec![q("savepoint s")],
+					vec![q(&add(1002))],
+					vec![q(bad)],
+					vec![q("rollback to s")],
+					vec![q("select 1")],
+					vec![q("commit")],
+				],
+			),
+			(
+				"behind others in one string",
+				vec![vec![q(&format!(
+					"{}; set timezone = 'UTC+3'; {bad}",
+					add(1003)
+				))]],
+			),
+			(
+				"in a string with its transaction",
+				vec![
+					vec![q(&format!("begin; {}; {bad}; commit", add(1004)))],
+					vec![q("commit")],
+				],
+			),
+			(
+				"a name of its own",
+				vec![
+					vec![parse("s", bad), sync()],
+					with(bound("s", &[]), vec![sync()]),
+					with(run("s", "select 5", &[]), vec![sync()]),
+				],
+			),
+			(
+				"a name in a transaction",
+				vec![
+					vec![q("begin")],
+					with(run("", &add(1005), &[]), vec![sync()]),
+					vec![parse("t", bad), sync()],
+					with(bound("t", &[]), vec![sync()]),
+					vec![q("commit")],
+					with(bound("t", &[]), vec![sync()]),
+				],
+			),
+			(
+				"until its Sync",
+				vec![
+					[run("", bad, &[]), run("", &add(1006), &[]), vec![sync()]].concat(),
+					with(run("", "select 6", &[]), vec![sync()]),
+				],
+			),
+		]
+	};
+	let mut other = Raw::new(&at, "lepis_app", "app-pw").await;
+	let admin = connect(&one.home, "postgres", "x").await;
+	let mut wrong = Vec::new();
+	for ((case, ours), (_, plain)) in cases(&long).into_iter().zip(cases("selec 1")) {
+		let mut o = Raw::new(&at, "lepis_app", "app-pw").await;
+		let mut p = Raw::new(&b.reference, "lepis_app", "app-pw").await;
+		let after = [vec![q(STATE)], vec![q(LEFT)]];
+		for (n, (say, as_plain)) in (ours.into_iter().chain(after.clone()))
+			.zip(plain.into_iter().chain(after))
+			.enumerate()
+		{
+			let want: Vec<String> = (p.say(&as_plain).await.into_iter())
+				.map(|a| a.replace("42601", "54001"))
+				.collect();
+			let got = o.say(&say).await;
+			if got != want {
+				wrong.push(format!("{case}, step {n}: {got:?}, Postgres {want:?}"));
+			}
+		}
+		// Its server has no transaction left either, and gives the connection to the next.
+		taken(&mut other).await;
+		let open: i64 = admin
+			.query_one(
+				"select count(*) from pg_stat_activity where usename = 'lepis_app' and xact_start is not null",
+				&[],
+			)
+			.await
+			.unwrap()
+			.get(0);
+		assert_eq!(open, 0, "{case}");
+	}
+	// An INSERT of many rows with such a row of signs among them.
+	let rows: Vec<String> = (2000..5000)
+		.map(|id| format!("({id}, 'a value')"))
+		.collect();
+	let insert = |between: &str| {
+		format!(
+			"insert into un.plain (id, role) values {}{between}",
+			rows.join(", ")
+		)
+	};
+	let mut c = Raw::new(&at, "lepis_app", "app-pw").await;
+	let refused = c.say(&[q(&insert(&"/**/".repeat(20_000)))]).await;
+	if refused != ["error 54001", "ready I"] || c.say(&[q(LEFT)]).await[1] != "(0)" {
+		wrong.push(format!("an INSERT of many rows: {refused:?}"));
+		assert_eq!(
+			c.say(&[q("delete from un.plain where id > 1000")]).await[1],
+			"ready I"
+		);
+	}
+	assert_eq!(
+		c.say(&[q(&insert(&"/**/ ".repeat(3000)))]).await,
+		["INSERT 0 3000", "ready I"]
+	);
+	assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A long text whichever way it comes. In a debug build the router looks that each reading of one is in its turn
+/// (`parse.rs`), which matters only where its threads serve others too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_text_is_read_in_its_turn_whichever_way_it_comes() {
+	let b = need_bed!();
+	let (_one, at) = one_server(&b, "2").await;
+	let ids: Vec<String> = (1..=15_000).map(|n| n.to_string()).collect();
+	let ids = ids.join(", ");
+	let count = format!("select count(*) from un.plain where id in ({ids})");
+	let newer = format!("select 1{} where 1 in ({ids})", "+1".repeat(200));
+	let sync = || just(b'S');
+	let mut c = Raw::new(&at, "lepis_app", "app-pw").await;
+	let mut other = Raw::new(&at, "lepis_app", "app-pw").await;
+	let mut wrong = Vec::new();
+	let mut say = async |what: &str, batch: Vec<Message>, last: &str| {
+		let out = c.say(&batch).await;
+		if out.iter().rev().nth(1).map(String::as_str) != Some(last) {
+			wrong.push(format!("{what}: {out:?}, not {last}"));
+		}
+		assert_eq!(other.say(&[q("select 1")]).await[1], "(1)", "{what}");
+	};
+	say("a query", vec![q(&count)], "SELECT 1").await;
+	say("one it can't read", vec![q(&newer)], "SELECT 1").await;
+	say(
+		"several",
+		vec![q(&format!(
+			"begin; {count}; set local timezone = 'UTC'; commit"
+		))],
+		"COMMIT",
+	)
+	.await;
+	say("EXPLAIN", vec![q(&format!("explain {count}"))], "EXPLAIN").await;
+	say(
+		"a DO",
+		vec![q(&format!(
+			"do $$ begin perform 1 from un.plain where id in ({ids}); end $$"
+		))],
+		"DO",
+	)
+	.await;
+	let write = format!("update un.plain set n = n where id in ({ids})");
+	say("a write", vec![q(&write)], "UPDATE 40").await;
+	let made = format!(
+		"create or replace function un.long() returns bigint language sql as $$ {count} $$"
+	);
+	say("a function", vec![q(&made)], "CREATE FUNCTION").await;
+	say(
+		"COPY of a query",
+		vec![q(&format!("copy ({count}) to stdout"))],
+		"COPY 1",
+	)
+	.await;
+	let sent = |name: &str| [bound(name, &[]), vec![sync()]].concat();
+	let unnamed = [run("", &count, &[]), vec![sync()]].concat();
+	say("without a name", unnamed, "SELECT 1").await;
+	say("a name", vec![parse("long", &count), sync()], "1").await;
+	for turn in 0..3 {
+		say(&format!("by its name, {turn}"), sent("long"), "SELECT 1").await;
+	}
+	say("a transaction", vec![q("begin")], "BEGIN").await;
+	say("by its name in it", sent("long"), "SELECT 1").await;
+	say("its end", vec![q("commit")], "COMMIT").await;
+	assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// As many clients as can have a turn at once wait for what another one holds, each with a long text of its own. The
+/// next statement of that one is long too, and gets its turn: nobody keeps one while it waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_waits_for_another_client_does_not_keep_its_turn() {
+	let b = need_bed!();
+	let none: Vec<String> = (1_000_000..1_012_000).map(|n| n.to_string()).collect();
+	let none = none.join(", ");
+	// For the only connection there is, and for rows, with a write on every server. One after the other: the second
+	// router copies the roles to the server that is the first one's home.
+	let (_one, one) = one_server(&b, "1").await;
+	wait_and_go_on(&one, "update un.plain set n = n where id = 1", |_| {
+		format!("select count(*) from un.plain where id in ({none})")
+	})
+	.await;
+	let several = start_lepis(&b).await;
+	let first = "update oracle.orders set status = status where order_id < 1000";
+	wait_and_go_on(&several, first, |id| {
+		format!("update oracle.orders set status = status where order_id in ({id}, {none})")
+	})
+	.await;
+}
+
+async fn wait_and_go_on(at: &str, first: &str, long: impl Fn(usize) -> String) {
+	let turns = std::thread::available_parallelism().map_or(1, |n| n.get());
+	// Before the only connection is taken: a login needs one too.
+	let mut clients = Vec::new();
+	for _ in 1..=turns {
+		clients.push(Raw::new(at, "lepis_app", "app-pw").await);
+	}
+	let mut holder = Raw::new(at, "lepis_app", "app-pw").await;
+	holder.say(&[q("begin")]).await;
+	let held = holder.say(&[q(first)]).await;
+	assert_eq!(held[1], "ready T", "{first}: {held:?}");
+	let mut others = Vec::new();
+	for (n, mut c) in (1..).zip(clients) {
+		let long = long(n);
+		others.push(tokio::spawn(async move { c.say(&[q(&long)]).await }));
+	}
+	// Each has read its text by then, and waits.
+	tokio::time::sleep(Duration::from_secs(3)).await;
+	let waiting = others.iter().filter(|o| !o.is_finished()).count();
+	assert_eq!(waiting, turns, "{first}: they wait for it");
+	let begun = Instant::now();
+	let batch = [q(&long(1))];
+	let next = tokio::time::timeout(Duration::from_secs(8), holder.say(&batch)).await;
+	let next = next.unwrap_or_else(|_| panic!("{first}: its next statement has no turn"));
+	assert_eq!(next.last().unwrap(), "ready T", "{first}: {next:?}");
+	eprintln!("{turns} wait, the next one took {:?}", begun.elapsed());
+	assert_eq!(holder.say(&[q("commit")]).await, ["COMMIT", "ready I"]);
+	for o in others {
+		let out = o.await.unwrap();
+		assert!(
+			out.last().unwrap() == "ready I" && !out[0].starts_with("error"),
+			"{first}: {out:?}"
+		);
 	}
 }
 

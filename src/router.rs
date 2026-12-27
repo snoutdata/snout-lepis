@@ -219,6 +219,8 @@ pub struct Router {
 	/// A COMMIT was sent and is not answered.
 	committing: bool,
 	statements: HashMap<String, Prepared>,
+	/// One of them may take long to read (`takes_long`): the session had such a text.
+	long_prepared: bool,
 	generation: u64,
 	portals: HashMap<String, NodeId>,
 	sets: Vec<String>,
@@ -367,6 +369,7 @@ impl Router {
 			tx_status: b'I',
 			committing: false,
 			statements: HashMap::new(),
+			long_prepared: false,
 			generation: 0,
 			portals: HashMap::new(),
 			sets: Vec::new(),
@@ -1009,115 +1012,146 @@ impl Router {
 	/// Sends queued batches while order allows: a batch goes out when nothing is in flight, or
 	/// when everything in flight is on the same node.
 	async fn dispatch(&mut self) -> Result<(), WireError> {
-		while !self.queued.is_empty() {
+		while let Some(next) = self.queued.front() {
 			// Planning may need the home node idle (search_path), so plan only when idle or
 			// when the plan can be made without it.
 			if !self.inflight.is_empty() && self.search_path_dirty {
 				return Ok(());
 			}
-			let batch = self.queued.pop_front().expect("front exists");
-			let batch = match self.in_pipeline(batch).await? {
-				Turned::Go(b) => b,
-				Turned::Done => continue,
-				Turned::Wait(b) => {
-					self.queued.push_front(b);
-					return Ok(());
-				}
-			};
-			if self.failed_here {
-				if !self.inflight.is_empty() {
-					self.queued.push_front(batch);
-					return Ok(());
-				}
-				if self.answers_failed(&batch).await? {
-					self.answered_here().await?;
-					continue;
-				}
-			}
-			let plan = match self.plan(&batch).await {
-				Ok(p) => p,
-				Err(e) => {
-					self.queued.push_front(batch);
-					return Err(e);
-				}
-			};
-			let due = std::mem::take(&mut self.rewrites_due);
-			self.bind_rewrites.clear();
-			let (batch, asked) = if matches!(plan, Plan::Node { .. }) {
-				let (batch, asked, binds) = rewritten(batch, due);
-				self.bind_rewrites.extend(binds);
-				(batch, asked)
+			let goes_on = if self.takes_long(next) {
+				self.long_prepared = true;
+				// In a box: the others keep no room for it.
+				crate::turns::aside(Box::pin(self.dispatch_next())).await?
 			} else {
-				(batch, None)
+				self.dispatch_next().await?
 			};
-			let (plan, retry_on) = if self.flushing.is_some() {
-				(plan, None)
-			} else {
-				self.on_replica(plan, &batch).await
-			};
-			let target = match &plan {
-				Plan::Node { node, .. } => Some(*node),
-				Plan::Local
-				| Plan::Refuse(_)
-				| Plan::Gather { .. }
-				| Plan::Join { .. }
-				| Plan::EndTx { .. }
-				| Plan::Fanout(_)
-				| Plan::Job(_)
-				| Plan::Copy { .. }
-				| Plan::NeedIndexOwners(_) => None,
-			};
-			if self.busy_elsewhere(target) {
-				self.queued.push_front(asked.unwrap_or(batch));
+			if !goes_on {
 				return Ok(());
-			}
-			let kept = retry_on.map(|primary| (primary, batch.clone()));
-			// As the client sent it: planned again, a statement that names a chunk table would go
-			// back to where that chunk was.
-			let sent = asked.as_ref().unwrap_or(&batch);
-			let again = (kept.is_none() && self.replannable(&plan, sent)).then(|| sent.clone());
-			if again.is_none() {
-				self.replan_tries = 0;
-			}
-			match (self.execute(plan, batch).await, kept, target) {
-				(Ok(()), Some((primary, batch)), _) => {
-					if let Some(f) = self.inflight.back_mut() {
-						f.retry = Some(Retry {
-							primary,
-							batch,
-							held: Vec::new(),
-							refused: false,
-						});
-					}
-				}
-				(Ok(()), None, _) => {
-					if let Some(batch) = again
-						&& let Some(f) = self.inflight.back_mut()
-					{
-						f.replan = Some(Replan {
-							batch,
-							held: Vec::new(),
-							moved: false,
-							tries: self.replan_tries,
-						});
-					}
-				}
-				// The replica's connection broke as the read went out: the read runs on the node.
-				(Err(e), Some((primary, batch)), Some(at)) => {
-					tracing::warn!(node = %primary, "a read replica's connection broke ({e}); the read runs on its node");
-					self.inflight.retain(|f| f.node != at);
-					self.replica_down(at);
-					self.ensure_conn(primary).await?;
-					self.catch_up_sets(primary).await?;
-					self.forward(primary, batch, false, None).await?;
-				}
-				(Err(e), _, _) => return Err(e),
-			}
-			if self.inflight.is_empty() {
-				self.answered_here().await?;
 			}
 		}
 		Ok(())
+	}
+
+	/// Whether a text that takes long to read has to be read for the batch: its own, or of the statement it binds.
+	fn takes_long(&self, batch: &[Message]) -> bool {
+		use crate::parse::{LONG, SHORT, takes_long};
+		batch.iter().any(|m| match m.tag {
+			b'Q' | b'P' if m.body.len() > LONG => true,
+			b'Q' if m.body.len() > SHORT => takes_long(&cstr(&m.body)),
+			b'P' if m.body.len() > SHORT => {
+				parse_parse(&m.body).is_ok_and(|(_, sql)| takes_long(&sql))
+			}
+			b'B' if self.long_prepared => (bind_names(&m.body).ok())
+				.and_then(|(_, name)| self.statements.get(&name))
+				.is_some_and(|p| takes_long(&p.sql)),
+			_ => false,
+		})
+	}
+
+	/// Sends the first queued batch, and says whether the next one may be looked at.
+	async fn dispatch_next(&mut self) -> Result<bool, WireError> {
+		let batch = self.queued.pop_front().expect("front exists");
+		let batch = match self.in_pipeline(batch).await? {
+			Turned::Go(b) => b,
+			Turned::Done => return Ok(true),
+			Turned::Wait(b) => {
+				self.queued.push_front(b);
+				return Ok(false);
+			}
+		};
+		if self.failed_here {
+			if !self.inflight.is_empty() {
+				self.queued.push_front(batch);
+				return Ok(false);
+			}
+			if self.answers_failed(&batch).await? {
+				self.answered_here().await?;
+				return Ok(true);
+			}
+		}
+		let plan = match self.plan(&batch).await {
+			Ok(p) => p,
+			Err(e) => {
+				self.queued.push_front(batch);
+				return Err(e);
+			}
+		};
+		let due = std::mem::take(&mut self.rewrites_due);
+		self.bind_rewrites.clear();
+		let (batch, asked) = if matches!(plan, Plan::Node { .. }) {
+			let (batch, asked, binds) = rewritten(batch, due);
+			self.bind_rewrites.extend(binds);
+			(batch, asked)
+		} else {
+			(batch, None)
+		};
+		let (plan, retry_on) = if self.flushing.is_some() {
+			(plan, None)
+		} else {
+			self.on_replica(plan, &batch).await
+		};
+		let target = match &plan {
+			Plan::Node { node, .. } => Some(*node),
+			Plan::Local
+			| Plan::Refuse(_)
+			| Plan::Gather { .. }
+			| Plan::Join { .. }
+			| Plan::EndTx { .. }
+			| Plan::Fanout(_)
+			| Plan::Job(_)
+			| Plan::Copy { .. }
+			| Plan::NeedIndexOwners(_) => None,
+		};
+		if self.busy_elsewhere(target) {
+			self.queued.push_front(asked.unwrap_or(batch));
+			return Ok(false);
+		}
+		let kept = retry_on.map(|primary| (primary, batch.clone()));
+		// As the client sent it: planned again, a statement that names a chunk table would go
+		// back to where that chunk was.
+		let sent = asked.as_ref().unwrap_or(&batch);
+		let again = (kept.is_none() && self.replannable(&plan, sent)).then(|| sent.clone());
+		if again.is_none() {
+			self.replan_tries = 0;
+		}
+		match (self.execute(plan, batch).await, kept, target) {
+			(Ok(()), Some((primary, batch)), _) => {
+				if let Some(f) = self.inflight.back_mut() {
+					f.retry = Some(Retry {
+						primary,
+						batch,
+						held: Vec::new(),
+						refused: false,
+					});
+				}
+			}
+			(Ok(()), None, _) => {
+				if let Some(batch) = again
+					&& let Some(f) = self.inflight.back_mut()
+				{
+					f.replan = Some(Replan {
+						batch,
+						held: Vec::new(),
+						moved: false,
+						tries: self.replan_tries,
+					});
+				}
+			}
+			// The replica's connection broke as the read went out: the read runs on the node.
+			(Err(e), Some((primary, batch)), Some(at)) => {
+				tracing::warn!(node = %primary, "a read replica's connection broke ({e}); the read runs on its node");
+				self.inflight.retain(|f| f.node != at);
+				self.replica_down(at);
+				self.ensure_conn(primary).await?;
+				self.catch_up_sets(primary).await?;
+				self.forward(primary, batch, false, None).await?;
+			}
+			(Err(e), _, _) => return Err(e),
+		}
+		if self.inflight.is_empty() {
+			self.answered_here().await?;
+		}
+		Ok(true)
 	}
 
 	fn busy_elsewhere(&self, target: Option<NodeId>) -> bool {
@@ -1878,6 +1912,9 @@ impl Router {
 				}
 				b'P' => {
 					let (name, sql) = parse_parse(&m.body)?;
+					if crate::parse::row_too_long(&sql) {
+						return Ok(Plan::Refuse(row_too_long()));
+					}
 					parsed_here.insert(name, (sql, m.body.clone()));
 					None
 				}
@@ -1964,6 +2001,10 @@ impl Router {
 						hint: "Rewrite the statement without it, or pin it to one distribution key value."
 							.into(),
 					}));
+				}
+				// One server would run it as well, and what it sets there wouldn't be known.
+				Err(AnalyzeError::Syntax(said, _)) if said == crate::parse::ROW_TOO_LONG => {
+					return Ok(Plan::Refuse(row_too_long()));
 				}
 				Err(AnalyzeError::Syntax(_, pieces)) => {
 					// The home node decides: a real syntax error is its error to give; a statement
@@ -5704,6 +5745,7 @@ impl Router {
 			Some(b) => (b.param_formats.clone(), b.values.clone()),
 			None => (Vec::new(), Vec::new()),
 		};
+		crate::turns::over();
 		let replicas = on != nodes;
 		// A replica whose connection broke, and how.
 		let mut lost: Option<(NodeId, WireError)> = None;
@@ -7609,6 +7651,14 @@ impl Router {
 }
 
 type Analysed = Result<Vec<Statement>, AnalyzeError>;
+
+fn row_too_long() -> route::Refusal {
+	route::Refusal {
+		code: crate::parse::TOO_DEEP_CODE,
+		message: "This statement has a row of operator signs or comments that is too long for Lepis to read.".into(),
+		hint: "Put spaces between them.".into(),
+	}
+}
 
 #[derive(Default)]
 struct Acc {

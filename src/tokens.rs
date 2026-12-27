@@ -111,7 +111,7 @@ fn end(sql: &str, at: usize) -> usize {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 	use super::*;
 
 	type Seen = (Vec<(Token, Range<usize>)>, Option<String>);
@@ -148,7 +148,7 @@ mod tests {
 	}
 
 	/// What begins, ends or holds something, whole and in parts.
-	const PARTS: [&str; 80] = [
+	pub(crate) const PARTS: [&str; 80] = [
 		"select",
 		" ",
 		"\n",
@@ -232,7 +232,7 @@ mod tests {
 	];
 
 	/// The same rows of numbers in every run.
-	fn numbers() -> impl FnMut(usize) -> usize {
+	pub(crate) fn numbers() -> impl FnMut(usize) -> usize {
 		let mut state = 0x2545_f491_4f6c_dd1d_u64;
 		move |n| {
 			state ^= state << 13;

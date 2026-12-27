@@ -1,16 +1,28 @@
 //! The one way into the SQL parser. `parse` tells from a text how deep its tree can be, and gives one that is too
 //! deep back as one that can't be read. Nothing else in this crate calls the parser (a test looks).
 
-use std::borrow::Cow;
 use std::ops::Range;
 
 use pg_query::protobuf::Token;
+
+use crate::rows::read_again;
 
 /// The stack of the threads that parse (`main.rs`).
 pub const STACK: usize = 8 << 20;
 
 /// A text this short is parsed as it is.
-const SHORT: usize = 8 * 1024;
+pub const SHORT: usize = 8 * 1024;
+
+/// A text longer than this is read in its turn.
+pub const LONG: usize = 64 * 1024;
+
+/// How many signs the scanner may read again in a text (`rows.rs`): about a tenth of a second's worth, and with how many
+/// it is read in its turn.
+const AGAIN: usize = 100_000_000;
+const SLOW: usize = AGAIN / 20;
+
+/// What is said of a text with more of them. It goes to no server: what it sets there wouldn't be known.
+pub const ROW_TOO_LONG: &str = "a row of operator signs or comments is too long to read";
 
 /// The most levels a longer one may have, counted as `depth` does. A tree of more than 100 nested messages can't be
 /// read anyway (prost's limit), so this refuses nothing that could be.
@@ -23,10 +35,22 @@ pub const TOO_DEEP_CODE: &str = "54001";
 /// `pg_query::parse`, except that a text that may be too deep is an error, as one that can't be read is: with one
 /// server the statement goes there as it is, and Postgres answers.
 pub fn parse(sql: &str) -> pg_query::Result<pg_query::ParseResult> {
-	if sql.len() > SHORT && depth(sql)? > MOST {
-		return Err(pg_query::Error::Parse(TOO_DEEP.to_string()));
-	}
-	pg_query::parse(sql)
+	reading(sql, || {
+		if sql.len() > SHORT && depth(sql)? > MOST {
+			return Err(pg_query::Error::Parse(TOO_DEEP.to_string()));
+		}
+		pg_query::parse(sql)
+	})
+}
+
+/// Whether reading the text takes so long that it waits its turn (`turns.rs`).
+pub fn takes_long(sql: &str) -> bool {
+	sql.len() > LONG || sql.len() > SHORT && read_again(sql, SLOW) > SLOW
+}
+
+/// Whether such a row is in the text: it is not read at all then, and may not run.
+pub fn row_too_long(sql: &str) -> bool {
+	sql.len() > SHORT && read_again(sql, AGAIN) > AGAIN
 }
 
 /// Whether a text wasn't read because it is too deep, here or for prost, and not because it is wrong.
@@ -75,33 +99,22 @@ impl Open {
 	}
 }
 
-/// `sql` with every row of signs cut to more than `MOST` of them, which is too deep all the same and quicker to scan.
-/// Spaces stand for the rest, so that every token keeps its place.
-fn signs_cut(sql: &str) -> Cow<'_, str> {
-	const ROW: usize = 2 * MOST;
-	let sign = |c: char| c == '+' || c == '-';
-	if !sql
-		.as_bytes()
-		.chunk_by(|a, b| sign(*a as char) == sign(*b as char))
-		.any(|r| r.len() > ROW && sign(r[0] as char))
-	{
-		return Cow::Borrowed(sql);
-	}
-	let mut row = 0;
-	Cow::Owned(
-		sql.chars()
-			.map(|c| {
-				row = if sign(c) { row + 1 } else { 0 };
-				if row <= ROW { c } else { ' ' }
-			})
-			.collect(),
-	)
-}
-
 /// Every token of `sql` with its place in it, without the comments, until `seen` says no; an error where the scanner has
 /// one before that.
 pub fn tokens(sql: &str, seen: impl FnMut(Token, Range<usize>) -> bool) -> pg_query::Result<()> {
-	crate::tokens::each(&signs_cut(sql), seen)
+	reading(sql, || crate::tokens::each(sql, seen))
+}
+
+/// Runs `read`, which scans `sql`, unless that would take too long.
+fn reading<T>(sql: &str, read: impl FnOnce() -> pg_query::Result<T>) -> pg_query::Result<T> {
+	debug_assert!(
+		sql.len() <= LONG || crate::turns::may_read(),
+		"a long text is read in its turn"
+	);
+	if row_too_long(sql) {
+		return Err(pg_query::Error::Parse(ROW_TOO_LONG.to_string()));
+	}
+	read()
 }
 
 /// The most levels the tree of `sql` can have, never fewer than it has. Every token counts as a level, except that
@@ -111,7 +124,7 @@ pub fn depth(sql: &str) -> pg_query::Result<usize> {
 	let mut open = vec![Open::default()];
 	// A keyword after a dot or AS is a name, and what comes after that one is not.
 	let mut name_next = false;
-	tokens(sql, |token, _| {
+	crate::tokens::each(sql, |token, _| {
 		let name = name_next;
 		name_next = !name && matches!(token, Token::Ascii46 | Token::As);
 		let top = open.len() - 1;
@@ -202,10 +215,15 @@ mod tests {
 				let p = f.unwrap().path();
 				if p.is_dir() {
 					look(&p, out);
-				} else if p.extension().is_some_and(|e| e == "rs") && !p.ends_with("parse.rs") {
+				} else if p.extension().is_some_and(|e| e == "rs")
+					&& !["parse.rs", "tokens.rs", "rows.rs"]
+						.iter()
+						.any(|own| p.ends_with(own))
+				{
 					let text = std::fs::read_to_string(&p).unwrap();
 					let bare = [
 						"parse",
+						"scan",
 						"normalize",
 						"fingerprint",
 						"parse_plpgsql",
@@ -273,7 +291,7 @@ mod tests {
 				" natural join c",
 				" for update of a, b",
 			),
-			("select ", "+-", "a"),
+			("select ", "+ -", "a"),
 			("select ", "not ", "a"),
 		] {
 			let sql = format!("{before}{}{after}", link.repeat(20_000));
@@ -295,21 +313,89 @@ mod tests {
 		}
 	}
 
+	/// Rows that the scanner reads again and again, whatever they are made of, side by side or not.
 	#[test]
-	fn a_row_of_signs_is_cut_and_nothing_else() {
-		let row = "+-".repeat(100_000);
+	fn a_text_that_takes_long_to_scan_is_not_scanned() {
 		let begun = std::time::Instant::now();
-		assert!(deep(&format!("select {row}a")));
-		assert!(begun.elapsed().as_secs() < 20, "{:?}", begun.elapsed());
+		let too_long = |sql: &str| {
+			let said = |e: pg_query::Error| e.to_string().contains(ROW_TOO_LONG);
+			parse(sql).is_err_and(said) && tokens(sql, |_, _| true).is_err_and(said)
+		};
+		let row = "+-".repeat(100_000);
+		for sql in [
+			format!("select {row}a"),
+			format!("select {}1", "/**/".repeat(450_000)),
+			format!("select 1 {}", "/*".repeat(900_000)),
+			format!("select {}1", format!("{}1, ", "+".repeat(4000)).repeat(450)),
+			format!("set role x; select '{row}', {row}a"),
+			format!("select 1 /* {row} */ + {row}a"),
+		] {
+			assert!(too_long(&sql), "{}", &sql[..40]);
+		}
+		assert!(begun.elapsed().as_secs() < 5, "{:?}", begun.elapsed());
 		for sql in [
 			format!("select '{row}', 1"),
 			format!("select 1 --{row}\n, 2"),
 			format!("/*{row}*/ select 1"),
+			// The library goes one call deeper for each, unless the compiler makes a loop of it, as in a release build.
+			format!("select {}1", "/**/ ".repeat(3000)),
 		] {
 			assert!(depth(&sql).unwrap() < 20 && parse(&sql).is_ok());
 		}
-		assert!(matches!(signs_cut("select 1+-1"), Cow::Borrowed(_)));
-		assert_eq!(signs_cut(&format!("é{row}a")).len(), row.len() + 3);
+	}
+
+	/// A text up to `SHORT` isn't counted: the most its rows can cost is a third of what a longer one may.
+	#[test]
+	fn a_short_text_is_not_counted() {
+		let most = SHORT * (SHORT + 1) / 2;
+		assert!(most < AGAIN / 2);
+		let sql = |len: usize| "+".repeat(len);
+		assert_eq!(read_again(&sql(SHORT), usize::MAX), most);
+		assert!(!row_too_long(&sql(SHORT)) && !row_too_long(&sql(SHORT + 1)));
+		assert!(row_too_long(&sql(15_000)));
+		// It waits its turn before that, and so does one that is long alone.
+		assert!(!takes_long(&sql(3000)) && takes_long(&sql(SHORT + 1)));
+		assert!(!takes_long(&"a ".repeat(LONG / 2)) && takes_long(&"a ".repeat(LONG)));
+	}
+
+	/// Rows of anything, side by side in anything: what the count lets through is scanned soon.
+	#[test]
+	fn whatever_is_scanned_is_scanned_soon() {
+		const SIGNS: [&str; 16] = [
+			"+", "-", "+-", "/*", "*/", "/**/", "*", "/", "=", "<>", "@", "||", "/*/", "+/*",
+			"*/+", "--",
+		];
+		const AROUND: [(&str, &str); 9] = [
+			("", " "),
+			("", "1, "),
+			("'", "' "),
+			("'", "\n"),
+			("/*", "*/ "),
+			("/* ", " */"),
+			("--", "\n"),
+			("$$", "$$ "),
+			("\"", "\" "),
+		];
+		let mut next = crate::tokens::tests::numbers();
+		let (mut scanned, mut refused) = (0, 0);
+		for _ in 0..400 {
+			let (before, after) = AROUND[next(AROUND.len())];
+			let row: String = (0..=next(3)).map(|_| SIGNS[next(SIGNS.len())]).collect();
+			let row = row.repeat([10, 100, 1000, 10_000][next(4)]);
+			let one = format!("{before}{row}{after}");
+			let sql = format!("select {}", one.repeat(1 + 400_000 / one.len()));
+			let begun = std::time::Instant::now();
+			match tokens(&sql, |_, _| true) {
+				Err(e) if e.to_string().contains(ROW_TOO_LONG) => refused += 1,
+				_ => scanned += 1,
+			}
+			let took = begun.elapsed();
+			assert!(took.as_secs() < 3, "{took:?}: {}", &sql[..60]);
+		}
+		assert!(
+			scanned > 100 && refused > 50,
+			"{scanned} scanned, {refused} refused"
+		);
 	}
 
 	#[test]
