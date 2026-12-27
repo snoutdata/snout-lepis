@@ -98,13 +98,15 @@ fn signs_cut(sql: &str) -> Cow<'_, str> {
 	)
 }
 
-/// Every token of `sql` with its place in it, without the comments; an error where Postgres's scanner has one.
-pub fn tokens(sql: &str, seen: impl FnMut(Token, Range<usize>)) -> pg_query::Result<()> {
+/// Every token of `sql` with its place in it, without the comments, until `seen` says no; an error where the scanner has
+/// one before that.
+pub fn tokens(sql: &str, seen: impl FnMut(Token, Range<usize>) -> bool) -> pg_query::Result<()> {
 	crate::tokens::each(&signs_cut(sql), seen)
 }
 
 /// The most levels the tree of `sql` can have, never fewer than it has. Every token counts as a level, except that
-/// what stands side by side in one list (between commas, ANDs, ORs, WHENs and semicolons) counts once.
+/// what stands side by side in one list (between commas, ANDs, ORs, WHENs and semicolons) counts once. Of a text that is
+/// too deep it says more than `MOST` and may not read it to its end: all that is open holds at least one level.
 pub fn depth(sql: &str) -> pg_query::Result<usize> {
 	let mut open = vec![Open::default()];
 	// A keyword after a dot or AS is a name, and what comes after that one is not.
@@ -167,6 +169,7 @@ pub fn depth(sql: &str) -> pg_query::Result<usize> {
 			}
 			_ => here.run += 1,
 		}
+		open.len() <= MOST + 1
 	})?;
 	Ok(open.iter().map(Open::depth).sum())
 }
@@ -284,7 +287,7 @@ mod tests {
 		for (open, middle, close) in NESTED {
 			for n in [1, 3, 5_000, 20_000] {
 				let sql = format!("select {}{middle}{}", open.repeat(n), close.repeat(n));
-				assert!(depth(&sql).unwrap() >= n, "{open} x {n}");
+				assert!(depth(&sql).unwrap() >= n.min(MOST + 1), "{open} x {n}");
 				if n > MOST {
 					assert!(deep(&sql), "{open} x {n}");
 				}

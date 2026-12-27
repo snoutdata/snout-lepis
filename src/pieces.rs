@@ -92,7 +92,7 @@ fn cut(sql: &str) -> Vec<(Range<usize>, Token)> {
 		if token == Token::Ascii59 && open == 0 && !body {
 			out.extend(one.take());
 			before = token;
-			return;
+			return true;
 		}
 		let (at, first) = one.get_or_insert((place.clone(), token));
 		at.end = place.end;
@@ -108,6 +108,7 @@ fn cut(sql: &str) -> Vec<(Range<usize>, Token)> {
 			_ => {}
 		}
 		before = token;
+		true
 	});
 	if read.is_err() || unsure {
 		return Vec::new();

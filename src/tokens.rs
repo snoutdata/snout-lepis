@@ -2,10 +2,9 @@
 //! The parser library's scanner reads it, in slices that overlap; nothing here knows what a string or a comment is.
 //!
 //! What a slice says of its last token is not used: the next slice begins with it. Every other token is what it is in
-//! the whole text, because the scanner had seen what ends it. It looks further than one token in three places only:
-//! `$tag` is two tokens until its second `$` is there, so then the last two are not used; behind a string another part of
-//! it may follow after spaces, so a comment doesn't count as a token; and in a row of operator signs (`U&` before its
-//! quote is one too) no slice ends.
+//! the whole text, because the scanner had seen what ends it. It looks further than one token in two places only: `$tag`
+//! is two tokens until its second `$` is there, so then the last two are not used; and in a row of operator signs (`U&`
+//! before its quote is one too) no slice ends. A comment is a token like the others here, though no caller sees it.
 //!
 //! It is Postgres's scanner but for one thing: a string that goes on behind a comment is two strings here.
 
@@ -16,16 +15,16 @@ use pg_query::protobuf::Token;
 /// How long a slice is, unless a string or a comment in it goes on for longer.
 const SLICE: usize = 16 * 1024;
 
-/// Every token of `sql` with its place in it, without the comments. An error where the scanner has one, after the tokens
-/// before it.
-pub fn each(sql: &str, seen: impl FnMut(Token, Range<usize>)) -> pg_query::Result<()> {
+/// Every token of `sql` with its place in it, without the comments, until `seen` says no. An error where the scanner has
+/// one, after the tokens before it.
+pub fn each(sql: &str, seen: impl FnMut(Token, Range<usize>) -> bool) -> pg_query::Result<()> {
 	in_slices(sql, SLICE, seen)
 }
 
 fn in_slices(
 	sql: &str,
 	least: usize,
-	mut seen: impl FnMut(Token, Range<usize>),
+	mut seen: impl FnMut(Token, Range<usize>) -> bool,
 ) -> pg_query::Result<()> {
 	let (mut from, mut size) = (0, least);
 	// What ends the string or comment that was open at the end of the slice before.
@@ -47,27 +46,26 @@ fn in_slices(
 				continue;
 			}
 		};
-		let told = || {
-			(scanned.tokens.iter())
-				.map(|t| (Token::try_from(t.token).unwrap_or(Token::Nul), t))
-				.filter(|(token, _)| !matches!(token, Token::SqlComment | Token::CComment))
-		};
+		let tokens = &scanned.tokens;
 		let place = |n: i32| from + usize::try_from(n).unwrap_or(0);
-		let sure = if last {
-			usize::MAX
-		} else {
-			let n = told().count();
-			let tag = n > 1 && told().nth(n - 2).is_some_and(|(t, _)| t == Token::Ascii36);
-			n.saturating_sub(if tag { 2 } else { 1 })
+		let sure = match tokens.as_slice() {
+			all if last => all.len(),
+			[.., dollar, _] if dollar.token == Token::Ascii36 as i32 => tokens.len() - 2,
+			all => all.len().saturating_sub(1),
 		};
-		for (token, t) in told().take(sure) {
-			seen(token, place(t.start)..place(t.end));
+		for t in &tokens[..sure] {
+			let token = Token::try_from(t.token).unwrap_or(Token::Nul);
+			if !matches!(token, Token::SqlComment | Token::CComment)
+				&& !seen(token, place(t.start)..place(t.end))
+			{
+				return Ok(());
+			}
 		}
 		if last {
 			return Ok(());
 		}
 		open = None;
-		from = told().nth(sure).map_or(from, |(_, t)| place(t.start));
+		from = tokens.get(sure).map_or(from, |t| place(t.start));
 		size = if sure == 0 {
 			size + size / 2 + 1
 		} else {
@@ -139,7 +137,10 @@ mod tests {
 
 	fn sliced(sql: &str, least: usize) -> Seen {
 		let mut all = Vec::new();
-		match in_slices(sql, least, |t, at| all.push((t, at))) {
+		match in_slices(sql, least, |t, at| {
+			all.push((t, at));
+			true
+		}) {
 			Ok(()) => (all, None),
 			Err(pg_query::Error::Parse(m)) => (Vec::new(), Some(m)),
 			Err(e) => panic!("{e}"),
@@ -350,7 +351,11 @@ mod tests {
 			let plain = from.elapsed();
 			let from = std::time::Instant::now();
 			let mut n = 0;
-			each(&sql, |_, _| n += 1).unwrap();
+			each(&sql, |_, _| {
+				n += 1;
+				true
+			})
+			.unwrap();
 			println!(
 				"{what}, {} MB: plain {plain:?}, in slices {:?}",
 				sql.len() / 1_000_000,
@@ -358,6 +363,19 @@ mod tests {
 			);
 			assert_eq!(n, want.0.len());
 		}
+	}
+
+	#[test]
+	fn no_more_is_read_when_no_more_is_wanted() {
+		// What stands behind is never scanned: it would be an error.
+		let sql = format!("{} '", "a ".repeat(SLICE));
+		let mut n = 0;
+		let read = each(&sql, |_, _| {
+			n += 1;
+			n < 10
+		});
+		assert!(read.is_ok() && n == 10);
+		assert!(each(&sql, |_, _| true).is_err());
 	}
 
 	#[test]
