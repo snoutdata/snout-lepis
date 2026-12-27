@@ -242,6 +242,8 @@ pub struct Router {
 	/// Each node address's TLS client configuration, built once (cancel targets need it).
 	tls: std::cell::RefCell<HashMap<String, Option<Arc<rustls::ClientConfig>>>>,
 	search_path_dirty: bool,
+	/// The first of `queued` waits until nothing is under way (`Plan::Later`).
+	put_back: bool,
 	inflight: VecDeque<InFlight>,
 	/// Complete batches waiting for their turn.
 	queued: VecDeque<Vec<Message>>,
@@ -302,6 +304,10 @@ pub struct Router {
 	in_turn: bool,
 	/// The JWT claim the transaction (or session) is routed by.
 	claim: Option<Claim>,
+	/// What the plan just made notes of the claim and of roles, once its batch goes out (`note_planned`): a batch can
+	/// be planned more than once, and one behind an error never runs.
+	claim_due: Option<Claim>,
+	roles_due: Vec<RoleChange>,
 	/// The session sent something that may write: its reads stay on the primaries from now on,
 	/// so it reads what it wrote (replica.rs).
 	wrote: bool,
@@ -383,6 +389,7 @@ impl Router {
 			known: Default::default(),
 			tls: Default::default(),
 			search_path_dirty: true,
+			put_back: false,
 			inflight: VecDeque::new(),
 			queued: VecDeque::new(),
 			batch: Vec::new(),
@@ -414,6 +421,8 @@ impl Router {
 			parked_until: None,
 			in_turn: false,
 			claim: None,
+			claim_due: None,
+			roles_due: Vec::new(),
 			wrote: false,
 			rewrites_due: Vec::new(),
 			bind_rewrites: HashMap::new(),
@@ -520,6 +529,7 @@ impl Router {
 			let event = match event {
 				Event::ClientGone(e) => {
 					self.client_gone = true;
+					self.run_what_waits().await?;
 					return Err(e);
 				}
 				event => event,
@@ -611,6 +621,7 @@ impl Router {
 		}
 		match m.tag {
 			b'X' => {
+				self.run_what_waits().await?;
 				for c in self.conns.values_mut() {
 					let _ = c
 						.reader
@@ -1016,7 +1027,9 @@ impl Router {
 		while let Some(next) = self.queued.front() {
 			// Planning may need the home node idle (search_path), so plan only when idle or
 			// when the plan can be made without it.
-			if !self.inflight.is_empty() && self.search_path_dirty {
+			if self.inflight.is_empty() {
+				self.put_back = false;
+			} else if self.search_path_dirty || self.put_back {
 				return Ok(());
 			}
 			let goes_on = if self.takes_long(next) {
@@ -1086,6 +1099,10 @@ impl Router {
 		} else {
 			(batch, None)
 		};
+		if matches!(plan, Plan::Later) {
+			self.queued.push_front(batch);
+			return Ok(false);
+		}
 		let (plan, retry_on) = if self.flushing.is_some() {
 			(plan, None)
 		} else {
@@ -1094,6 +1111,7 @@ impl Router {
 		let target = match &plan {
 			Plan::Node { node, .. } => Some(*node),
 			Plan::Local
+			| Plan::Later
 			| Plan::Refuse(_)
 			| Plan::Gather { .. }
 			| Plan::Join { .. }
@@ -1107,6 +1125,7 @@ impl Router {
 			self.queued.push_front(asked.unwrap_or(batch));
 			return Ok(false);
 		}
+		self.note_planned();
 		let kept = retry_on.map(|primary| (primary, batch.clone()));
 		// As the client sent it: planned again, a statement that names a chunk table would go
 		// back to where that chunk was.
@@ -1153,6 +1172,52 @@ impl Router {
 			self.answered_here().await?;
 		}
 		Ok(true)
+	}
+
+	/// The client leaves. What it had sent before runs all the same, though it waits here behind another statement or
+	/// has only just reached its server: on Postgres a client's leaving is seen after the statements it sent. Nobody
+	/// hears the answers. The last one under way is the server's to end, as ever.
+	async fn run_what_waits(&mut self) -> Result<(), WireError> {
+		while (!self.queued.is_empty() || self.inflight.len() > 1)
+			&& self.copy_in.is_none()
+			&& self.copy_split.is_none()
+		{
+			let Some(n) = self.inflight.front().map(|f| f.node) else {
+				break;
+			};
+			let Router {
+				conns, shutdown, ..
+			} = self;
+			let c = conns.get_mut(&n).expect("in flight");
+			let m = tokio::select! {
+				m = c.reader.next() => m?,
+				() = shutdown.wait() => break,
+			};
+			self.on_node(n, m).await?;
+			self.out.clear();
+			if self.inflight.is_empty() {
+				self.dispatch().await?;
+			}
+		}
+		Ok(())
+	}
+
+	/// The batch just planned goes out: its claim, and the roles it changes.
+	fn note_planned(&mut self) {
+		self.roles_owed.append(&mut self.roles_due);
+		// In a failed transaction it sets nothing.
+		if let Some(c) = self.claim_due.take()
+			&& self.tx_status != b'E'
+		{
+			// Set on every node the transaction (or session) reaches later as well.
+			let replay = Self::claim_replay(&c);
+			if c.local {
+				self.tx_replay.push(replay);
+			} else {
+				self.sets.push(replay);
+			}
+			self.claim = Some(c);
+		}
 	}
 
 	fn busy_elsewhere(&self, target: Option<NodeId>) -> bool {
@@ -1824,6 +1889,7 @@ impl Router {
 			| Plan::Job(_)
 			| Plan::NeedIndexOwners(_)
 			| Plan::Local
+			| Plan::Later
 			| Plan::Refuse(_) => Vec::new(),
 		};
 		nodes.into_iter().find_map(|id| {
@@ -1837,7 +1903,8 @@ impl Router {
 		})
 	}
 
-	/// The batches still on their way back settled first when the plan depends on them.
+	/// Later, when the plan depends on the batches still on their way back. It is not waited for here: their answers,
+	/// however large, go on to the client meanwhile.
 	async fn plan_settled(&mut self, batch: &[Message]) -> Result<Plan, WireError> {
 		let mut p = self.plan_once(batch).await?;
 		if let Plan::NeedIndexOwners(names) = &p {
@@ -1862,8 +1929,8 @@ impl Router {
 		if self.inflight.is_empty() || !self.depends_on_tx(&p, batch) {
 			return Ok(p);
 		}
-		self.wait_idle().await?;
-		self.plan_once(batch).await
+		self.put_back = true;
+		Ok(Plan::Later)
 	}
 
 	fn depends_on_tx(&self, p: &Plan, batch: &[Message]) -> bool {
@@ -2088,16 +2155,8 @@ impl Router {
 			rewrites: _,
 		} = acc;
 		self.rewrites_due = due;
-		if let Some(c) = claim {
-			// Set on every node the transaction (or session) reaches later as well.
-			let replay = Self::claim_replay(&c);
-			if c.local {
-				self.tx_replay.push(replay);
-			} else {
-				self.sets.push(replay);
-			}
-			self.claim = Some(c);
-		}
+		self.claim_due = claim;
+		self.roles_due.clear();
 		if let Some((nodes, sql)) = copies.first() {
 			if copies.len() > 1 || statements > 1 || !sessions.is_empty() || !tx_verbs.is_empty() {
 				return Ok(Plan::Refuse(route::Refusal {
@@ -2145,7 +2204,7 @@ impl Router {
 			}
 			return Ok(Plan::Job(sql.clone()));
 		}
-		self.roles_owed.extend(roles);
+		self.roles_due = roles;
 		for sql in &off_home {
 			if let Some(r) = self.sequence_refusal(sql).await? {
 				return Ok(Plan::Refuse(r));
@@ -2408,6 +2467,7 @@ impl Router {
 			Plan::Job(sql) => self.job(sql, batch).await,
 			Plan::Copy { nodes, sql } => self.copy_start(nodes, sql, batch).await,
 			Plan::NeedIndexOwners(_) => unreachable!("plan() answers it"),
+			Plan::Later => unreachable!("it was put back"),
 			Plan::Local => {
 				self.note_begun(&batch);
 				let status = self.tx_status_now();
@@ -7857,6 +7917,8 @@ fn node_lost_message(e: &WireError) -> Message {
 pub(crate) const SENT_ALONE: &str = "A statement sent outside a transaction may already have been carried out, so check before you send it again.";
 
 enum Plan {
+	/// Not before what is under way was answered.
+	Later,
 	Node {
 		node: NodeId,
 		sessions: Vec<(SessionVerb, String)>,

@@ -448,6 +448,51 @@ async fn a_pipeline_that_ends_a_transaction_leaves_what_postgres_leaves() {
 	compared_later(&b, &at, cases).await;
 }
 
+/// A client that sends 20 MB of transactions in one go, each with a role, a savepoint and an end, and reads nothing
+/// before all of it is out: the router holds what has to wait and takes in the rest.
+#[tokio::test]
+async fn a_client_that_reads_nothing_until_all_is_sent_gets_all_of_it() {
+	let b = need_bed!();
+	let (_, at) = one_server(&b, "1").await;
+	let long = format!(
+		"insert into un.plain values (900, '{}')",
+		"x".repeat(40_000)
+	);
+	let once = |s: &str| {
+		let mut v = run("", s, &[]);
+		v.push(just(b'S'));
+		v
+	};
+	let mut all = Vec::new();
+	for n in 0..500 {
+		let end = if n % 2 == 0 { "commit" } else { "rollback" };
+		for s in [
+			"begin",
+			"set role un_weak",
+			"savepoint s",
+			"reset role",
+			&long,
+			"rollback to s",
+			"release s",
+			end,
+		] {
+			all.extend(once(s));
+		}
+	}
+	let mut said = Vec::new();
+	for to in [&b.reference, &at] {
+		let mut c = Raw::new(to, "lepis_app", "app-pw").await;
+		let got = tokio::time::timeout(Duration::from_secs(60), c.say(&all))
+			.await
+			.expect("all of it in a minute");
+		said.push((got, c.say(&[q(STATE)]).await));
+	}
+	let (ours, plain) = (said.pop().unwrap(), said.pop().unwrap());
+	assert!(ours == plain, "it hears something else than from Postgres");
+	let heard = |what: &str| ours.0.iter().filter(|s| *s == what).count();
+	assert_eq!((heard("COMMIT"), heard("INSERT 0 1")), (250, 500));
+}
+
 /// It is one text for its server, not one statement after the other: what fails late takes all of it back. And what
 /// a string may hold that Lepis would not carry to another connection runs in it as it always did.
 #[tokio::test]
@@ -784,6 +829,286 @@ async fn wait_and_go_on(at: &str, first: &str, long: impl Fn(usize) -> String) {
 			"{first}: {out:?}"
 		);
 	}
+}
+
+/// All of it sent without waiting, each statement by itself: as queries, each before a Sync, each before a Flush.
+fn without_waiting(stmts: &[&str]) -> [(&'static str, Vec<Message>); 3] {
+	let each = |end: u8| -> Vec<Message> {
+		let mut all: Vec<Message> = (stmts.iter())
+			.flat_map(|s| [run("", s, &[]), vec![just(end)]].concat())
+			.collect();
+		if end == b'H' {
+			all.push(just(b'S'));
+		}
+		all
+	};
+	[
+		("queries", stmts.iter().map(|s| q(s)).collect()),
+		("Sync", each(b'S')),
+		("Flush", each(b'H')),
+	]
+}
+
+/// Two megabytes: more than fits between a server and a client that doesn't read.
+const LARGE: &str = "select repeat('x', 1000) from generate_series(1, 2000)";
+
+/// A statement in a transaction waits until those before it were answered. What fails in front of it, and a cancel,
+/// are for it what they are on Postgres, and so are its answers' places.
+#[tokio::test]
+async fn what_waits_behind_another_statement_runs_as_on_postgres() {
+	let b = need_bed!();
+	let (_, at) = one_server(&b, "1").await;
+	let add = |n: usize| format!("insert into un.plain values ({n}, 'waits')");
+	let (one, two, three) = (add(101), add(102), add(103));
+	let mut wrong = Vec::new();
+	for stmts in [
+		vec!["begin", LARGE, &one, "select 1", &two, "commit", &three],
+		vec!["begin", &one, LARGE, "select 1/0", &two, "commit", &three],
+		vec![
+			"begin",
+			LARGE,
+			&one,
+			"savepoint a",
+			"select 1/0",
+			&two,
+			"rollback to a",
+			&three,
+			LARGE,
+			"commit",
+		],
+		vec![
+			"begin",
+			LARGE,
+			&one,
+			"rollback",
+			LARGE,
+			&two,
+			"select 1/0",
+			"begin",
+			&three,
+			"commit",
+		],
+		vec![LARGE, "begin", "selec 1", &one, "commit"],
+	] {
+		for (way, all) in without_waiting(&stmts) {
+			let mut said = Vec::new();
+			for to in [&b.reference, &at] {
+				let mut c = Raw::new(to, "lepis_app", "app-pw").await;
+				let answers = c.say(&all).await;
+				let left = c
+					.say(&[q(
+						"select id from un.plain where role = 'waits' order by id",
+					)])
+					.await;
+				c.say(&[q("delete from un.plain where role = 'waits'")])
+					.await;
+				said.push((answers, left));
+			}
+			let added = said[0].0.iter().filter(|a| *a == "INSERT 0 1").count();
+			assert!(
+				added > 0 || stmts[2] == "selec 1",
+				"{way}, {stmts:?} adds nothing"
+			);
+			if said[0] != said[1] {
+				let short = |s: &(Vec<String>, Vec<String>)| {
+					let answers: Vec<_> = s.0.iter().filter(|a| a.len() < 60).cloned().collect();
+					(answers, s.1.clone())
+				};
+				wrong.push(format!(
+					"{way}, {stmts:?}\n  {:?}\n  Postgres {:?}",
+					short(&said[1]),
+					short(&said[0])
+				));
+			}
+		}
+	}
+	assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+	// A cancel reaches the statement that runs, and those behind it find a failed transaction.
+	let mut said = Vec::new();
+	for to in [&b.reference, &at] {
+		let c = connect(to, "lepis_app", "app-pw").await;
+		let token = c.cancel_token();
+		let later = async {
+			tokio::time::sleep(Duration::from_millis(500)).await;
+			token.cancel_query(tokio_postgres::NoTls).await.unwrap();
+		};
+		let begun = Instant::now();
+		let (begin, sleeps, write, end, ()) = tokio::join!(
+			c.batch_execute("begin"),
+			c.batch_execute("select pg_sleep(10)"),
+			c.batch_execute(&one),
+			c.batch_execute("commit"),
+			later
+		);
+		assert!(
+			begun.elapsed() < Duration::from_secs(5),
+			"the cancel came too late"
+		);
+		let left = c
+			.query("select id from un.plain where role = 'waits'", &[])
+			.await
+			.unwrap()
+			.len();
+		let code = |r: Result<(), tokio_postgres::Error>| {
+			r.err().map(|e| e.code().unwrap().code().to_string())
+		};
+		said.push(([begin, sleeps, write, end].map(code), left));
+	}
+	assert_eq!(said[1], said[0], "after a cancel");
+	assert_eq!(said[0].0[1].as_deref(), Some("57014"));
+}
+
+/// A client that leaves behind its statements, with or without a goodbye, and hasn't read an answer: they run, whatever
+/// they waited for. The plain Postgres beside it does the same.
+#[tokio::test]
+async fn what_was_sent_before_a_goodbye_runs() {
+	let b = need_bed!();
+	let several = start_lepis(&b).await;
+	let [a, n2, _] = one_per_node(&b);
+	let slow = |t: i64, to: &str| {
+		format!(
+			"update oracle.orders set status = '{to}' \
+			where tenant_id = {t} and order_id = 1 and pg_sleep(0.5)::text is not null"
+		)
+	};
+	let status =
+		"select count(*) from oracle.orders where tenant_id = $1 and order_id = 1 and status = $2";
+	let mut wrong = Vec::new();
+	for goodbye in [true, false] {
+		// The second one's server is another.
+		let to = format!("left {goodbye}");
+		leaves(&several, &[&slow(a, &to), &slow(n2, &to)], goodbye).await;
+		let looks = connect(&several, "lepis_app", "app-pw").await;
+		for t in [a, n2] {
+			let row = looks.query_one(status, &[&t, &to]).await.unwrap();
+			if row.get::<_, i64>(0) != 1 {
+				wrong.push(format!("several servers, tenant {t}, goodbye {goodbye}"));
+			}
+		}
+	}
+	let (one, at) = one_server(&b, "1").await;
+	let there = connect(&one.home, "postgres", "x").await;
+	let plain = connect(&b.reference, "postgres", "x").await;
+	let mut n = 200;
+	for goodbye in [true, false] {
+		for before in [
+			&["begin", "select pg_sleep(0.5)"][..],
+			&["select pg_sleep(0.5); set search_path = un"],
+			&["select pg_sleep(0.5)"],
+		] {
+			n += 1;
+			let add = format!("insert into un.plain values ({n}, 'left')");
+			let mut all = before.to_vec();
+			all.push(&add);
+			if before[0] == "begin" {
+				all.push("commit");
+			}
+			tokio::join!(
+				leaves(&at, &all, goodbye),
+				leaves(&b.reference, &all, goodbye)
+			);
+			for (whose, looks) in [("Lepis", &there), ("Postgres", &plain)] {
+				let row = looks
+					.query_one("select count(*) from un.plain where id = $1", &[&n])
+					.await
+					.unwrap();
+				if row.get::<_, i64>(0) != 1 {
+					wrong.push(format!("{whose}, behind {before:?}, goodbye {goodbye}"));
+				}
+			}
+		}
+	}
+	assert!(wrong.is_empty(), "lost: {}", wrong.join("; "));
+}
+
+/// Sends them all at once and is gone before the first is answered.
+async fn leaves(at: &str, stmts: &[&str], goodbye: bool) {
+	let mut c = Raw::new(at, "lepis_app", "app-pw").await;
+	let mut all: Vec<Message> = stmts.iter().map(|s| q(s)).collect();
+	if goodbye {
+		all.push(just(b'X'));
+	}
+	let bytes: Vec<u8> = all.iter().flat_map(|m| m.encode()).collect();
+	let to = c.0.get_mut();
+	tokio::io::AsyncWriteExt::write_all(to, &bytes)
+		.await
+		.unwrap();
+	tokio::io::AsyncWriteExt::flush(to).await.unwrap();
+	tokio::time::sleep(Duration::from_millis(100)).await;
+	drop(c);
+	tokio::time::sleep(Duration::from_secs(2)).await;
+}
+
+/// The same with statements for several servers in between: every answer in its place.
+#[tokio::test]
+async fn answers_come_in_order_from_several_servers() {
+	let b = need_bed!();
+	let at = start_lepis(&b).await;
+	let [a, n2, n3] = one_per_node(&b);
+	let s = Say { a, b: n2, c: n3 };
+	let state = s.state();
+	let mut cases: Vec<Case> = Vec::new();
+	for (name, stmts) in [
+		(
+			"in turn",
+			vec![
+				s.set(a, "w1"),
+				LARGE.into(),
+				s.set(n2, "w2"),
+				LARGE.into(),
+				state.clone(),
+				s.set(n3, "w3"),
+				state.clone(),
+			],
+		),
+		(
+			"in a transaction",
+			vec![
+				"begin".into(),
+				s.set(a, "x1"),
+				LARGE.into(),
+				s.set(n2, "x2"),
+				state.clone(),
+				"commit".into(),
+				state.clone(),
+			],
+		),
+		(
+			"rolled back",
+			vec![
+				"begin".into(),
+				s.set(n3, "y1"),
+				LARGE.into(),
+				s.set(n2, "y2"),
+				"rollback".into(),
+				LARGE.into(),
+				state.clone(),
+			],
+		),
+		(
+			"failed in front",
+			vec![
+				"begin".into(),
+				s.set(a, "z1"),
+				LARGE.into(),
+				s.fails(n2),
+				s.set(n3, "z2"),
+				"commit".into(),
+				state.clone(),
+			],
+		),
+		(
+			"failed, no transaction",
+			vec![LARGE.into(), s.fails(n2), s.set(n3, "v1"), state.clone()],
+		),
+	] {
+		let stmts: Vec<&str> = stmts.iter().map(String::as_str).collect();
+		for (way, all) in without_waiting(&stmts) {
+			let name = format!("{name}, {way}").leak();
+			cases.push((name, vec![all, vec![q(&state)]]));
+		}
+	}
+	compared(&b, &at, &s, cases).await;
 }
 
 /// Random transactions, in every way a client can send one: what a session has afterwards is what Postgres says.

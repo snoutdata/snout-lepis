@@ -358,6 +358,17 @@ async fn a_jwt_claim_routes_the_transaction_to_its_tenants_node() {
 		.unwrap()
 		.get(0);
 	assert!(all > on_node);
+	// One behind an error in its transaction never ran: it routes nothing.
+	let claim = format!("select set_config('request.jwt.claims', '{claims}', false)");
+	let (begin, fails, behind, end) = tokio::join!(
+		c.batch_execute("begin"),
+		c.batch_execute("select 1/0"),
+		c.batch_execute(&claim),
+		c.batch_execute("rollback"),
+	);
+	assert!(begin.is_ok() && fails.is_err() && behind.is_err() && end.is_ok());
+	let after = c.query_one("select count(*) from oracle.orders", &[]);
+	assert_eq!(after.await.unwrap().get::<_, i64>(0), all);
 	clear_settings(&b).await;
 }
 
