@@ -324,6 +324,8 @@ impl Router {
 		// The copies are reference tables to the planner (a repartition's, sharded tables of its
 		// own keyspace); a gathered statement reads nothing else that is distributed.
 		let mut c = (*catalog).clone();
+		// What is understood under it is of no use to anybody else (known.rs).
+		c.reading = crate::catalog::Reading::default();
 		for (t, k) in kinds {
 			c.relations.insert(t.clone(), k.clone());
 		}

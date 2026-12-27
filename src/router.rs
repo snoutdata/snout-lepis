@@ -56,6 +56,7 @@ use crate::wire::{self, Body, ErrorFields, Message, WireError};
 
 mod block;
 mod join_exec;
+mod known;
 mod pipeline;
 mod session;
 
@@ -223,10 +224,8 @@ pub struct Router {
 	/// The same of a string that ends a transaction as well (`InFlight::string`).
 	in_one_string: Option<session::InOneString>,
 	search_path: Vec<String>,
-	/// Statement text → its analysis, for the catalog epoch and search_path it was made under
-	/// (`analysed_for`): a prepared statement's Bind or a repeated query never parses again.
-	analysed: std::cell::RefCell<HashMap<String, Arc<Analysed>>>,
-	analysed_for: std::cell::RefCell<(i64, Vec<String>)>,
+	/// What was understood of the statements it runs, and of all sessions' (known.rs).
+	known: std::cell::RefCell<known::Known>,
 	/// Each node address's TLS client configuration, built once (cancel targets need it).
 	tls: std::cell::RefCell<HashMap<String, Option<Arc<rustls::ClientConfig>>>>,
 	search_path_dirty: bool,
@@ -363,8 +362,7 @@ impl Router {
 			noted: None,
 			in_one_string: None,
 			search_path: vec!["public".into()],
-			analysed: Default::default(),
-			analysed_for: Default::default(),
+			known: Default::default(),
 			tls: Default::default(),
 			search_path_dirty: true,
 			inflight: VecDeque::new(),
@@ -614,6 +612,7 @@ impl Router {
 			}
 		}
 		self.dispatch().await?;
+		self.at_rest();
 		Ok(true)
 	}
 
@@ -688,6 +687,7 @@ impl Router {
 				} else if forward {
 					put_message(&mut self.out, &m);
 				}
+				self.at_rest();
 				return Ok(());
 			}
 			b'C' => front.completed += 1,
@@ -3002,25 +3002,20 @@ impl Router {
 	/// The analysis of `sql` under the session's catalog and search_path, from the cache when it
 	/// was made under the same ones.
 	fn analyze(&self, sql: &str) -> Arc<Analysed> {
-		/// Entries kept; past this the cache starts over (a client making every query unique).
-		const MAX: usize = 4096;
-		{
-			let mut f = self.analysed_for.borrow_mut();
-			if f.0 != self.catalog.epoch || f.1 != self.search_path {
-				*f = (self.catalog.epoch, self.search_path.clone());
-				self.analysed.borrow_mut().clear();
-			}
-		}
-		if let Some(a) = self.analysed.borrow().get(sql) {
-			return a.clone();
+		let q = known::Asked::new(self.catalog.reading, &self.search_path, sql);
+		if let Some(a) = self.known.borrow().get(q) {
+			return a;
 		}
 		let a = Arc::new(analyze::analyze(sql, &self.catalog, &self.search_path));
-		let mut cache = self.analysed.borrow_mut();
-		if cache.len() >= MAX {
-			cache.clear();
-		}
-		cache.insert(sql.to_string(), a.clone());
+		self.known.borrow_mut().put(q, &a);
 		a
+	}
+
+	/// Once nothing of the client's runs or waits, a long statement is remembered no more.
+	fn at_rest(&mut self) {
+		if self.inflight.is_empty() && self.queued.is_empty() {
+			self.known.get_mut().at_rest();
+		}
 	}
 
 	/// For SQL Lepis's parser rejected: asks the home node. Its error, if it has one, is the

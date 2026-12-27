@@ -110,9 +110,22 @@ impl fmt::Display for RelationName {
 	}
 }
 
+/// Tells one reading of the catalog from every other in this process. The epoch can't: a home restored to an earlier
+/// state counts through the same ones again, with other contents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Reading(u64);
+
+impl Default for Reading {
+	fn default() -> Self {
+		static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+		Reading(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+	}
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Catalog {
 	pub epoch: i64,
+	pub reading: Reading,
 	pub nodes: BTreeMap<NodeId, Node>,
 	pub keyspaces: HashMap<String, Keyspace>,
 	pub relations: HashMap<RelationName, RelationKind>,
