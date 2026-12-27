@@ -32,6 +32,31 @@ jdbc_home="$run-jdbc"
 jdbc_router="$run-jdbc-router"
 
 . "$here/limits.sh"
+# A red test holds nothing back: every program runs, and the end names the red ones.
+red=""
+goes_on() {
+	local names
+	{
+		# Shown as it comes; what is kept are the names cargo gives at the end of each program and of all.
+		names="$({ "$@" 2>&1 || echo "goes_on: it ended with $?"; } | awk '
+			{ print | "cat >&3"; fflush("cat >&3") }
+			/^failures:$/ { f = 1; next }
+			/^test result/ { f = 0 }
+			f && /^    [^ ]+$/ { print "  test " $1 }
+			/^ +`-p .* --test / { print "  program " $NF }
+			/^goes_on: / { print "  " $0 }')"
+	} 3>&1
+	[ -z "$names" ] || red="$red$names"$'\n'
+}
+# The script's end: 1 after a red test, or with what the checks behind the tests say.
+ends() {
+	if [ -n "$red" ]; then
+		echo "FAILED:" >&2
+		printf '%s' "$red" | tr -d '`' >&2
+		exit 1
+	fi
+	exit "${1:-0}"
+}
 cleanup() {
 	within_off
 	"$engine" rm -fv "$pg" "$ref" "$router" "$replica" "$jdbc_home" "$jdbc_router" "${cluster[@]}" >/dev/null 2>&1 || true
@@ -93,9 +118,9 @@ done
 if [ "${#single_tests[@]}" -gt 0 ]; then
 within 600 "the single-server tests"
 STACK_DEV_ARGS="--network $net -e LEPIS_IT_HOME=$pg:5432 -e LEPIS_ORACLE_REFERENCE=$ref:5432 -e LEPIS_IT_HOME_REPLICA=$replica:5432" \
-	bash "$stack/scripts/dev.sh" cargo test -p snout-lepis "${single_tests[@]}" -- --test-threads 4 --nocapture
+	goes_on bash "$stack/scripts/dev.sh" cargo test --no-fail-fast -p snout-lepis "${single_tests[@]}" -- --test-threads 4 --nocapture
 fi
-[ -z "${LEPIS_IT_ONLY:-}" ] || [ "${#single_tests[@]}" = 0 ] || exit 0
+[ -z "${LEPIS_IT_ONLY:-}" ] || [ "${#single_tests[@]}" = 0 ] || ends
 
 # Every tests/cluster*.rs runs here, one binary after another (each redistributes the data it
 # needs). LEPIS_IT_ONLY=cluster_scatter runs just that file; LEPIS_IT_SKIP_PSQL=1 stops after.
@@ -110,7 +135,7 @@ done
 # The tests' routers run on the tests' own threads, which get the stack the router's threads have (parse.rs).
 cluster_run() {
 	STACK_DEV_ARGS="--network $net -e RUST_MIN_STACK=8388608 -e LEPIS_IT_HOME=${cluster[0]}:5432 -e LEPIS_IT_DATA_NODES=${cluster[1]}:5432,${cluster[2]}:5432 -e LEPIS_ORACLE_REFERENCE=$ref:5432 -e LEPIS_IT_HOME_REPLICA=$replica:5432 -e LEPIS_GEN_N -e LEPIS_GEN_SEED -e LEPIS_GEN_ONLY -e LEPIS_IT_CHUNKS" \
-		bash "$stack/scripts/dev.sh" cargo test -p snout-lepis "$@" -- --test-threads 1 --nocapture
+		goes_on bash "$stack/scripts/dev.sh" cargo test --no-fail-fast -p snout-lepis "$@" -- --test-threads 1 --nocapture
 }
 # The longest file takes 140 s, and all of them about 850 s together.
 within $((300 + 60 * ${#cluster_tests[@]})) "the cluster tests"
@@ -123,7 +148,7 @@ if [ -z "${LEPIS_IT_CHUNKS:-}" ] && [[ " ${cluster_tests[*]} " == *" cluster_ops
 	LEPIS_IT_CHUNKS=128 cluster_run --test cluster_ops
 fi
 if [ -n "${LEPIS_IT_SKIP_PSQL:-}" ]; then
-	exit 0
+	ends
 fi
 
 # What the checks below connect as and read, here too when LEPIS_IT_ONLY skipped the tests that make it.
@@ -223,4 +248,4 @@ done
 	"curl -fsSL -o /tmp/postgresql.jar https://repo1.maven.org/maven2/org/postgresql/postgresql/${pgjdbc_version}/postgresql-${pgjdbc_version}.jar \
 	&& java -cp /tmp/postgresql.jar /check/PgjdbcCheck.java $jdbc_router 5432 lepis_app app-pw postgres" >&2 || fail=1
 
-exit "$fail"
+ends "$fail"
