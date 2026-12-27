@@ -1,10 +1,11 @@
 //! The tokens of a text, one after the other, without a list of them all: such a list takes thirty times the text.
 //! The parser library's scanner reads it, in slices that overlap; nothing here knows what a string or a comment is.
 //!
-//! What a slice says of its last two tokens is not used: the next slice begins with them. Every other token is what it
-//! is in the whole text, because the scanner had seen what ends it. It looks further than one token only in `$tag` and
-//! `U&`, which are two tokens until their quote is there; behind a string, where another part of it may follow after
-//! spaces, so a comment doesn't count as a token; and in a row of operator signs, inside which no slice ends.
+//! What a slice says of its last token is not used: the next slice begins with it. Every other token is what it is in
+//! the whole text, because the scanner had seen what ends it. It looks further than one token in three places only:
+//! `$tag` is two tokens until its second `$` is there, so then the last two are not used; behind a string another part of
+//! it may follow after spaces, so a comment doesn't count as a token; and in a row of operator signs (`U&` before its
+//! quote is one too) no slice ends.
 //!
 //! It is Postgres's scanner but for one thing: a string that goes on behind a comment is two strings here.
 
@@ -27,16 +28,22 @@ fn in_slices(
 	mut seen: impl FnMut(Token, Range<usize>),
 ) -> pg_query::Result<()> {
 	let (mut from, mut size) = (0, least);
+	// What ends the string or comment that was open at the end of the slice before.
+	let mut open: Option<&str> = None;
 	loop {
-		let to = end(sql, from + size);
+		let to = end(
+			sql,
+			open.map_or(from + size, |o| behind(sql, from + size, o)),
+		);
 		let last = to == sql.len();
 		let scanned = match pg_query::scan(&sql[from..to]) {
 			Ok(s) => s,
 			Err(pg_query::Error::Scan(m)) if last => return Err(pg_query::Error::Parse(m)),
 			Err(e) if last => return Err(e),
 			// What is open at the end of the slice may be closed behind it.
-			Err(_) => {
-				size += size / 2 + 1;
+			Err(e) => {
+				size = (to - from) + (to - from) / 2 + 1;
+				open = closes(&e.to_string());
 				continue;
 			}
 		};
@@ -49,7 +56,9 @@ fn in_slices(
 		let sure = if last {
 			usize::MAX
 		} else {
-			told().count().saturating_sub(2)
+			let n = told().count();
+			let tag = n > 1 && told().nth(n - 2).is_some_and(|(t, _)| t == Token::Ascii36);
+			n.saturating_sub(if tag { 2 } else { 1 })
 		};
 		for (token, t) in told().take(sure) {
 			seen(token, place(t.start)..place(t.end));
@@ -57,6 +66,7 @@ fn in_slices(
 		if last {
 			return Ok(());
 		}
+		open = None;
 		from = told().nth(sure).map_or(from, |(_, t)| place(t.start));
 		size = if sure == 0 {
 			size + size / 2 + 1
@@ -64,6 +74,34 @@ fn in_slices(
 			least
 		};
 	}
+}
+
+/// What closes the thing that the scanner found open. A wrong guess costs time and nothing else: where a slice ends
+/// changes no token.
+fn closes(error: &str) -> Option<&'static str> {
+	let open = error.split_once("unterminated ")?.1;
+	Some(if open.starts_with("/*") {
+		"*/"
+	} else if open.starts_with("dollar") {
+		"$"
+	} else if open.starts_with("quoted identifier") {
+		"\""
+	} else {
+		"'"
+	})
+}
+
+/// A place behind the next `close` from `at` on, with what follows it up to the next string.
+fn behind(sql: &str, at: usize, close: &str) -> usize {
+	const NEAR: usize = 64;
+	let at = (at..sql.len()).find(|&n| sql.is_char_boundary(n));
+	let Some((at, n)) = at.and_then(|at| Some((at, sql[at..].find(close)?))) else {
+		return sql.len();
+	};
+	let closed = at + n + close.len();
+	let next = (sql.as_bytes()[closed..].iter().take(NEAR))
+		.take_while(|b| !matches!(b, b'\'' | b'"' | b'$'));
+	closed + next.count()
 }
 
 /// The first place from `at` on where a slice may end: between two characters, and not after an operator sign.
@@ -290,6 +328,17 @@ mod tests {
 			(
 				"a string in parts",
 				format!("select {}, 1", parts.repeat(LONG / parts.len())),
+			),
+			(
+				"values of 1 MB",
+				format!(
+					"select {}1",
+					format!("'{}',", "x".repeat(1_000_000)).repeat(LONG / 1_000_000)
+				),
+			),
+			(
+				"one string with quotes",
+				format!("select '{}', 1", "{''a'':1} ".repeat(LONG / 10)),
 			),
 			(
 				"small values",
