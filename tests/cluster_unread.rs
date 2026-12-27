@@ -1194,7 +1194,8 @@ async fn what_waits_behind_another_statement_runs_as_on_postgres() {
 }
 
 /// A client that leaves behind its statements, with or without a goodbye, and hasn't read an answer: they run, whatever
-/// they waited for. The plain Postgres beside it does the same.
+/// they waited for. So they do on the plain Postgres beside it, but for a transaction in several messages: it may find
+/// its client gone before the commit, and drop it. That one is printed there, and judged on Lepis alone.
 #[tokio::test]
 async fn what_was_sent_before_a_goodbye_runs() {
 	let b = need_bed!();
@@ -1228,14 +1229,21 @@ async fn what_was_sent_before_a_goodbye_runs() {
 	for goodbye in [true, false] {
 		for before in [
 			&["begin", "select pg_sleep(0.5)"][..],
+			&["begin; select pg_sleep(0.5)"],
 			&["select pg_sleep(0.5); set search_path = un"],
 			&["select pg_sleep(0.5)"],
 		] {
 			n += 1;
 			let add = format!("insert into un.plain values ({n}, 'left')");
+			let whole = format!("{}; {add}; commit", before[0]);
+			let in_parts = before[0] == "begin";
 			let mut all = before.to_vec();
-			all.push(&add);
-			if before[0] == "begin" {
+			if before[0].starts_with("begin;") {
+				all = vec![whole.as_str()];
+			} else {
+				all.push(&add);
+			}
+			if in_parts {
 				all.push("commit");
 			}
 			tokio::join!(
@@ -1247,7 +1255,12 @@ async fn what_was_sent_before_a_goodbye_runs() {
 					.query_one("select count(*) from un.plain where id = $1", &[&n])
 					.await
 					.unwrap();
-				if row.get::<_, i64>(0) != 1 {
+				let stands = row.get::<_, i64>(0) == 1;
+				if in_parts && whose == "Postgres" {
+					println!(
+						"Postgres, a transaction in several messages, goodbye {goodbye}: stands {stands}"
+					);
+				} else if !stands {
 					wrong.push(format!("{whose}, behind {before:?}, goodbye {goodbye}"));
 				}
 			}
