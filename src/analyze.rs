@@ -62,6 +62,12 @@ pub(crate) fn read(
 		};
 		AnalyzeError::Syntax(said, Vec::new())
 	})?;
+	if (parsed.protobuf.stmts.iter()).any(|raw| two_bodies(raw.stmt.as_deref())) {
+		return Err(AnalyzeError::Syntax(
+			"conflicting or redundant options".into(),
+			Vec::new(),
+		));
+	}
 	let sharded = catalog
 		.relations
 		.values()
@@ -100,6 +106,16 @@ pub(crate) fn read(
 		});
 	}
 	Ok(out)
+}
+
+/// A DO with two strings for its body. Postgres runs none; but where a comment stands between them they are one string
+/// there and two here, and what follows them here may be a part of it: such a text isn't read.
+fn two_bodies(stmt: Option<&Node>) -> bool {
+	let Some(NodeEnum::DoStmt(d)) = stmt.and_then(|n| n.node.as_ref()) else {
+		return false;
+	};
+	let body = |a: &&Node| matches!(&a.node, Some(NodeEnum::DefElem(e)) if e.defname == "as");
+	d.args.iter().filter(body).count() > 1
 }
 
 /// One statement's own text: libpg_query gives BYTE offsets into the original, and a length of
@@ -3405,6 +3421,26 @@ mod tests {
 			"insert into orders (tenant_id, id) select 1, g from generate_series(1, 3) g",
 		] {
 			assert!(!one(sql).rows_everywhere, "{sql}");
+		}
+	}
+
+	#[test]
+	fn a_do_whose_string_goes_on_behind_a_comment_is_not_read() {
+		let hides =
+			"do E'begin perform 1; '\n--1\n'perform length(\\'; set role other; --\\'); end'";
+		let known = |sql: &str| match analyze(sql, &Catalog::default(), &["public".into()]) {
+			Ok(all) => (true, all.len()),
+			Err(AnalyzeError::Syntax(_, all)) => (false, all.len()),
+			Err(e) => panic!("{sql}: {e:?}"),
+		};
+		assert_eq!(known(hides), (false, 0));
+		assert_eq!(known(&format!("set role other; {hides}")), (false, 0));
+		for reads in [
+			"do $$ begin end $$; set role other",
+			"do language 'plpgsql' 'begin end'; set role other",
+			"do 'begin '\n'end' language plpgsql; set role other",
+		] {
+			assert_eq!(known(reads), (true, 2), "{reads}");
 		}
 	}
 }
