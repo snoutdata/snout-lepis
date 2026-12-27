@@ -1501,7 +1501,7 @@ impl Router {
 	/// first, in its transaction.
 	fn chunked_ddl_fanout(&self, sql: &str, chunked: &[crate::catalog::RelationName]) -> Fanout {
 		let nodes = ddl::nodes(ddl::Target::Everywhere, &self.catalog);
-		let drop = pg_query::parse(sql).ok().and_then(|p| {
+		let drop = crate::parse::parse(sql).ok().and_then(|p| {
 			let n = p.protobuf.stmts.first()?.stmt.as_deref()?.node.clone()?;
 			match n {
 				pg_query::NodeEnum::DropStmt(d)
@@ -3009,6 +3009,13 @@ impl Router {
 					hint: get(b'H'),
 				}
 			}
+			None if crate::parse::parse(sql).is_err_and(|e| crate::parse::too_deep(&e)) => route::Refusal {
+				code: crate::parse::TOO_DEEP_CODE,
+				message: "This statement chains too many operations for Lepis to read, so it can't tell which server its \
+				          tables are on."
+					.into(),
+				hint: "Split it into smaller statements.".into(),
+			},
 			None => route::Refusal {
 				code: route::NOT_ACROSS_NODES,
 				message: "Lepis cannot read this statement, so it cannot tell which node it belongs to".into(),

@@ -1,0 +1,445 @@
+//! The one way into the SQL parser. `parse` tells from a text how deep its tree can be, and gives one that is too
+//! deep back as one that can't be read. Nothing else in this crate calls the parser (a test looks).
+
+use std::borrow::Cow;
+
+use pg_query::protobuf::{ScanResult, Token};
+
+/// The stack of the threads that parse (`main.rs`).
+pub const STACK: usize = 8 << 20;
+
+/// A text this short is parsed as it is.
+const SHORT: usize = 8 * 1024;
+
+/// The most levels a longer one may have, counted as `depth` does. A tree of more than 100 nested messages can't be
+/// read anyway (prost's limit), so this refuses nothing that could be.
+const MOST: usize = 4096;
+
+/// What Postgres says of a statement that is too deep for it, and its code.
+pub const TOO_DEEP: &str = "stack depth limit exceeded";
+pub const TOO_DEEP_CODE: &str = "54001";
+
+/// `pg_query::parse`, except that a text that may be too deep is an error, as one that can't be read is: with one
+/// server the statement goes there as it is, and Postgres answers.
+pub fn parse(sql: &str) -> pg_query::Result<pg_query::ParseResult> {
+	if sql.len() > SHORT && depth(sql)? > MOST {
+		return Err(pg_query::Error::Parse(TOO_DEEP.to_string()));
+	}
+	pg_query::parse(sql)
+}
+
+/// Whether a text wasn't read because it is too deep, here or for prost, and not because it is wrong.
+pub fn too_deep(e: &pg_query::Error) -> bool {
+	match e {
+		pg_query::Error::Parse(m) => m == TOO_DEEP,
+		pg_query::Error::Decode(e) => e.to_string().contains("recursion limit"),
+		_ => false,
+	}
+}
+
+/// What is open at one place of the text: the statement itself, a parenthesis or bracket, or a CASE.
+#[derive(Default)]
+struct Open {
+	case: bool,
+	/// The joins and set operations so far: each holds all before it, whatever commas stand between.
+	chain: usize,
+	/// The tokens since the last one that ends an expression, and the deepest that was closed among them.
+	run: usize,
+	inner: usize,
+	/// The BETWEENs whose AND is still to come.
+	between: usize,
+	/// The deepest of the runs before, and of the statements before.
+	best: usize,
+	done: usize,
+}
+
+impl Open {
+	fn next_run(&mut self) {
+		self.best = self.best.max(self.run + self.inner);
+		(self.run, self.inner, self.between) = (0, 0, 0);
+	}
+
+	/// The next statement: nothing goes on from the one before.
+	fn next_statement(&mut self) {
+		*self = Open {
+			case: self.case,
+			done: self.depth(),
+			..Open::default()
+		};
+	}
+
+	fn depth(&self) -> usize {
+		self.done
+			.max(self.chain + self.best.max(self.run + self.inner))
+	}
+}
+
+/// `sql` with every row of signs cut to more than `MOST` of them, which is too deep all the same and quicker to scan.
+/// Spaces stand for the rest, so that every token keeps its place.
+fn signs_cut(sql: &str) -> Cow<'_, str> {
+	const ROW: usize = 2 * MOST;
+	let sign = |c: char| c == '+' || c == '-';
+	if !sql
+		.as_bytes()
+		.chunk_by(|a, b| sign(*a as char) == sign(*b as char))
+		.any(|r| r.len() > ROW && sign(r[0] as char))
+	{
+		return Cow::Borrowed(sql);
+	}
+	let mut row = 0;
+	Cow::Owned(
+		sql.chars()
+			.map(|c| {
+				row = if sign(c) { row + 1 } else { 0 };
+				if row <= ROW { c } else { ' ' }
+			})
+			.collect(),
+	)
+}
+
+/// The tokens of `sql`, at their places in it.
+pub fn scan(sql: &str) -> pg_query::Result<ScanResult> {
+	pg_query::scan(&signs_cut(sql)).map_err(|e| match e {
+		pg_query::Error::Scan(m) => pg_query::Error::Parse(m),
+		e => e,
+	})
+}
+
+/// The most levels the tree of `sql` can have, never fewer than it has. Every token counts as a level, except that
+/// what stands side by side in one list (between commas, ANDs, ORs, WHENs and semicolons) counts once.
+pub fn depth(sql: &str) -> pg_query::Result<usize> {
+	let scanned = scan(sql)?;
+	let mut open = vec![Open::default()];
+	// A keyword after a dot or AS is a name, and what comes after that one is not.
+	let mut name_next = false;
+	for t in &scanned.tokens {
+		let token = Token::try_from(t.token).unwrap_or(Token::Nul);
+		if matches!(token, Token::SqlComment | Token::CComment) {
+			continue;
+		}
+		let name = name_next;
+		name_next = !name && matches!(token, Token::Ascii46 | Token::As);
+		let top = open.len() - 1;
+		let here = &mut open[top];
+		match token {
+			Token::Ascii40 | Token::Ascii91 => {
+				here.run += 1;
+				open.push(Open::default());
+			}
+			// A CASE that was never ended in a parenthesis ends with it.
+			Token::Ascii41 | Token::Ascii93 => {
+				let mut inner = 0;
+				while open.len() > 1 {
+					let o = open.pop().expect("one is open");
+					inner += o.depth();
+					if !o.case {
+						break;
+					}
+				}
+				let here = open.last_mut().expect("the statement itself");
+				here.inner = here.inner.max(inner);
+			}
+			Token::Case if !name => {
+				here.run += 1;
+				open.push(Open {
+					case: true,
+					..Open::default()
+				});
+			}
+			Token::EndP if !name && here.case => {
+				let inner = here.depth();
+				open.pop();
+				let here = open.last_mut().expect("the statement itself");
+				here.inner = here.inner.max(inner);
+			}
+			Token::Ascii44 => here.next_run(),
+			Token::Ascii59 => here.next_statement(),
+			Token::And if !name && here.between > 0 => {
+				here.between -= 1;
+				here.run += 1;
+			}
+			Token::And | Token::Or | Token::When if !name => here.next_run(),
+			Token::Union | Token::Intersect | Token::Except | Token::Join => {
+				here.chain += 1;
+				here.run += 1;
+			}
+			// It holds its lists, whatever commas stand in them.
+			Token::Select => {
+				here.chain += 2;
+				here.run += 1;
+			}
+			Token::Between => {
+				here.between += 1;
+				here.run += 1;
+			}
+			_ => here.run += 1,
+		}
+	}
+	Ok(open.iter().map(Open::depth).sum())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// What opens, what stands inside, what closes.
+	const NESTED: [(&str, &str, &str); 9] = [
+		("f(1, ", "1", ")"),
+		("(select 1, ", "1", ")"),
+		("not (", "a", ")"),
+		("case when 1 = 1 then 1 else ", "1", " end"),
+		("case when 1 = 1 and 2 = 2 then ", "1", " end"),
+		("a and (b or ", "c", ")"),
+		("array[1, ", "1", "]"),
+		("a in (1, ", "1", ")"),
+		("(1, 2, ", "3", ")"),
+	];
+
+	fn deep(sql: &str) -> bool {
+		parse(sql).is_err_and(|e| too_deep(&e))
+	}
+
+	#[test]
+	fn nothing_else_calls_the_parser() {
+		fn look(dir: &std::path::Path, out: &mut Vec<String>) {
+			for f in std::fs::read_dir(dir).unwrap() {
+				let p = f.unwrap().path();
+				if p.is_dir() {
+					look(&p, out);
+				} else if p.extension().is_some_and(|e| e == "rs") && !p.ends_with("parse.rs") {
+					let text = std::fs::read_to_string(&p).unwrap();
+					let bare = [
+						"parse",
+						"normalize",
+						"fingerprint",
+						"parse_plpgsql",
+						"truncate",
+					];
+					for f in bare
+						.iter()
+						.filter(|f| text.contains(&format!("pg_query::{f}(")))
+					{
+						out.push(format!("{} calls pg_query::{f}", p.display()));
+					}
+				}
+			}
+		}
+		let mut out = Vec::new();
+		look(
+			&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+			&mut out,
+		);
+		assert_eq!(out, Vec::<String>::new());
+	}
+
+	#[test]
+	fn a_long_list_is_read_however_long_it_is() {
+		let j = |p: &str, s: &str| vec![p; 20_000].join(s);
+		for sql in [
+			format!("select 1 where 1 in ({})", j("2", ",")),
+			format!("select 1 where {}", j("a = 1", " or ")),
+			format!("select 1 where {}", j("a between 1 and 2", " and ")),
+			format!("insert into t values {}", j("(1, 'a + b', null)", ", ")),
+			format!("select case a {} end", j("when 1 then 'a'", " ")),
+			format!("select '{}'", j("1", "+")),
+			format!("select $x${}$x$", j("1", "+")),
+			format!("/* {} */ select 1", j("1", "+")),
+			j("select 1", "; "),
+			j("select 1 from a join b on true join c on true", "; "),
+			j("select 1 union all select 2", ";\n"),
+			format!(
+				"create rule r as on insert to a do also ({})",
+				j("select 1 from a join b on true", "; ")
+			),
+		] {
+			assert!(depth(&sql).unwrap() < 30, "{}", &sql[..60]);
+			assert!(parse(&sql).is_ok(), "{}", &sql[..60]);
+		}
+	}
+
+	#[test]
+	fn a_long_chain_is_too_deep_whatever_stands_in_it() {
+		for (before, link, after) in [
+			("select 1", "+1", ""),
+			("select 1", " between 1 and 1 is null", ""),
+			("select 1", " + a.or", ""),
+			("select 1", " + a.end", ""),
+			("select 1", " + a.case", ""),
+			("select 1", " + case when 1 = 1 and 2 = 2 then 1 end", ""),
+			("select 1", " + /* , */ 1", ""),
+			("select 1", " + U&'\\002C'", ""),
+			("select 1", " + $q$, and $q$", ""),
+			("select 1, 2", " union all select 1, 2", ""),
+			("select 1 as as", " union all select 1, 2 as as", ""),
+			("select 1 from a", " join a on 1 = 1 and 2 = 2", ""),
+			(
+				"select 1 from a, b",
+				" natural join c",
+				" for update of a, b",
+			),
+			("select ", "+-", "a"),
+			("select ", "not ", "a"),
+		] {
+			let sql = format!("{before}{}{after}", link.repeat(20_000));
+			assert!(depth(&sql).unwrap() > MOST, "{link}");
+			assert!(deep(&sql), "{link}");
+		}
+	}
+
+	#[test]
+	fn nested_texts_are_counted_through() {
+		for (open, middle, close) in NESTED {
+			for n in [1, 3, 5_000, 20_000] {
+				let sql = format!("select {}{middle}{}", open.repeat(n), close.repeat(n));
+				assert!(depth(&sql).unwrap() >= n, "{open} x {n}");
+				if n > MOST {
+					assert!(deep(&sql), "{open} x {n}");
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn a_row_of_signs_is_cut_and_nothing_else() {
+		let row = "+-".repeat(100_000);
+		let begun = std::time::Instant::now();
+		assert!(deep(&format!("select {row}a")));
+		assert!(begun.elapsed().as_secs() < 20, "{:?}", begun.elapsed());
+		for sql in [
+			format!("select '{row}', 1"),
+			format!("select 1 --{row}\n, 2"),
+			format!("/*{row}*/ select 1"),
+		] {
+			assert!(depth(&sql).unwrap() < 20 && parse(&sql).is_ok());
+		}
+		assert!(matches!(signs_cut("select 1+-1"), Cow::Borrowed(_)));
+		assert_eq!(signs_cut(&format!("é{row}a")).len(), row.len() + 3);
+	}
+
+	#[test]
+	fn a_text_that_cannot_be_told_apart_is_an_error() {
+		assert!(parse(&format!("select '{}", "a,".repeat(9000))).is_err());
+		assert!(!deep("select from from"));
+		assert!(deep(&format!("select 1{}", "+1".repeat(150))));
+		assert!(!deep("select 1+1+1"));
+	}
+
+	/// Random texts, each repeated until it is long, half of them nested: what the check lets through, the parser
+	/// takes.
+	#[test]
+	fn whatever_is_let_through_fits_in_the_stack() {
+		const WORDS: [&str; 55] = [
+			"1",
+			"a",
+			"+",
+			"-",
+			"||",
+			"::int",
+			".",
+			",",
+			"and",
+			"or",
+			"not",
+			"is null",
+			"isnull",
+			"between 1 and 1",
+			"in (1, 2)",
+			"case",
+			"when",
+			"then",
+			"else",
+			"end",
+			"as",
+			"as as",
+			"a.or",
+			"a.end",
+			"a.case",
+			"(a).and",
+			"union all select 1, 2",
+			"except select 1",
+			"join a on 1 and 1",
+			"cross join a",
+			"f(1, 2)",
+			"a[1, 2]",
+			"collate a",
+			"at time zone 'x'",
+			"like 'x'",
+			"escape 'y'",
+			"= any (1)",
+			"is distinct from 1",
+			"(1)",
+			"case a when 1 then 1 end",
+			"/* , */",
+			"'x'",
+			"$q$,$q$",
+			"+ 1",
+			"|| 'a'",
+			"over (order by 1, 2)",
+			";",
+			"select 1",
+			"intersect select 1",
+			"not between 1 and not a",
+			"operator(pg_catalog.+) 1",
+			"filter (where a, b)",
+			"is not distinct from 1",
+			"1 and",
+			"1 case",
+		];
+		const AROUND: [(&str, &str); 7] = [
+			("select 1 ", ""),
+			("select ", " 1"),
+			("select 1 from a ", ""),
+			("select 1 where true ", ""),
+			("select case when true then 1 ", " end"),
+			("select f(1 ", ")"),
+			("update t set a = 1 ", ""),
+		];
+		std::thread::Builder::new()
+			// An unoptimised build needs more.
+			.stack_size(if cfg!(debug_assertions) {
+				4 * STACK
+			} else {
+				STACK
+			})
+			.spawn(|| {
+				let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+				let mut next = |n: usize| {
+					seed ^= seed << 13;
+					seed ^= seed >> 7;
+					seed ^= seed << 17;
+					(seed >> 11) as usize % n
+				};
+				let (mut long, mut refused) = (0, 0);
+				for _ in 0..20_000 {
+					let (before, after) = AROUND[next(AROUND.len())];
+					let link: Vec<&str> =
+						(0..next(4) + 1).map(|_| WORDS[next(WORDS.len())]).collect();
+					let link = link.join(" ") + " ";
+					// Half of them close something for each time they open it, with random words inside.
+					let (open, middle, close) = match next(2) {
+						0 => ("", "", ""),
+						_ => NESTED[next(NESTED.len())],
+					};
+					let text = |n: usize| {
+						let (inside, closed) = (format!("{open}{link}").repeat(n), close.repeat(n));
+						format!("{before}{inside}{middle}{closed}{after}")
+					};
+					// Only what is SQL to begin with.
+					if [2, 3].iter().any(|n| pg_query::parse(&text(*n)).is_err()) {
+						continue;
+					}
+					long += 1;
+					refused += usize::from(deep(&text(
+						60_000 / (open.len() + link.len() + close.len()),
+					)));
+				}
+				assert!(
+					long > 100 && refused > 50,
+					"{long} long texts, {refused} refused"
+				);
+			})
+			.unwrap()
+			.join()
+			.unwrap();
+	}
+}

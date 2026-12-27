@@ -53,7 +53,7 @@ fn spec_name(s: &RoleSpec) -> Result<Option<String>, ()> {
 /// The role change a statement makes, or None when it is not a role statement. Object
 /// privileges (`GRANT SELECT ON …`) are DDL, not this (ddl.rs).
 pub fn change_of(sql: &str) -> Option<RoleChange> {
-	let parsed = pg_query::parse(sql).ok()?;
+	let parsed = crate::parse::parse(sql).ok()?;
 	let raw = parsed.protobuf.stmts.first()?;
 	let node = raw.stmt.as_deref()?.node.as_ref()?;
 	let mut names = Vec::new();
@@ -690,7 +690,7 @@ mod tests {
 		// A role name is an identifier, never SQL.
 		assert!(realtime_grants("x\"; drop table t; --").contains("\"x\"\"; drop table t; --\""));
 		// Every statement parses.
-		assert_eq!(pg_query::parse(&sql).unwrap().protobuf.stmts.len(), 3);
+		assert_eq!(crate::parse::parse(&sql).unwrap().protobuf.stmts.len(), 3);
 	}
 
 	#[test]

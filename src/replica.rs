@@ -357,7 +357,7 @@ const READ_ONLY_FUNCTIONS: &[&str] = &[
 /// in pg_catalog). The whole parse tree is walked, generically, so a construct added to the
 /// parser later is seen too.
 pub fn read_only(sql: &str) -> bool {
-	let Ok(parsed) = pg_query::parse(sql) else {
+	let Ok(parsed) = crate::parse::parse(sql) else {
 		return false;
 	};
 	if parsed.protobuf.stmts.is_empty() {
@@ -464,7 +464,7 @@ pub fn wants_replica(startup: &[(String, String)], sets: &[String]) -> bool {
 	let initial = startup_read_from(startup).as_deref() == Some("replica");
 	let mut want = initial;
 	for sql in sets {
-		let Ok(parsed) = pg_query::parse(sql) else {
+		let Ok(parsed) = crate::parse::parse(sql) else {
 			continue;
 		};
 		for s in &parsed.protobuf.stmts {

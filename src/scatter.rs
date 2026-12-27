@@ -118,7 +118,7 @@ const PIN: &str = "Pin the query to one distribution key value, so one node answ
 
 /// Whether `sql` (one statement) is an EXPLAIN Lepis answers itself: text format, of a SELECT.
 pub fn is_explain(sql: &str) -> bool {
-	let Ok(parsed) = pg_query::parse(sql) else {
+	let Ok(parsed) = crate::parse::parse(sql) else {
 		return false;
 	};
 	let Some(NodeEnum::ExplainStmt(e)) = parsed
@@ -149,7 +149,7 @@ fn explain_format_is_text(e: &ExplainStmt) -> bool {
 /// Every function name the statement calls (lower case, unqualified), for asking the home node
 /// which of them are aggregates.
 pub fn functions(sql: &str) -> Vec<String> {
-	let Ok(parsed) = pg_query::parse(sql) else {
+	let Ok(parsed) = crate::parse::parse(sql) else {
 		return Vec::new();
 	};
 	let mut out = BTreeSet::new();
@@ -173,7 +173,7 @@ pub fn functions(sql: &str) -> Vec<String> {
 /// statement Lepis cannot read is taken to.
 pub fn calls_the_clock(sql: &str) -> bool {
 	use pg_query::protobuf::SqlValueFunctionOp as Op;
-	let Ok(parsed) = pg_query::parse(sql) else {
+	let Ok(parsed) = crate::parse::parse(sql) else {
 		return true;
 	};
 	let mut found = false;
@@ -202,8 +202,8 @@ pub fn calls_the_clock(sql: &str) -> bool {
 /// owns. RETURNING is kept; with ON CONFLICT it is refused, since a row the conflict skips would
 /// leave no way to put the returned rows back in order.
 pub fn split_insert(sql: &str, rows: &[Vec<usize>]) -> Result<Vec<String>, Refusal> {
-	let parsed =
-		pg_query::parse(sql).map_err(|e| no(format!("Lepis cannot read this INSERT: {e}"), PIN))?;
+	let parsed = crate::parse::parse(sql)
+		.map_err(|e| no(format!("Lepis cannot read this INSERT: {e}"), PIN))?;
 	let version = parsed.protobuf.version;
 	let Some(NodeEnum::InsertStmt(ins)) = parsed
 		.protobuf
@@ -248,7 +248,7 @@ pub fn split_insert(sql: &str, rows: &[Vec<usize>]) -> Result<Vec<String>, Refus
 
 /// The plan for one statement Lepis scatters, or the refusal that says why it cannot be.
 pub fn plan(sql: &str, ctx: &Context) -> Result<Planned, Refusal> {
-	let parsed = pg_query::parse(sql).map_err(|e| {
+	let parsed = crate::parse::parse(sql).map_err(|e| {
 		no(
 			format!("Lepis cannot read this statement: {e}"),
 			"Rewrite the statement without it, or pin it to one distribution key value.",
@@ -489,7 +489,7 @@ fn owned_rows(
 		.get(keyspace)
 		.ok_or_else(|| cannot(format!("its keyspace {keyspace} is not in the catalog")))?;
 	let check = crate::catalog::owns_check(key.clone(), ks, on, server).map_err(|e| cannot(e.0))?;
-	let parsed = pg_query::parse(&format!("select 1 where {check}"))
+	let parsed = crate::parse::parse(&format!("select 1 where {check}"))
 		.map_err(|e| cannot(format!("its ownership expression does not parse: {e}")))?;
 	let filter = parsed
 		.protobuf
@@ -666,7 +666,7 @@ fn resolve_name(c: &Catalog, search_path: &[String], schema: &str, table: &str) 
 
 /// The SELECT an EXPLAIN explains, as SQL: what the router describes to plan it.
 pub fn explained(sql: &str) -> Option<String> {
-	let parsed = pg_query::parse(sql).ok()?;
+	let parsed = crate::parse::parse(sql).ok()?;
 	let version = parsed.protobuf.version;
 	match parsed
 		.protobuf

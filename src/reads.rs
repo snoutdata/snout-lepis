@@ -104,7 +104,7 @@ fn limited(sql: &str, max_rows: usize) -> Result<String, String> {
 	let text = sql
 		.trim()
 		.trim_end_matches(|c: char| c == ';' || c.is_whitespace());
-	let parsed = pg_query::parse(text).map_err(|e| e.to_string())?;
+	let parsed = crate::parse::parse(text).map_err(|e| e.to_string())?;
 	let [one] = parsed.protobuf.stmts.as_slice() else {
 		return Err("a read is one SELECT".into());
 	};

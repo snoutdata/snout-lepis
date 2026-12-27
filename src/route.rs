@@ -896,7 +896,7 @@ pub mod copy {
 
 	/// Reads a `COPY table [(columns)] FROM STDIN [WITH (…)]`.
 	pub fn read(sql: &str) -> Result<CopyIn, Refusal> {
-		let parsed = pg_query::parse(sql).map_err(|e| {
+		let parsed = crate::parse::parse(sql).map_err(|e| {
 			no(
 				format!("Lepis cannot read this COPY: {e}"),
 				"Check the statement.",

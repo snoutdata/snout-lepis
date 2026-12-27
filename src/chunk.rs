@@ -971,7 +971,7 @@ fn rewrite_to(
 	map: &HashMap<RelationName, To>,
 	resolve: &dyn Fn(&str, &str) -> RelationName,
 ) -> Result<String, String> {
-	let mut parsed = pg_query::parse(sql).map_err(|e| e.to_string())?;
+	let mut parsed = crate::parse::parse(sql).map_err(|e| e.to_string())?;
 	let mut expected = 0usize;
 	let mut ctes: HashSet<String> = HashSet::new();
 	for (n, _, _, _) in parsed.protobuf.nodes() {
@@ -1172,7 +1172,7 @@ impl Renamer<'_> {
 /// The COPY … FROM as it runs on a node for one chunk: into that chunk table, its columns and
 /// options kept.
 pub fn copy_into_sql(sql: &str, into: &RelationName) -> Option<String> {
-	let mut parsed = pg_query::parse(sql).ok()?;
+	let mut parsed = crate::parse::parse(sql).ok()?;
 	let stmt = parsed.protobuf.stmts.first_mut()?.stmt.as_deref_mut()?;
 	let Some(NodeEnum::CopyStmt(copy)) = stmt.node.as_mut() else {
 		return None;
@@ -1194,7 +1194,7 @@ pub fn only_refusal(
 	chunked: &dyn Fn(&RelationName) -> bool,
 	resolve: &dyn Fn(&str, &str) -> RelationName,
 ) -> Option<String> {
-	let parsed = pg_query::parse(sql).ok()?;
+	let parsed = crate::parse::parse(sql).ok()?;
 	for (n, _, _, _) in parsed.protobuf.nodes() {
 		if let pg_query::NodeRef::RangeVar(rv) = n {
 			let r = resolve(&rv.schemaname, &rv.relname);
@@ -1217,7 +1217,7 @@ pub fn copy_to_sql(
 	resolve: &dyn Fn(&str, &str) -> RelationName,
 ) -> Option<String> {
 	use pg_query::protobuf::{AStar, ColumnRef, ResTarget};
-	let mut parsed = pg_query::parse(sql).ok()?;
+	let mut parsed = crate::parse::parse(sql).ok()?;
 	let stmt = parsed.protobuf.stmts.first_mut()?.stmt.as_deref_mut()?;
 	let Some(NodeEnum::CopyStmt(copy)) = stmt.node.as_mut() else {
 		return None;

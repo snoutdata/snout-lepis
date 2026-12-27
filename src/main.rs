@@ -90,8 +90,17 @@ async fn stopped() {
 	}
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+	let mut runtime = tokio::runtime::Builder::new_multi_thread();
+	runtime.enable_all();
+	// Room for a deep statement (`parse.rs`): address space, not memory. RUST_MIN_STACK, set by hand, goes first.
+	if std::env::var_os("RUST_MIN_STACK").is_none() {
+		runtime.thread_stack_size(lepis::parse::STACK);
+	}
+	runtime.build().expect("the runtime").block_on(start());
+}
+
+async fn start() {
 	tracing_subscriber::fmt()
 		.with_env_filter(
 			tracing_subscriber::EnvFilter::try_from_env("LEPIS_LOG")

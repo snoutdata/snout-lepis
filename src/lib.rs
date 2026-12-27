@@ -25,6 +25,7 @@ pub mod live;
 pub mod merge;
 pub mod notices;
 pub mod ops;
+pub mod parse;
 pub mod passthrough;
 pub mod reads;
 pub mod replica;

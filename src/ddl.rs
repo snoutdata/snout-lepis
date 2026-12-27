@@ -104,7 +104,7 @@ pub fn plan(
 	catalog: &Catalog,
 	index_owners: &HashMap<RelationName, RelationName>,
 ) -> DdlPlan {
-	let Ok(parsed) = pg_query::parse(sql) else {
+	let Ok(parsed) = crate::parse::parse(sql) else {
 		return DdlPlan::NotDdl;
 	};
 	let Some(node) = parsed
@@ -147,7 +147,7 @@ pub fn plan_uncollapsed(
 	catalog: &Catalog,
 	index_owners: &HashMap<RelationName, RelationName>,
 ) -> DdlPlan {
-	let Ok(parsed) = pg_query::parse(sql) else {
+	let Ok(parsed) = crate::parse::parse(sql) else {
 		return DdlPlan::NotDdl;
 	};
 	let Some(node) = parsed

@@ -41,7 +41,7 @@ pub fn analyze(
 	catalog: &Catalog,
 	search_path: &[String],
 ) -> std::result::Result<Vec<Statement>, AnalyzeError> {
-	let parsed = pg_query::parse(sql).map_err(|e| {
+	let parsed = crate::parse::parse(sql).map_err(|e| {
 		AnalyzeError::Syntax(match e {
 			pg_query::Error::Parse(m) => m,
 			e => e.to_string(),
@@ -1945,7 +1945,7 @@ pub fn jwt_claims(sql: &str, params: &[crate::route::ParamValue]) -> Option<(Str
 	if !sql.contains(NAME) {
 		return None;
 	}
-	let parsed = pg_query::parse(sql).ok()?;
+	let parsed = crate::parse::parse(sql).ok()?;
 	let node = parsed
 		.protobuf
 		.stmts
@@ -2019,7 +2019,7 @@ pub enum Outlives {
 
 /// Whether what this statement set outlives a RESET ALL: the session's user and role.
 pub fn outlives_reset_all(sql: &str) -> Option<Outlives> {
-	let parsed = pg_query::parse(sql).ok()?;
+	let parsed = crate::parse::parse(sql).ok()?;
 	(parsed.protobuf.stmts.iter())
 		.filter_map(|raw| raw.stmt.as_deref().and_then(|n| n.node.as_ref()))
 		.find_map(|n| match n {
@@ -2077,7 +2077,7 @@ pub fn savepoint(sql: &str) -> Option<Savepoint> {
 
 /// The first of what `of` says of the transaction statements in a text.
 fn control<T>(sql: &str, of: impl Fn(&TransactionStmt) -> Option<T>) -> Option<T> {
-	let parsed = pg_query::parse(sql).ok()?;
+	let parsed = crate::parse::parse(sql).ok()?;
 	parsed.protobuf.stmts.iter().find_map(|s| {
 		match s.stmt.as_deref().and_then(|n| n.node.as_ref())? {
 			NodeEnum::TransactionStmt(t) => of(t),
@@ -2091,7 +2091,7 @@ fn control<T>(sql: &str, of: impl Fn(&TransactionStmt) -> Option<T>) -> Option<T
 /// a name for it, or None. Session SETs and prepared statements are not here: Lepis replays
 /// those itself.
 pub fn session_bound(sql: &str) -> Option<&'static str> {
-	let parsed = pg_query::parse(sql).ok()?;
+	let parsed = crate::parse::parse(sql).ok()?;
 	parsed
 		.protobuf
 		.stmts

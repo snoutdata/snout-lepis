@@ -260,7 +260,7 @@ pub fn stays_linear(
 	resolve: &dyn Fn(&str, &str) -> RelationName,
 ) -> bool {
 	use pg_query::NodeEnum;
-	let Ok(parsed) = pg_query::parse(sql) else {
+	let Ok(parsed) = crate::parse::parse(sql) else {
 		return false;
 	};
 	let mut total = 0usize;
@@ -333,7 +333,7 @@ pub fn repartition_keys(
 	if a == b || !stays_linear(sql, &[a.clone(), b.clone()], resolve) {
 		return None;
 	}
-	let parsed = pg_query::parse(sql).ok()?;
+	let parsed = crate::parse::parse(sql).ok()?;
 	let (mut uses_a, mut uses_b) = (0, 0);
 	for (n, _, _, _) in parsed.protobuf.nodes() {
 		if let pg_query::NodeRef::RangeVar(rv) = n {

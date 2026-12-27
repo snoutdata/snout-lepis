@@ -290,7 +290,7 @@ fn commits(mut sent: &[u8]) -> bool {
 fn commits_text(sql: &str) -> bool {
 	use pg_query::NodeEnum;
 	use pg_query::protobuf::TransactionStmtKind::TransStmtCommit;
-	pg_query::parse(sql).is_ok_and(|p| {
+	crate::parse::parse(sql).is_ok_and(|p| {
 		(p.protobuf.stmts.iter())
 			.filter_map(|s| s.stmt.as_ref()?.node.as_ref())
 			.any(|n| matches!(n, NodeEnum::TransactionStmt(t) if t.kind == TransStmtCommit as i32))
