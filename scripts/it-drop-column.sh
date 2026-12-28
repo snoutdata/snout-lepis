@@ -12,7 +12,16 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 image=${1:?an image of the router} before=${2:-}
 engine="${STACK_ENGINE:-docker}" pg=docker.io/library/postgres:${PG:-19}
 run=lepis-dc-$$ net=lepis-dc-$$-net work=$(mktemp -d "${TMPDIR:-/tmp}/lepis-dc.XXXXXX") token=$(openssl rand -hex 20) bad=0
-trap '"$engine" rm -fv $run-h $run-l $run-r >/dev/null 2>&1; "$engine" network rm $net >/dev/null 2>&1' EXIT
+ended=no
+# Stopped on its way, by a time limit or a failed step, is no answer and never exit 0.
+finish() {
+	local e=$?
+	"$engine" rm -fv $run-h $run-l $run-r >/dev/null 2>&1; "$engine" network rm $net >/dev/null 2>&1
+	[ $ended = yes ] || { echo "NO ANSWER: stopped before its end, after $SECONDS s"; [ $e != 0 ] || e=3; }
+	exit $e
+}
+trap finish EXIT
+trap 'exit 3' ALRM TERM INT
 "$engine" network create $net >/dev/null
 for n in h l; do
 	"$engine" run -d --memory 4g --name $run-$n --network $net -e POSTGRES_PASSWORD=x -e POSTGRES_DB=app $pg -c wal_level=logical \
@@ -130,5 +139,6 @@ is "a change that asks IF EXISTS goes through, as before" "" "$(app -c "alter ta
 must "{\"op\":\"rebalance\",\"keyspace\":\"k_near\",\"nodes\":[1,$L]}"
 is "with rows there the change goes through" "" "$(app -c "alter table public.near drop column note" || true)"
 "$engine" logs $run-r > "$work/router.log" 2>&1
+ended=yes
 [ $bad = 0 ] && echo "it-drop-column on ${PG:-19}: like a plain table" || echo "it-drop-column on ${PG:-19}: RED (the router's log: $work/router.log)"
 exit $bad
