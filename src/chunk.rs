@@ -581,7 +581,7 @@ pub fn after_change_sql(tables: &[RelationName], server: &str) -> String {
 		.collect();
 	format!(
 		"do $lepis_after$ declare x record; begin \
-		select s.name, a.attname, pg_catalog.string_agg('alter table ' || c.oid::pg_catalog.regclass::text || ' drop column ' || pg_catalog.quote_ident(a.attname), '; ' order by c.relname) as run \
+		select s.name, a.attname, pg_catalog.string_agg(pg_catalog.format('alter table %s.%I drop column %I', c.relnamespace::pg_catalog.regnamespace::text, c.relname, a.attname), '; ' order by c.relname) as run \
 			into x from (values {rows}) s(tab, name) \
 			join pg_catalog.pg_attribute p on p.attrelid = pg_catalog.to_regclass(s.tab) and not p.attisdropped \
 			join pg_catalog.unnest(pg_catalog.string_to_array(pg_catalog.current_setting('lepis.columns_before', true), ',')) n(was) \

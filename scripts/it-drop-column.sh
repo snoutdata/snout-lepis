@@ -58,7 +58,8 @@ is() { # <what> <a plain table's> <the split table's>
 }
 change() { app "$@" | grep -v '^NOTICE:  merging definition' || true; }
 says() { # <what> <the words that have to be in the answer> <the answer>
-	if [[ $3 == *"$2"* ]]; then echo "   ok   $1: ${3:0:200}"; else bad=1; echo "   RED  $1: ${3:-it went through}   (wanted: $2)"; fi
+	local heard; heard=$(grep -v '^NOTICE:' <<<"$3" || true)
+	if [[ $heard == *"$2"* ]]; then echo "   ok   $1: ${heard:0:160}"; else bad=1; echo "   RED  $1: ${heard:-it went through}   (wanted: $2)"; fi
 }
 saves() { local ok=0 i; for i in $(seq "$2" $(($2 + 9))); do app -c "insert into public.$1 (id, $3) values ($i, $4)" >/dev/null && ok=$((ok + 1)); done; echo $ok; }
 split() { # <table>, half of it on the second server
@@ -107,6 +108,8 @@ if [ -n "$before" ]; then
 	says "another column under that name" "already exists" "$(app -c "alter table public.lost rename column note to gone" || true)"
 	is "columns of the table on both servers after the three" "$(on h -c "select 2 * (count(*) - 1) from pg_attribute where attrelid = 'public.plain_lost'::regclass and attnum > 0 and not attisdropped")" \
 		"$(for n in h l; do on $n -c "select count(*) from pg_attribute where attrelid = 'public.lost'::regclass and attnum > 0 and not attisdropped"; done | paste -sd+ - | bc)"
+	is "the refusal names a statement for each piece, with its schema" "$(on l -c "select count(*) from pg_attribute a join pg_inherits i on i.inhrelid = a.attrelid where i.inhparent = 'public.lost'::regclass and attname = 'gone'")" \
+		"$(app -c "alter table public.lost add column gone text" | grep '^ERROR:' | grep -o 'alter table public.lost_c[0-9]* drop column gone' | grep -c . || true)"
 	# Each command as it is told, on the server it is told for.
 	while IFS='|' read -r -u 3 node command; do [ -z "$command" ] || on "$([ "$node" = 1 ] && echo h || echo l)" -c "$command"; done 3<<<"$left"
 	is "after the told commands, pieces that still have it" 0 "$(for n in h l; do on $n -c "select count(*) from pg_inherits i join pg_attribute a on a.attrelid = i.inhrelid and a.attname = 'gone' and not a.attisdropped where i.inhparent = 'public.lost'::regclass"; done | paste -sd+ - | bc)"
