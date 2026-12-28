@@ -26,7 +26,7 @@ const ADMIN_TOKEN: &str = "a-guard-node-admin-token";
 const READDRESS_TOKEN: &str = "a-guard-node-readdress-token";
 const OPERATOR: &str = "a-guard-node-operator";
 const PAIR_TOKEN: &str = "a-guard-node-pair-token-of-32-chars-or-more";
-const PAIR: &str = "a19x3mjw9p0j1/b2k4m6p8r0t1v";
+const PAIR: &str = "m4k8q2w6x9t3z/b2k4m6p8r0t1v";
 const LEASE_MS: u64 = 4_000;
 
 fn env(k: &str) -> Option<String> {

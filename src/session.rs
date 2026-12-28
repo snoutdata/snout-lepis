@@ -941,7 +941,7 @@ mod tests {
 	#[test]
 	fn a_home_out_of_reach_is_a_moment_and_a_refused_query_is_not() {
 		use crate::auth::VerifierError;
-		// bamboo's resize, 2026-12-09: logins in the failover's minute read "cannot read roles".
+		// A resize, 2026-12-09: logins in the failover's minute read "cannot read roles".
 		let away = verifier_refusal(&VerifierError::Unreachable(
 			"service login: lookup failed".into(),
 		));

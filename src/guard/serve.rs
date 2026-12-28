@@ -628,10 +628,10 @@ mod tests {
 		let d = dir("pairs");
 		let w = Witness::open(&d, OP).unwrap();
 		let op = format!("Bearer {OP}");
-		let home = "a19x3mjw9p0j1";
+		let home = "m4k8q2w6x9t3z";
 		let nodes = [
-			"a19x3mjw9p0j1%2Fb2k4m6p8r0t1v",
-			"a19x3mjw9p0j1%2Fc3l5n7q9s1u2w",
+			"m4k8q2w6x9t3z%2Fb2k4m6p8r0t1v",
+			"m4k8q2w6x9t3z%2Fc3l5n7q9s1u2w",
 		];
 		let token = |i: usize| format!("{TOKEN}-{i}");
 		let put = |w: &Witness, id: &str, body: Value| {

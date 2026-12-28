@@ -2093,10 +2093,10 @@ mod tests {
 		// A data node's pair: `<project ref>/<node ref>`, sent to the witness as `%2F`.
 		let node = GuardConfig::from_map(&env(&[(
 			"LEPIS_GUARD_CLUSTER",
-			"a19x3mjw9p0j1/b2k4m6p8r0t1v",
+			"m4k8q2w6x9t3z/b2k4m6p8r0t1v",
 		)]))
 		.expect("a data node's pair name");
-		assert_eq!(encoded_id(&node.cluster), "a19x3mjw9p0j1%2Fb2k4m6p8r0t1v");
+		assert_eq!(encoded_id(&node.cluster), "m4k8q2w6x9t3z%2Fb2k4m6p8r0t1v");
 		assert!(c.readdress.is_none(), "the home's guard tells no catalog");
 		let mut missing = env(&[]);
 		missing.remove("LEPIS_GUARD_TOKEN");
