@@ -750,9 +750,18 @@ pub fn quote_ident(s: &str) -> String {
 	format!("\"{}\"", s.replace('"', "\"\""))
 }
 
+/// A string literal, as Postgres's own `quote_literal` writes one. A backslash is written by its number; keep it so.
 pub fn quote_literal(s: &str) -> String {
-	format!("'{}'", s.replace('\'', "''"))
+	if s.contains('\\') {
+		format!(" E'{}'", s.replace('\\', "\\134").replace('\'', "''"))
+	} else {
+		format!("'{}'", s.replace('\'', "''"))
+	}
 }
+
+#[cfg(test)]
+#[path = "catalog_quote_tests.rs"]
+mod quote_tests;
 
 #[cfg(test)]
 mod tests {

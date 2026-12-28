@@ -43,10 +43,12 @@ use super::steps::{
 use super::{OpError, Pg, load_catalog, qualified, same, schema, write_catalog};
 use crate::catalog::{Catalog, NodeId, RelationKind, RelationName, quote_ident, quote_literal};
 
+/// `cancelled` has no key, so it is unlogged: from a logged table without one Postgres refuses to delete where a
+/// publication is FOR ALL TABLES. It needs no standby, and after a crash the sessions it names are gone.
 pub(super) const MARK_SQL: &str = "create schema if not exists lepis_move; \
 	create table if not exists lepis_move.mark (job_id bigint not null, target int not null, \
 	token text not null, at timestamptz not null default now(), primary key (job_id, target, token)); \
-	create table if not exists lepis_move.cancelled (pid int not null, begun timestamptz not null, job bigint not null, \
+	create unlogged table if not exists lepis_move.cancelled (pid int not null, begun timestamptz not null, job bigint not null, \
 	at timestamptz not null default clock_timestamp())";
 
 /// How long the routers' heartbeat may be old and still count as a live router. A router older
@@ -1073,7 +1075,18 @@ pub async fn node_labels(h: &mut Pg) -> Result<BTreeMap<NodeId, Value>, OpError>
 
 #[cfg(test)]
 mod tests {
-	use super::lock_tables_sql;
+	use super::{MARK_SQL, lock_tables_sql};
+
+	#[test]
+	fn every_table_a_move_makes_has_a_key_or_is_never_published() {
+		for t in MARK_SQL.split(';').filter(|s| s.contains("table if not")) {
+			let said = t.trim();
+			assert!(
+				said.contains("primary key") || said.starts_with("create unlogged "),
+				"{said}"
+			);
+		}
+	}
 
 	#[test]
 	fn a_cutover_with_no_table_locks_nothing() {

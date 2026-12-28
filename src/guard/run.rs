@@ -361,7 +361,7 @@ pub fn stream_gone(
 }
 
 fn sql_literal(s: &str) -> String {
-	format!("'{}'", s.replace('\'', "''"))
+	crate::catalog::quote_literal(s)
 }
 
 /// `archive_command` as the guard reads it: empty when `archive_mode` is off, where Postgres shows

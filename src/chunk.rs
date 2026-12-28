@@ -979,6 +979,7 @@ declare
 	t text;
 	c record;
 	cols text;
+	again text;
 	progressed bool;
 	gone text;
 begin
@@ -994,8 +995,9 @@ begin
 				select string_agg(quote_ident(attname), ', ' order by attnum) into cols from pg_attribute
 				where attrelid = t::regclass and attnum > 0 and not attisdropped and attgenerated = '';
 				for c in select i.inhrelid::regclass::text as name from pg_inherits i where i.inhparent = t::regclass loop
+					again := format('insert into %s (%s) select %s from only %s', t, cols, cols, c.name);
 					execute '{APPS_PATH}';
-					execute format('insert into %s (%s) select %s from only %s', t, cols, cols, c.name);
+					execute again;
 					execute 'set local search_path = {OWN_PATH}';
 				end loop;
 				pending := array_remove(pending, t);

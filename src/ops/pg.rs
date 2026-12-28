@@ -14,6 +14,10 @@ use crate::wire;
 
 pub type Rows = Vec<Vec<Option<String>>>;
 
+/// The same text for the same value on every server.
+const SAME_TEXT_SQL: &str = "set datestyle = 'ISO, YMD'; set intervalstyle = 'postgres'; \
+	set extra_float_digits = 1; set timezone = 'UTC'; set bytea_output = 'hex'";
+
 /// The replication origin Lepis's own writes carry: a change stream drops a
 /// transaction with an origin, so rows Lepis copies, replays or deletes while it moves data are
 /// never sent as the customer's changes.
@@ -161,8 +165,13 @@ impl Pg {
 			address: t.address.clone(),
 			own: false,
 		};
-		pg.simple(&format!("set search_path = {}", backend::OWN_PATH))
-			.await?;
+		// A value read as text on one server and written on another means the same on both, whatever their databases'
+		// settings are: a row, a key, a default's date.
+		pg.simple(&format!(
+			"set search_path = {}; {SAME_TEXT_SQL}",
+			backend::OWN_PATH
+		))
+		.await?;
 		Ok(pg)
 	}
 

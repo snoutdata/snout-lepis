@@ -137,13 +137,17 @@ pub async fn open(
 pub const OWN_PATH: &str = "pg_catalog, pg_temp";
 
 /// What a session of Lepis's own login starts with, `purpose` as its name. Every one of them is made here: a name
-/// without its schema in our own statements means Postgres's, whatever the database's path is and holds.
+/// without its schema in our own statements means Postgres's, whatever the database's path is and holds. A value given
+/// at login outranks the database's and the role's: a text of ours, or one that Postgres printed, is read as it was
+/// written, and a value that can't be given in UTF-8 is an error of the server's.
 pub fn own_session(user: &str, database: &str, purpose: &str) -> Vec<(String, String)> {
 	[
 		("user", user),
 		("database", database),
 		("application_name", purpose),
 		("search_path", OWN_PATH),
+		("client_encoding", "UTF8"),
+		("standard_conforming_strings", "on"),
 	]
 	.map(|(k, v)| (k.to_string(), v.to_string()))
 	.to_vec()
@@ -431,6 +435,16 @@ impl Backend {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn our_own_sessions_say_how_texts_are_read() {
+		let p = own_session("lepis", "app", "a purpose");
+		let of = |n: &str| p.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str());
+		assert_eq!(of("application_name"), Some("a purpose"));
+		assert_eq!(of("search_path"), Some(OWN_PATH));
+		assert_eq!(of("client_encoding"), Some("UTF8"));
+		assert_eq!(of("standard_conforming_strings"), Some("on"));
+	}
 
 	#[tokio::test]
 	async fn a_node_that_accepts_and_then_says_nothing_is_given_up_on() {
