@@ -667,14 +667,7 @@ fn pg_error(e: backend::BackendError) -> String {
 
 async fn pg_connect(cfg: &GuardConfig) -> Result<Backend, String> {
 	let tls = crate::tls::client_config(&cfg.pg)?;
-	let params = vec![
-		("user".to_string(), cfg.pg_user.clone()),
-		("database".to_string(), cfg.pg_database.clone()),
-		(
-			"application_name".to_string(),
-			"snout-lepis guard".to_string(),
-		),
-	];
+	let params = backend::own_session(&cfg.pg_user, &cfg.pg_database, "snout-lepis guard");
 	let mut b = backend::connect(
 		&cfg.pg,
 		tls.as_ref(),

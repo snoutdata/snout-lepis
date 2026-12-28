@@ -1030,18 +1030,24 @@ async fn cleanup(cx: &mut StepCtx, h: &mut Pg, node: Option<NodeId>) -> Result<(
 	cx.save(h, json!({"deleted": deleted})).await
 }
 
+/// One batch of `delete_batched`, and how many rows it was.
+pub(super) fn delete_sql(rel: &RelationName, filter: &str) -> String {
+	let t = qualified(rel);
+	format!(
+		"with d as (delete from {t} where ctid operator(pg_catalog.=) any (array (select ctid from {t} \
+		where {filter} limit {CLEANUP_BATCH})) returning 1) select pg_catalog.count(*) from d"
+	)
+}
+
 /// Deletes the rows of `rel` matching `filter`, `CLEANUP_BATCH` at a time.
 pub async fn delete_batched(pg: &mut Pg, rel: &RelationName, filter: &str) -> Result<u64, OpError> {
 	// Rows a node no longer owns, or a clone's copy: Lepis's own deletes, not the customer's.
 	pg.own_writes().await?;
-	let t = qualified(rel);
+	let sql = format!("{}; {}", super::pg::APPS_PATH, delete_sql(rel, filter));
 	let mut total = 0u64;
 	loop {
 		let n: u64 = pg
-			.simple(&format!(
-				"with d as (delete from {t} where ctid = any (array (select ctid from {t} where {filter} limit {CLEANUP_BATCH})) returning 1) \
-				select count(*) from d"
-			))
+			.simple(&sql)
 			.await?
 			.first()
 			.and_then(|r| r.first().cloned().flatten())

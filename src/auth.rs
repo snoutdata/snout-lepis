@@ -142,11 +142,11 @@ impl VerifierSource {
 
 	async fn connect(&self, home: &crate::config::NodeAddress) -> Result<Backend, String> {
 		let s = &self.config.service;
-		let params = vec![
-			("user".to_string(), s.user.clone()),
-			("database".to_string(), s.database.clone()),
-			("application_name".to_string(), "snout-lepis".to_string()),
-		];
+		let mut params = crate::backend::own_session(&s.user, &s.database, "snout-lepis");
+		// Somebody's own query (LEPIS_VERIFIER_QUERY) may name what it reads without a schema.
+		if self.config.verifier_query != crate::config::DEFAULT_VERIFIER_QUERY {
+			params.retain(|(k, _)| k != "search_path");
+		}
 		let tls = self.tls.read().unwrap_or_else(|e| e.into_inner()).clone();
 		let credential = ClientCredential::Password(s.password.clone());
 		crate::left::Watch::homes(&self.config.homes)

@@ -674,6 +674,11 @@ impl Keyspace {
 	}
 }
 
+/// `expr` (a bigint) from `lo` to `hi`, both included. As BETWEEN, whose comparisons can't be written with their schema.
+pub fn within_sql(expr: &str, lo: i64, hi: i64) -> String {
+	format!("{expr} operator(pg_catalog.>=) {lo} and {expr} operator(pg_catalog.<=) {hi}")
+}
+
 /// The fence for one sharded table on one node (L7): a `NOT VALID` CHECK, so adding it is
 /// instant and every new row is checked, over the same hash a router computes.
 pub fn fence_sql(
@@ -711,13 +716,16 @@ pub fn owns_check(
 	let owned = ks.ranges_of(node);
 	let mut terms: Vec<String> = owned
 		.iter()
-		.map(|(lo, hi)| format!("{expr} between {lo} and {hi}"))
+		.map(|(lo, hi)| within_sql(&expr, *lo, *hi))
 		.collect();
 	let mut pins: Vec<(&String, &NodeId)> = ks.pins.iter().collect();
 	pins.sort();
 	for (value, n) in &pins {
 		if **n == node {
-			terms.push(format!("{column} = {}", quote_literal(value)));
+			terms.push(format!(
+				"{column} operator(pg_catalog.=) {}",
+				quote_literal(value)
+			));
 		}
 	}
 	let check = if terms.is_empty() {
@@ -729,7 +737,7 @@ pub fn owns_check(
 	let carve: Vec<String> = pins
 		.iter()
 		.filter(|(_, n)| **n != node)
-		.map(|(v, _)| format!("{column} <> {}", quote_literal(v)))
+		.map(|(v, _)| format!("{column} operator(pg_catalog.<>) {}", quote_literal(v)))
 		.collect();
 	Ok(if carve.is_empty() {
 		check
@@ -899,7 +907,7 @@ mod tests {
 		)
 		.unwrap();
 		assert_eq!(
-			sql.matches(" between ").count(),
+			sql.matches(" operator(pg_catalog.<=) ").count(),
 			ks.ranges_of(NodeId(2)).len()
 		);
 		assert!(sql.contains("hashint8extended(\"tenant_id\", 24301)"));
@@ -924,7 +932,7 @@ mod tests {
 		};
 		assert_eq!(
 			ks.hash_sql(&both, 180_000).unwrap(),
-			"hashtextextended(\"s\", hashint8extended(\"t\", 7))"
+			"pg_catalog.hashtextextended(\"s\", pg_catalog.hashint8extended(\"t\", 7))"
 		);
 		assert!(ks.hash_sql(&KeySql::from("\"t\""), 180_000).is_err());
 		let first = KeyType::Int8.hash_text_value("42", 7).unwrap();
@@ -941,7 +949,9 @@ mod tests {
 		assert!(
 			owns_check(both, &ks, NodeId(1), 180_000)
 				.unwrap()
-				.starts_with("hashtextextended(\"s\", hashint8extended(\"t\", 7)) between")
+				.starts_with(
+					"pg_catalog.hashtextextended(\"s\", pg_catalog.hashint8extended(\"t\", 7)) operator"
+				)
 		);
 		ks.second = None;
 		assert!(ks.hash_pair("1", "2").is_err());

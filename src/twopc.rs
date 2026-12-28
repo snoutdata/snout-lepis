@@ -307,16 +307,10 @@ async fn service_connect(
 	database: &str,
 	purpose: &str,
 ) -> Result<Backend, BackendError> {
-	let params = vec![
-		("user".to_string(), service.user.clone()),
-		("database".to_string(), database.to_string()),
-		(
-			"application_name".to_string(),
-			format!("snout-lepis {purpose}"),
-		),
-		// The decision must be on disk before anything acts on it, whatever the database says.
-		("synchronous_commit".to_string(), "on".to_string()),
-	];
+	let mut params =
+		backend::own_session(&service.user, database, &format!("snout-lepis {purpose}"));
+	// The decision must be on disk before anything acts on it, whatever the database says.
+	params.push(("synchronous_commit".to_string(), "on".to_string()));
 	backend::connect(
 		address,
 		tls,

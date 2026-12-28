@@ -134,13 +134,8 @@ pub(crate) async fn service_conn(app: &App) -> Result<Conn, String> {
 
 async fn service_conn_to(app: &App, node: &crate::config::NodeAddress) -> Result<Conn, String> {
 	let s = &app.config.service;
-	let params = vec![
-		("user".to_string(), s.user.clone()),
-		("database".to_string(), s.database.clone()),
-		(
-			"application_name".to_string(),
-			"snout-lepis catalog".to_string(),
-		),
+	let mut params = backend::own_session(&s.user, &s.database, "snout-lepis catalog");
+	params.extend([
 		// The heartbeat is the router's own bookkeeping: it need not wait for a synchronous standby,
 		// and no row lock may hold it longer than a heartbeat. Live (the autoscale drill,
 		// 2026-12-10), a heartbeat whose commit waited on a standby that had just begun to stream
@@ -151,7 +146,7 @@ async fn service_conn_to(app: &App, node: &crate::config::NodeAddress) -> Result
 			"lock_timeout".to_string(),
 			HEARTBEAT_LOCK_TIMEOUT.to_string(),
 		),
-	];
+	]);
 	backend::connect(
 		node,
 		app.node_tls().as_ref(),

@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use super::Kind;
+use super::pg::{APPS_PATH, on_apps_path};
 use super::spec::TransferSpec;
 use super::steps::{StepCtx, cancelled, connect_node, version};
 use super::transfer::{
@@ -390,8 +391,9 @@ async fn value_columns(pg: &mut Pg, rel: &RelationName) -> Result<Vec<String>, O
 
 async fn key_type(pg: &mut Pg, rel: &RelationName, key: &str) -> Result<String, OpError> {
 	pg.value(
-		"select format_type(atttypid, atttypmod) from pg_attribute \
-		where attrelid = $1::regclass and attname = $2",
+		"select format('%I.%I', n.nspname, t.typname) from pg_attribute a \
+		join pg_type t on t.oid = a.atttypid join pg_namespace n on n.oid = t.typnamespace \
+		where a.attrelid = $1::regclass and a.attname = $2",
 		&[&qualified(rel), key],
 	)
 	.await?
@@ -645,7 +647,7 @@ async fn prepare(cx: &mut StepCtx, h: &mut Pg, t: &TransferSpec) -> Result<(), O
 					let ct = chunk::chunk_table(&rel.table, num);
 					if exists(&mut pg, &rel.schema, &ct).await? {
 						pg.simple(&format!(
-							"truncate {}",
+							"{APPS_PATH}; truncate {}",
 							qualified(&chunk::chunk_relation(rel, num))
 						))
 						.await?;
@@ -807,9 +809,8 @@ async fn fill(
 			let ct = qualified(&chunk::chunk_relation(rel, c.number));
 			let r = src
 				.simple(&format!(
-					"begin; delete from {ct}; insert into {ct} ({cols}) select {cols} from only {} where {fence}; \
-					select count(*) from {ct}; commit",
-					qualified(&w.heap(rel))
+					"begin; {APPS_PATH}; {}; commit",
+					fill_sql(&ct, &cols, &qualified(&w.heap(rel)), &fence)
 				))
 				.await?;
 			rows += r
@@ -827,6 +828,29 @@ async fn fill(
 		json!({"fill_seconds": started.elapsed().as_secs_f64(), "filled_rows": rows}),
 	)
 	.await
+}
+
+/// The heap's rows of one chunk into it, and how many: on the app's path (`APPS_PATH`).
+fn fill_sql(chunk: &str, cols: &str, heap: &str, fence: &str) -> String {
+	format!(
+		"delete from {chunk}; insert into {chunk} ({cols}) select {cols} from only {heap} where {fence}; \
+		select pg_catalog.count(*) from {chunk}"
+	)
+}
+
+/// The heap's rows these keys name (`named_rows`) put again: each chunk's old ones out, then the current ones in.
+/// The same.
+fn put_again_sql(rows: &[(String, String)], cols: &str, heap: &str) -> String {
+	let each = |f: &dyn Fn(&str, &str) -> String| {
+		(rows.iter())
+			.map(|(chunk, which)| f(chunk, which))
+			.collect::<Vec<_>>()
+	};
+	let mut sql = each(&|chunk, which| format!("delete from {chunk} t where {which}"));
+	sql.extend(each(&|chunk, which| {
+		format!("insert into {chunk} ({cols}) select {cols} from only {heap} t where {which}")
+	}));
+	sql.join(";\n")
 }
 
 /// Drops the capture log's rows a round read, and only those: an id is taken when a write runs and
@@ -851,11 +875,12 @@ struct KeyColumn {
 async fn primary_key(pg: &mut Pg, rel: &RelationName) -> Result<Vec<KeyColumn>, OpError> {
 	let rows = pg
 		.query(
-			"select a.attname::text, format_type(a.atttypid, a.atttypmod), \
+			"select a.attname::text, format('%I.%I', tn.nspname, ty.typname), \
 			format('operator(%I.%s)', n.nspname, o.oprname) \
 			from pg_index i cross join lateral unnest(i.indkey::int2[], i.indclass::oid[]) \
 			with ordinality as k(att, opclass, at) \
 			join pg_attribute a on a.attrelid = i.indrelid and a.attnum = k.att \
+			join pg_type ty on ty.oid = a.atttypid join pg_namespace tn on tn.oid = ty.typnamespace \
 			join pg_opclass c on c.oid = k.opclass \
 			join pg_amop m on m.amopfamily = c.opcfamily and m.amopstrategy = 3 \
 			and m.amoplefttype = c.opcintype and m.amoprighttype = c.opcintype \
@@ -876,14 +901,20 @@ async fn primary_key(pg: &mut Pg, rel: &RelationName) -> Result<Vec<KeyColumn>, 
 }
 
 /// The rows of `t` that `keys` name, each key its columns' values in the order of `by`. An EXISTS and
-/// not a join: two texts of one value (a numeric's 1.0 and 1.00) must not bring its row twice.
+/// not a join: two texts of one value (a numeric's 1.0 and 1.00) must not bring its row twice. `rows from`, one `unnest`
+/// for each column: Postgres knows an `unnest` of several arrays only by its plain name, `pg_catalog.unnest(a, b)` is a
+/// function it doesn't have.
 fn named_rows(by: &[KeyColumn], keys: &BTreeSet<Vec<String>>) -> String {
 	let arrays: Vec<String> = by
 		.iter()
 		.enumerate()
 		.map(|(i, c)| {
 			let values: Vec<String> = keys.iter().map(|k| quote_literal(&k[i])).collect();
-			format!("array[{}]::{}[]", values.join(", "), c.ty)
+			format!(
+				"pg_catalog.unnest(array[{}]::{}[])",
+				values.join(", "),
+				c.ty
+			)
 		})
 		.collect();
 	let names: Vec<String> = (0..by.len()).map(|i| format!("k{i}")).collect();
@@ -893,7 +924,7 @@ fn named_rows(by: &[KeyColumn], keys: &BTreeSet<Vec<String>>) -> String {
 		.map(|(i, c)| format!("t.{} {} lepis_k.k{i}", quote_ident(&c.name), c.equals))
 		.collect();
 	format!(
-		"exists (select from unnest({}) as lepis_k({}) where {})",
+		"exists (select from rows from ({}) as lepis_k({}) where {})",
 		arrays.join(", "),
 		names.join(", "),
 		same.join(" and ")
@@ -917,7 +948,7 @@ async fn replay(cx: &StepCtx, pg: &mut Pg, w: &Work, c: &Catalog) -> Result<u64,
 		pg.simple("begin isolation level repeatable read").await?;
 		match replay_in(cx, pg, w, c, limit).await {
 			Ok(()) => {
-				pg.simple("commit").await?;
+				pg.simple(&format!("{APPS_PATH}; commit")).await?;
 				break;
 			}
 			Err(e) => {
@@ -1022,17 +1053,14 @@ async fn replay_in(
 			.map(|c| quote_ident(c))
 			.collect::<Vec<_>>()
 			.join(", ");
-		let mut sql = String::new();
-		for (n, keys) in by_chunk {
-			let which = named_rows(&by, &keys);
-			let ct = qualified(&chunk::chunk_relation(rel, n));
-			sql.push_str(&format!(
-				"delete from {ct} t where {which}; \
-				insert into {ct} ({cols}) select {cols} from only {} t where {which};\n",
-				qualified(&w.heap(rel))
-			));
-		}
-		pg.simple(&sql).await?;
+		let rows: Vec<(String, String)> = (by_chunk.iter())
+			.map(|(n, keys)| {
+				let ct = qualified(&chunk::chunk_relation(rel, *n));
+				(ct, named_rows(&by, keys))
+			})
+			.collect();
+		let sql = put_again_sql(&rows, &cols, &qualified(&w.heap(rel)));
+		pg.simple(&on_apps_path(&sql)).await?;
 	}
 	pg.simple(&forget_sql(&log, &read)).await?;
 	Ok(())
@@ -1213,9 +1241,9 @@ fn seal_sql(job: i64, step: i32, w: &Work) -> String {
 	if w.convert {
 		let heaps: Vec<String> = w.tables.iter().map(qualified).collect();
 		s.push_str(&format!(
-			"lock table {} in access exclusive mode;\ntruncate only {};\n",
+			"lock table {} in access exclusive mode;\n{};\n",
 			heaps.join(", "),
-			heaps.join(", ")
+			on_apps_path(&format!("truncate only {}", heaps.join(", ")))
 		));
 		for rel in &w.tables {
 			s.push_str(&chunk::shell_sql(rel));
@@ -1933,10 +1961,105 @@ mod tests {
 			vec!["2".to_string(), "b".to_string()],
 		];
 		assert_eq!(
-			named_rows(&[col("acct", "bigint"), col("Ref", "text")], &keys.into()),
-			"exists (select from unnest(array['1', '2']::bigint[], array['o''k', 'b']::text[]) as lepis_k(k0, k1) \
+			named_rows(
+				&[
+					col("acct", "\"pg_catalog\".int8"),
+					col("Ref", "\"pg_catalog\".text")
+				],
+				&keys.into()
+			),
+			"exists (select from rows from (pg_catalog.unnest(array['1', '2']::\"pg_catalog\".int8[]), \
+			pg_catalog.unnest(array['o''k', 'b']::\"pg_catalog\".text[])) as lepis_k(k0, k1) \
 			where t.\"acct\" operator(pg_catalog.=) lepis_k.k0 and t.\"Ref\" operator(pg_catalog.=) lepis_k.k1)"
 		);
+	}
+
+	/// They run on the app's path, where a plain name may be the app's (`APPS_PATH`). The parser alone doesn't know whether
+	/// Postgres has what they name: with LEPIS_SQL_OUT set, each one goes into that file with the tables it needs, for psql.
+	#[test]
+	fn what_runs_the_apps_code_names_all_of_ours_with_its_schema() {
+		let mut seen = 0;
+		let mut run = "create schema only_a;\n".to_string();
+		for first in KeyType::ALL {
+			let (a_value, b_value) = match first {
+				KeyType::Text | KeyType::Bpchar => ("a", "b"),
+				KeyType::Bytea => ("\\x01", "\\x02"),
+				KeyType::Uuid => (
+					"00000000-0000-0000-0000-000000000001",
+					"00000000-0000-0000-0000-000000000002",
+				),
+				KeyType::Date | KeyType::Timestamp | KeyType::Timestamptz => {
+					("2026-01-01", "2026-01-02")
+				}
+				_ => ("1", "2"),
+			};
+			for second in [None, Some(KeyType::Text), Some(KeyType::Date)] {
+				for version in [170_000, 180_000] {
+					let ks = Keyspace {
+						name: "k".into(),
+						strategy: Strategy::Hash,
+						key_type: first,
+						seed: 7,
+						ranges: Keyspace::even_ranges(4, &[NodeId(1), NodeId(2)]),
+						pins: HashMap::from([
+							(a_value.into(), NodeId(1)),
+							(b_value.into(), NodeId(2)),
+						]),
+						chunks: chunk::even_chunks(4).unwrap(),
+						second,
+					};
+					let key = crate::catalog::KeySql {
+						key: "\"id\"".into(),
+						second: second.map(|_| "\"two\"".into()),
+					};
+					let Ok(fence) = chunk::chunk_fence(&key, &ks, ks.chunks[1], version) else {
+						continue;
+					};
+					let owns = crate::catalog::owns_check(key, &ks, NodeId(1), version).unwrap();
+					let id = KeyColumn {
+						name: "id".into(),
+						ty: "pg_catalog.int8".into(),
+						equals: "operator(pg_catalog.=)".into(),
+					};
+					let v = KeyColumn {
+						name: "v".into(),
+						ty: "pg_catalog.text".into(),
+						equals: "operator(pg_catalog.=)".into(),
+					};
+					let one =
+						named_rows(std::slice::from_ref(&id), &[vec!["1".to_string()]].into());
+					let two =
+						named_rows(&[id, v], &[vec!["1".to_string(), "x".to_string()]].into());
+					let (ct, heap) = ("\"public\".\"t_c001\"", "only_a.\"t\"");
+					run.push_str(&format!(
+						"\\if :pg{version}\nbegin; create table {heap} (id {}, two {}, v text); create table public.t (like {heap}); create table {ct} (like {heap});\n",
+						first.sql_name(),
+						second.unwrap_or(KeyType::Text).sql_name()
+					));
+					for sql in [
+						fill_sql(ct, "\"id\", \"v\"", heap, &fence),
+						put_again_sql(&[(ct.into(), one)], "\"id\", \"v\"", heap),
+						put_again_sql(&[(ct.into(), two)], "\"id\", \"v\"", heap),
+						super::super::steps::delete_sql(&rel("t"), &format!("not ({owns})")),
+					] {
+						let plain: Vec<String> = (super::super::pg::plain_names(&sql).into_iter())
+							.filter(|n| n != "d")
+							.collect();
+						assert!(plain.is_empty(), "{plain:?} in {sql}");
+						seen += 1;
+						// The tables hold no rows and `named_rows` compares with a bigint: only for that key.
+						if first == KeyType::Int8 || !sql.contains("lepis_k") {
+							run.push_str(&format!("{sql};\n"));
+						}
+					}
+					run.push_str("rollback;\n\\endif\n");
+				}
+			}
+		}
+		assert!(seen > 100, "{seen}");
+		if let Some(file) = std::env::var_os("LEPIS_SQL_OUT") {
+			std::fs::write(file, run).unwrap();
+		}
 	}
 
 	#[test]

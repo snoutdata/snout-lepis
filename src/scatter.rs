@@ -2116,7 +2116,7 @@ mod tests {
 		assert_eq!(p.per_node.len(), 3, "a worker for every node");
 		let n2 = p.worker_sql_for(NodeId(2)).unwrap();
 		assert!(
-			n2.contains("FROM orders o WHERE hashint8extended(o.tenant_id, 1)"),
+			n2.contains("FROM orders o WHERE (pg_catalog.hashint8extended(o.tenant_id, 1)"),
 			"{n2}"
 		);
 		assert!(
@@ -2151,9 +2151,10 @@ mod tests {
 			let p = planned(sql, &["count"], &[20]).unwrap();
 			let n2 = p.worker_sql_for(NodeId(2)).unwrap();
 			assert!(
-				n2.contains("FROM orders o WHERE hashint8extended(o.tenant_id, 1)")
-					|| n2
-						.contains("FROM orders orders WHERE hashint8extended(orders.tenant_id, 1)"),
+				n2.contains("FROM orders o WHERE (pg_catalog.hashint8extended(o.tenant_id, 1)")
+					|| n2.contains(
+						"FROM orders orders WHERE (pg_catalog.hashint8extended(orders.tenant_id, 1)"
+					),
 				"{sql}: {n2}"
 			);
 		}

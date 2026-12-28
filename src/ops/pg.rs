@@ -23,6 +23,21 @@ pub const ORIGIN: &str = "lepis";
 /// writing there at once takes `lepis_2`, then `lepis_3`, up to this many.
 const ORIGIN_SPARES: u32 = 8;
 
+/// The path the database has, until the transaction ends: for a statement that runs the app's own code in a session of
+/// Lepis's. A row written into a table runs what its CHECKs and generated columns call, a DELETE or a TRUNCATE its
+/// triggers, and that code finds what it names as it did before Lepis had a path of its own. The deferred triggers run
+/// at the COMMIT, so a transaction ends on this path. Whatever follows it writes every function, operator, type and
+/// table of ours with its schema: on that path a plain name may be the app's.
+pub const APPS_PATH: &str = "set local search_path to default";
+
+/// `sql` on the app's path (`APPS_PATH`) in the middle of a transaction that goes on with statements of ours.
+pub fn on_apps_path(sql: &str) -> String {
+	format!(
+		"{APPS_PATH}; {sql}; set local search_path = {}",
+		backend::OWN_PATH
+	)
+}
+
 /// What went wrong, with the node's SQLSTATE when a node said it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpError {
@@ -126,14 +141,9 @@ impl Pg {
 	pub async fn connect(app: &App, t: &Target) -> Result<Pg, OpError> {
 		let tls = crate::tls::client_config(&t.address).map_err(OpError::new)?;
 		let s = &app.config.service;
-		let params = vec![
-			("user".to_string(), s.user.clone()),
-			("database".to_string(), t.dbname.clone()),
-			(
-				"application_name".to_string(),
-				"snout-lepis ops".to_string(),
-			),
-		];
+		let mut params = backend::own_session(&s.user, &t.dbname, "snout-lepis ops");
+		// Set below and not at the start, so that the session's default stays the database's (`on_apps_path`).
+		params.retain(|(k, _)| k != "search_path");
 		let b = backend::connect(
 			&t.address,
 			tls.as_ref(),
@@ -145,12 +155,15 @@ impl Pg {
 			backend::BackendError::Refused(m) => node_error(&m, &t.label),
 			other => OpError::new(format!("{}: {other}", t.label)),
 		})?;
-		Ok(Pg {
+		let mut pg = Pg {
 			b,
 			label: t.label.clone(),
 			address: t.address.clone(),
 			own: false,
-		})
+		};
+		pg.simple(&format!("set search_path = {}", backend::OWN_PATH))
+			.await?;
+		Ok(pg)
 	}
 
 	/// From here on this session's writes are Lepis's own: every transaction it commits carries
@@ -579,9 +592,60 @@ impl Kind {
 	}
 }
 
+/// What `sql` names without a schema, as Postgres's parser reads it: functions, operators, types and tables.
+#[cfg(test)]
+pub(crate) fn plain_names(sql: &str) -> Vec<String> {
+	let tree = format!("{:?}", crate::parse::parse(sql).expect(sql).protobuf);
+	let first = |s: &str| s.split('"').nth(1).unwrap_or_default().to_string();
+	let mut found = Vec::new();
+	// `funcname`, an expression's `name` and a type's `names`: lists that begin with the schema.
+	for list in ["funcname: [", " name: [", " names: ["] {
+		for (at, _) in tree.match_indices(list) {
+			let rest = &tree[at + list.len()..];
+			if !rest.starts_with(']') && first(rest) != "pg_catalog" {
+				found.push(first(rest));
+			}
+		}
+	}
+	for (at, _) in tree.match_indices("schemaname: \"\", relname: ") {
+		found.push(first(&tree[at + "schemaname: \"\", ".len()..]));
+	}
+	found
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_name_without_its_schema_is_found() {
+		for (sql, names) in [
+			("select count(*) from public.t", vec!["count"]),
+			("select 1 from t", vec!["t"]),
+			("select from public.t where id = 1", vec!["="]),
+			(
+				"select from public.t where id between 1 and 2",
+				vec!["BETWEEN"],
+			),
+			("select from public.t where id in (1, 2)", vec!["="]),
+			("select v::text from public.t", vec!["text"]),
+			("select date '2000-01-01'", vec!["date"]),
+			(
+				"select v::bigint, pg_catalog.count(*) from public.t where id operator(pg_catalog.=) any (array(select 1))",
+				vec![],
+			),
+		] {
+			assert_eq!(plain_names(sql), names, "{sql}");
+		}
+	}
+
+	#[test]
+	fn the_apps_path_ends_with_its_statement() {
+		assert_eq!(
+			on_apps_path("truncate a.b"),
+			"set local search_path to default; truncate a.b; set local search_path = pg_catalog, pg_temp"
+		);
+	}
 
 	#[test]
 	fn names_the_session_holding_an_origin() {

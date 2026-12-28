@@ -121,14 +121,7 @@ impl Server {
 	/// None: refused for a reason that is no fence's (too many connections). Err: ended by one, perhaps.
 	async fn ask_once(&self) -> Result<Option<bool>, String> {
 		let service = &self.app.config.service;
-		let params = vec![
-			("user".to_string(), service.user.clone()),
-			("database".to_string(), self.database.clone()),
-			(
-				"application_name".to_string(),
-				"snout-lepis fence".to_string(),
-			),
-		];
+		let params = backend::own_session(&service.user, &self.database, "snout-lepis fence");
 		let tls = crate::tls::client_config(&self.address)?;
 		let password = ClientCredential::Password(service.password.clone());
 		let opened = backend::connect(&self.address, tls.as_ref(), &params, password).await;

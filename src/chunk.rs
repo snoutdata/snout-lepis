@@ -263,7 +263,7 @@ pub fn chunk_fence(
 	server_version_num: u32,
 ) -> Result<String, String> {
 	let expr = ks.hash_sql(key, server_version_num).map_err(|e| e.0)?;
-	Ok(format!("{expr} between {} and {}", c.lo, c.hi))
+	Ok(crate::catalog::within_sql(&expr, c.lo, c.hi))
 }
 
 /// Creates one chunk table of `shell`, not yet inheriting (`attach_sql` does that at cutover, or
@@ -847,6 +847,7 @@ pub fn dechunk_sql(shells: &[RelationName]) -> String {
 		.collect::<Vec<_>>()
 		.join(", ");
 	let m = retired_match(shells);
+	use crate::{backend::OWN_PATH, ops::pg::APPS_PATH};
 	format!(
 		r#"do $lepis_dechunk$
 declare
@@ -870,7 +871,9 @@ begin
 				select string_agg(quote_ident(attname), ', ' order by attnum) into cols from pg_attribute
 				where attrelid = t::regclass and attnum > 0 and not attisdropped and attgenerated = '';
 				for c in select i.inhrelid::regclass::text as name from pg_inherits i where i.inhparent = t::regclass loop
+					execute '{APPS_PATH}';
 					execute format('insert into %s (%s) select %s from only %s', t, cols, cols, c.name);
+					execute 'set local search_path = {OWN_PATH}';
 				end loop;
 				pending := array_remove(pending, t);
 				progressed := true;
@@ -882,6 +885,10 @@ begin
 			raise exception 'Lepis cannot put the rows of % back: their foreign keys refer to each other', pending;
 		end if;
 	end loop;
+	-- What the app deferred to the COMMIT runs now, on its own path: the transaction goes on with ours.
+	execute '{APPS_PATH}';
+	set constraints all immediate;
+	execute 'set local search_path = {OWN_PATH}';
 	select string_agg(x.name, ', ') into gone from (
 		select i.inhrelid::regclass::text as name from pg_inherits i
 		where i.inhparent = any (select s::regclass from unnest(all_shells) s)
@@ -1387,7 +1394,10 @@ mod tests {
 			"{s}"
 		);
 		assert!(
-			s.contains("hashint8extended(\"id\", 0) between -4611686018427387904 and -1"),
+			s.contains(
+				"check (pg_catalog.hashint8extended(\"id\", 0) operator(pg_catalog.>=) -4611686018427387904 \
+				and pg_catalog.hashint8extended(\"id\", 0) operator(pg_catalog.<=) -1)"
+			),
 			"{s}"
 		);
 		assert!(shell_sql(&rel("cust")).ends_with("lepis_shell_insert check (false) no inherit"));

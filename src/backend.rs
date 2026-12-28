@@ -133,6 +133,22 @@ pub async fn open(
 	Ok(Box::new(stream))
 }
 
+/// The path of every session Lepis opens with its own login.
+pub const OWN_PATH: &str = "pg_catalog, pg_temp";
+
+/// What a session of Lepis's own login starts with, `purpose` as its name. Every one of them is made here: a name
+/// without its schema in our own statements means Postgres's, whatever the database's path is and holds.
+pub fn own_session(user: &str, database: &str, purpose: &str) -> Vec<(String, String)> {
+	[
+		("user", user),
+		("database", database),
+		("application_name", purpose),
+		("search_path", OWN_PATH),
+	]
+	.map(|(k, v)| (k.to_string(), v.to_string()))
+	.to_vec()
+}
+
 /// Connects and logs in as `params`' `user`, with `credential`, and reads up to the first
 /// `ReadyForQuery`. Protocol 3.2 is asked for; a node that only speaks 3.0 says so and is fine.
 pub async fn connect(

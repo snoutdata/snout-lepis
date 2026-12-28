@@ -95,6 +95,8 @@ impl KeyType {
 		self.sql_expression_seeded(column, &(seed as i64).to_string(), server_version_num)
 	}
 
+	/// Every name with its schema: it also stands in statements that run on the app's path (`ops::pg::on_apps_path`).
+	///
 	/// `sql_expression` with the seed an SQL expression of its own (a second key's seed is the
 	/// first key's hash).
 	pub fn sql_expression_seeded(
@@ -105,23 +107,27 @@ impl KeyType {
 	) -> Result<String, &'static str> {
 		let pg18 = server_version_num >= 180_000;
 		Ok(match self {
-			KeyType::Int2 => format!("hashint2extended({column}, {seed})"),
-			KeyType::Int4 => format!("hashint4extended({column}, {seed})"),
-			KeyType::Int8 => format!("hashint8extended({column}, {seed})"),
-			KeyType::Text => format!("hashtextextended({column}, {seed})"),
-			KeyType::Bpchar => format!("hashbpcharextended({column}, {seed})"),
-			KeyType::Numeric => format!("hash_numeric_extended({column}, {seed})"),
-			KeyType::Uuid => format!("uuid_hash_extended({column}, {seed})"),
-			KeyType::Bytea if pg18 => format!("hashbyteaextended({column}, {seed})"),
+			KeyType::Int2 => format!("pg_catalog.hashint2extended({column}, {seed})"),
+			KeyType::Int4 => format!("pg_catalog.hashint4extended({column}, {seed})"),
+			KeyType::Int8 => format!("pg_catalog.hashint8extended({column}, {seed})"),
+			KeyType::Text => format!("pg_catalog.hashtextextended({column}, {seed})"),
+			KeyType::Bpchar => format!("pg_catalog.hashbpcharextended({column}, {seed})"),
+			KeyType::Numeric => format!("pg_catalog.hash_numeric_extended({column}, {seed})"),
+			KeyType::Uuid => format!("pg_catalog.uuid_hash_extended({column}, {seed})"),
+			KeyType::Bytea if pg18 => format!("pg_catalog.hashbyteaextended({column}, {seed})"),
 			KeyType::Bytea => {
 				return Err("a bytea distribution key needs Postgres 18 on every node");
 			}
-			KeyType::Date if pg18 => format!("hashdateextended({column}, {seed})"),
-			KeyType::Date => format!("hashint4extended({column} - date '2000-01-01', {seed})"),
-			KeyType::Timestamp => format!("timestamp_hash_extended({column}, {seed})"),
-			KeyType::Timestamptz if pg18 => format!("timestamptz_hash_extended({column}, {seed})"),
+			KeyType::Date if pg18 => format!("pg_catalog.hashdateextended({column}, {seed})"),
+			KeyType::Date => format!(
+				"pg_catalog.hashint4extended({column} operator(pg_catalog.-) pg_catalog.date '2000-01-01', {seed})"
+			),
+			KeyType::Timestamp => format!("pg_catalog.timestamp_hash_extended({column}, {seed})"),
+			KeyType::Timestamptz if pg18 => {
+				format!("pg_catalog.timestamptz_hash_extended({column}, {seed})")
+			}
 			KeyType::Timestamptz => {
-				format!("timestamp_hash_extended({column} at time zone 'UTC', {seed})")
+				format!("pg_catalog.timestamp_hash_extended({column} at time zone 'UTC', {seed})")
 			}
 		})
 	}
