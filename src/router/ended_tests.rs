@@ -1,0 +1,141 @@
+//! What a client is told of a statement that was cancelled (`router/ended.rs`).
+
+use super::*;
+use crate::config::Config;
+use std::time::{Duration, Instant};
+
+/// A session that planned by the catalog of epoch 1, on a router that knows the one of `now`.
+fn session(now: i64, cancel_pid: i32) -> Router {
+	let config: HashMap<String, String> = [
+		("LEPIS_HOME", "127.0.0.1:1"),
+		("LEPIS_HOME_SSLMODE", "disable"),
+		("LEPIS_SERVICE_USER", "postgres"),
+		("LEPIS_SERVICE_PASSWORD", "x"),
+	]
+	.into_iter()
+	.map(|(k, v)| (k.to_string(), v.to_string()))
+	.collect();
+	let app = App::new(Config::from_map(&config).unwrap()).unwrap();
+	let of = |epoch| Catalog {
+		epoch,
+		..Default::default()
+	};
+	app.set_catalog(Some(of(now)));
+	let (_, client) = tokio::io::duplex(1 << 16);
+	let (node, _) = tokio::io::duplex(1 << 16);
+	let home = Backend {
+		stream: Box::new(node),
+		pid: 7,
+		key: vec![0; 4],
+		minor: 0,
+		opening: Vec::new(),
+		ready: Body::new().byte(b'I').message(b'Z'),
+	};
+	Router::new(
+		app,
+		Arc::new(of(1)),
+		crate::scram::ClientSecret::from_password("x", b"salt", 4096),
+		vec![("user".into(), "app".into())],
+		Box::new(client),
+		home,
+		None,
+		NodeId(1),
+		cancel_pid,
+		vec![0; 4],
+	)
+}
+
+/// A server's error with this code.
+fn error(code: &'static str, text: &str) -> Message {
+	ErrorFields::error(code, text).message()
+}
+
+/// The code the client is told for `m`, and whether the statement runs again.
+fn told(r: &Router, m: &Message, by: EndedBy) -> (String, bool) {
+	let (one, again) = r.moved_refusal(m.clone(), by);
+	(ended::code_of(&one).unwrap_or_default(), again)
+}
+
+fn is(code: &str, again: bool) -> (String, bool) {
+	(code.to_string(), again)
+}
+
+/// What a server says of a cancel, in two languages: no word of it is read.
+const CANCELLED: [&str; 3] = [
+	"canceling statement due to user request",
+	"canceling statement due to statement timeout",
+	"storniere Anfrage wegen Zeitüberschreitung der Anfrage",
+];
+
+#[tokio::test]
+async fn only_what_a_switch_cancelled_is_told_as_a_retry() {
+	for text in CANCELLED {
+		let m = error("57014", text);
+		let r = &mut session(2, 910_001);
+		assert_eq!(told(r, &m, EndedBy::Switch), is("40001", true));
+		assert_eq!(told(r, &m, EndedBy::Unknown), is("40001", false));
+		assert_eq!(told(r, &m, EndedBy::Other), is("57014", false));
+	}
+	// The app's own CHECK stays its own.
+	let own = error("23514", "violates check constraint \"price_positive\"");
+	let r = &mut session(2, 910_002);
+	assert_eq!(told(r, &own, EndedBy::Other), is("23514", false));
+}
+
+/// A router's session on a catalog of two servers, neither of which answers.
+fn on_two_servers(now: i64, cancel_pid: i32) -> Router {
+	let mut r = session(now, cancel_pid);
+	let mut c = Catalog {
+		epoch: 1,
+		..Default::default()
+	};
+	for id in [1, 2] {
+		let node = crate::catalog::Node {
+			id: NodeId(id),
+			name: format!("n{id}"),
+			host: "127.0.0.1".into(),
+			port: 1,
+			dbname: "postgres".into(),
+			sslmode: crate::config::SslMode::Disable,
+			home: id == 1,
+			state: crate::catalog::NodeState::Active,
+			server_version_num: None,
+			pod: None,
+		};
+		c.nodes.insert(node.id, node);
+	}
+	r.catalog = Arc::new(c);
+	r
+}
+
+#[tokio::test]
+async fn a_server_that_cannot_say_who_cancelled_is_not_taken_for_a_switch() {
+	let since = Instant::now();
+	for text in CANCELLED {
+		let m = error("57014", text);
+		// The catalog has changed since: a retry, and nothing runs again by itself.
+		let r = &mut on_two_servers(2, 910_003);
+		assert_eq!(r.ended_by(&m, r.home(), since).await, EndedBy::Unknown);
+		// Nothing has changed: as the server says it.
+		let r = &mut on_two_servers(1, 910_004);
+		assert_eq!(r.ended_by(&m, r.home(), since).await, EndedBy::Other);
+		// One server alone: nobody is asked.
+		let r = &mut session(2, 910_005);
+		assert_eq!(r.ended_by(&m, r.home(), since).await, EndedBy::Other);
+	}
+	let other = error("40001", "could not serialize access");
+	let r = &mut on_two_servers(2, 910_006);
+	assert_eq!(r.ended_by(&other, r.home(), since).await, EndedBy::Other);
+}
+
+#[tokio::test]
+async fn what_its_client_cancelled_is_the_clients_whatever_moved_meanwhile() {
+	let m = error("57014", CANCELLED[0]);
+	let r = &mut on_two_servers(2, 910_007);
+	let since = Instant::now();
+	crate::cancel::note(910_007);
+	assert_eq!(r.ended_by(&m, r.home(), since).await, EndedBy::Other);
+	// That cancel was for the statement before this one.
+	let later = Instant::now() + Duration::from_millis(1);
+	assert_eq!(r.ended_by(&m, r.home(), later).await, EndedBy::Unknown);
+}

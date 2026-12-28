@@ -45,7 +45,9 @@ use crate::catalog::{Catalog, NodeId, RelationKind, RelationName, quote_ident, q
 
 pub(super) const MARK_SQL: &str = "create schema if not exists lepis_move; \
 	create table if not exists lepis_move.mark (job_id bigint not null, target int not null, \
-	token text not null, at timestamptz not null default now(), primary key (job_id, target, token))";
+	token text not null, at timestamptz not null default now(), primary key (job_id, target, token)); \
+	create table if not exists lepis_move.cancelled (pid int not null, begun timestamptz not null, job bigint not null, \
+	at timestamptz not null default clock_timestamp())";
 
 /// How long the routers' heartbeat may be old and still count as a live router. A router older
 /// than this has already stopped routing by itself (live.rs `DEFAULT_CATALOG_MAX_AGE`).

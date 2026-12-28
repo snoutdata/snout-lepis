@@ -4,7 +4,8 @@
 //! session is using.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Instant;
 
 use crate::backend;
 use crate::config::NodeAddress;
@@ -18,6 +19,20 @@ pub struct Target {
 	pub tls: Option<Arc<rustls::ClientConfig>>,
 	pub pid: i32,
 	pub key: Vec<u8>,
+}
+
+/// When each session's client last sent a cancel that matched its key: what the client asked to end since it was sent
+/// ends (`client_cancelled_since`), whoever else cancelled it too.
+static ASKED: LazyLock<Mutex<HashMap<i32, Instant>>> = LazyLock::new(Default::default);
+
+/// The client of session `pid` asks for its statement to end.
+pub(crate) fn note(pid: i32) {
+	(ASKED.lock().expect("cancels asked")).insert(pid, Instant::now());
+}
+
+/// Whether the client of session `pid` has asked since `since` for its statement to end.
+pub(crate) fn client_cancelled_since(pid: i32, since: Instant) -> bool {
+	(ASKED.lock().expect("cancels asked").get(&pid)).is_some_and(|at| *at >= since)
 }
 
 #[derive(Default)]
@@ -53,6 +68,7 @@ impl Registry {
 
 	pub fn forget(&self, pid: i32) {
 		self.sessions.lock().expect("cancel registry").remove(&pid);
+		ASKED.lock().expect("cancels asked").remove(&pid);
 	}
 
 	fn lookup(&self, pid: i32, key: &[u8]) -> Option<Target> {
@@ -67,6 +83,7 @@ impl Registry {
 			tracing::debug!(pid, "cancel for an unknown session ignored");
 			return;
 		};
+		note(pid);
 		match backend::open(&t.node, t.tls.as_ref()).await {
 			Ok(mut s) => {
 				let _ = wire::write_all(&mut s, &wire::cancel_request(t.pid, &t.key)).await;

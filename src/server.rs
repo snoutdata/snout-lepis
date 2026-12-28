@@ -28,6 +28,8 @@ pub struct App {
 	pub targets_text: std::sync::Mutex<Option<String>>,
 	pub verifiers: VerifierSource,
 	pub cancels: cancel::Registry,
+	/// The sessions that ask the servers who ended a statement, each only while somebody asks (`router/ended.rs`).
+	pub askers: crate::router::Askers,
 	pub clients: Arc<Semaphore>,
 	/// Each node's connections in transaction mode, and the line for them (`gate.rs`).
 	pub gates: crate::gate::Gates,
@@ -100,6 +102,7 @@ impl App {
 			node_tls,
 			targets_text,
 			cancels: cancel::Registry::default(),
+			askers: Default::default(),
 			catalog: watch::channel(None).0,
 			freshness,
 			taking: crate::follow::Taking::default(),

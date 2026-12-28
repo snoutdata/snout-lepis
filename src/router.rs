@@ -55,12 +55,15 @@ use crate::twopc;
 use crate::wire::{self, Body, ErrorFields, Message, WireError};
 
 mod block;
+mod ended;
 mod join_exec;
 mod known;
 mod pipeline;
 mod session;
 
 use block::Block;
+pub use ended::Askers;
+use ended::EndedBy;
 use pipeline::Turned;
 
 /// `"schema"."table"`.
@@ -651,7 +654,12 @@ impl Router {
 	}
 
 	async fn on_node(&mut self, n: NodeId, m: Message) -> Result<(), WireError> {
-		let (m, moved) = self.moved_refusal(m);
+		// Only for an error: this is the way of every row.
+		let by = match (m.tag, self.inflight.front().map(|f| f.sent)) {
+			(b'E', Some(sent)) => Box::pin(self.ended_by(&m, n, sent)).await,
+			_ => EndedBy::Other,
+		};
+		let (m, moved) = self.moved_refusal(m, by);
 		// The COMMIT that follows this notice would tell the client yes for a commit its standby
 		// may not have: the session ends before it is read (L21).
 		if wire::unconfirmed_commit(&m) {
@@ -2700,25 +2708,17 @@ impl Router {
 	/// A refusal a move caused, as the 40001 the client is told (`fence_refusal_as_retry`,
 	/// `shell_refusal_as_retry`), and whether it was one: such a statement in a transaction of
 	/// its own runs again where its rows are now (`Replan`) instead.
-	fn moved_refusal(&self, m: Message) -> (Message, bool) {
+	/// A cancel is one only when the switch did it (`ended_by`): what its client, the owner or a timeout ended has ended.
+	fn moved_refusal(&self, m: Message, by: EndedBy) -> (Message, bool) {
 		if m.tag != b'E' {
 			return (m, false);
 		}
-		let field = |m: &Message, f: u8| {
-			wire::parse_error_fields(&m.body)
-				.into_iter()
-				.find(|(k, _)| *k == f)
-				.map(|(_, v)| v)
-		};
-		let was = field(&m, b'C');
-		// A statement its own statement_timeout cancelled while the catalog moved is still told
-		// 40001 (as before), but is not run again: a second run would time out the same way.
-		let timed_out = was.as_deref() == Some("57014")
-			&& field(&m, b'M').is_some_and(|t| t.contains("statement timeout"));
-		let m = self.shell_refusal_as_retry(fence_refusal_as_retry(m));
-		let moved = !timed_out
+		let was = ended::code_of(&m);
+		let m = self.shell_refusal_as_retry(fence_refusal_as_retry(m), by);
+		// The server couldn't be asked: told as a retry, and nothing runs again by itself.
+		let moved = by != EndedBy::Unknown
 			&& was.as_deref() != Some("40001")
-			&& field(&m, b'C').as_deref() == Some("40001");
+			&& ended::code_of(&m).as_deref() == Some("40001");
 		(m, moved)
 	}
 
@@ -2726,7 +2726,7 @@ impl Router {
 	/// catalog than the router has now: the table became chunked while it was on its way (the
 	/// cutover's in-flight case), so it is a 40001 the client retries, as a moved range's write is.
 	/// Under a current catalog it stays what it is: node-local SQL writing the shell.
-	fn shell_refusal_as_retry(&self, m: Message) -> Message {
+	fn shell_refusal_as_retry(&self, m: Message, by: EndedBy) -> Message {
 		if m.tag != b'E' {
 			return m;
 		}
@@ -2742,7 +2742,7 @@ impl Router {
 		let shell = get(b'C') == Some("23514") && get(b'n') == Some(chunk::SHELL_CONSTRAINT);
 		let renamed = get(b'C') == Some("42P01")
 			&& get(b'M').is_some_and(|m| names_chunk_of(m, &self.catalog.chunked));
-		let cancelled = get(b'C') == Some("57014");
+		let cancelled = get(b'C') == Some("57014") && by != EndedBy::Other;
 		if !(shell || renamed || cancelled) {
 			return m;
 		}
@@ -8587,3 +8587,6 @@ mod tests {
 		);
 	}
 }
+
+#[cfg(test)]
+mod ended_tests;
