@@ -540,6 +540,64 @@ pub fn left_behind_sql(shell: &RelationName) -> String {
 	)
 }
 
+/// Before a schema change of `tables` on the server called `server`, in the change's own transaction: notes
+/// how many columns each has had so far, for `after_change_sql`. With `must_exist` a server that never held a
+/// row of one of them, and so doesn't have it, says that.
+pub fn before_change_sql(tables: &[RelationName], server: &str, must_exist: bool) -> String {
+	let q = crate::catalog::quote_literal;
+	let there: String = tables
+		.iter()
+		.filter(|_| must_exist)
+		.map(|t| {
+			format!(
+				"if pg_catalog.to_regclass({}) is null then raise exception using errcode = '0A000', message = {}; end if; ",
+				q(&qualified(t)),
+				q(&format!(
+					"The server {server} has no rows of {t} yet, so {t} can't be changed now. Move some of its rows to {server} first, then run the change again."
+				))
+			)
+		})
+		.collect();
+	let shells: Vec<String> = tables
+		.iter()
+		.map(|t| format!("pg_catalog.to_regclass({})", q(&qualified(t))))
+		.collect();
+	format!(
+		"do $lepis_before$ begin {there}\
+		perform pg_catalog.set_config('lepis.columns_before', coalesce((select pg_catalog.string_agg(c.oid::text || ':' || c.relnatts::text, ',') \
+			from pg_catalog.pg_class c where c.oid in ({})), ''), true); end $lepis_before$",
+		shells.join(", ")
+	)
+}
+
+/// After it: a column that is new in the table but was there before in one of its chunks, left by an older
+/// change, still has its old values there (Postgres merges the two and keeps the mark `attislocal`, which a
+/// column that comes from the table doesn't have). So the change is refused, and nothing of it stays.
+pub fn after_change_sql(tables: &[RelationName], server: &str) -> String {
+	let q = crate::catalog::quote_literal;
+	let rows: Vec<String> = tables
+		.iter()
+		.map(|t| format!("({}, {})", q(&qualified(t)), q(&t.to_string())))
+		.collect();
+	format!(
+		"do $lepis_after$ declare x record; begin \
+		select s.name, a.attname, pg_catalog.string_agg('alter table ' || c.oid::pg_catalog.regclass::text || ' drop column ' || pg_catalog.quote_ident(a.attname), '; ' order by c.relname) as run \
+			into x from (values {rows}) s(tab, name) \
+			join pg_catalog.pg_attribute p on p.attrelid = pg_catalog.to_regclass(s.tab) and not p.attisdropped \
+			join pg_catalog.unnest(pg_catalog.string_to_array(pg_catalog.current_setting('lepis.columns_before', true), ',')) n(was) \
+				on pg_catalog.split_part(n.was, ':', 1) = p.attrelid::text and p.attnum > pg_catalog.split_part(n.was, ':', 2)::int \
+			join pg_catalog.pg_inherits i on i.inhparent = p.attrelid \
+			join pg_catalog.pg_class c on c.oid = i.inhrelid and c.relkind = 'r' and c.relname ~ '_c[0-9]{{3,}}$' \
+			join pg_catalog.pg_attribute a on a.attrelid = c.oid and a.attname = p.attname and a.attislocal \
+			group by s.name, a.attname order by s.name, a.attname limit 1; \
+		if found then raise exception using errcode = '0A000', message = pg_catalog.format('%s had a column %I before, and its old values are still stored on the server %s. \
+			Adding it again would bring them back, so it wasn''t added. To delete the old values, run this on %s: %s. Then add the column again.', x.name, x.attname, {server}, {server}, x.run); \
+		end if; end $lepis_after$",
+		rows = rows.join(", "),
+		server = q(server)
+	)
+}
+
 /// At cutover on the side that gives a chunk up: it leaves the shell (no row counted twice),
 /// is renamed out of reach (a stale router's DELETE gets `42P01`, which a CHECK cannot give) and
 /// fenced (`lepis_owns` false, so an INSERT or UPDATE that finds it by the new name fails too).
@@ -1447,6 +1505,29 @@ mod tests {
 		)
 		.unwrap();
 		assert_eq!((x.lo, x.hi, y.lo, y.hi), (4, 4, 5, 5));
+	}
+
+	#[test]
+	fn the_looks_around_a_schema_change_are_sql() {
+		let tables = [
+			RelationName {
+				schema: "a'b".into(),
+				table: "T\"x".into(),
+			},
+			RelationName {
+				schema: "app".into(),
+				table: "orders".into(),
+			},
+		];
+		for sql in [
+			before_change_sql(&tables, "l'1", true),
+			before_change_sql(&tables, "l'1", false),
+			after_change_sql(&tables, "l'1"),
+		] {
+			crate::parse::parse(&sql).unwrap_or_else(|e| panic!("{e}: {sql}"));
+			crate::parse::do_block(&sql).unwrap_or_else(|e| panic!("{e}: {sql}"));
+		}
+		assert!(!before_change_sql(&tables, "l", false).contains("raise"));
 	}
 
 	#[test]

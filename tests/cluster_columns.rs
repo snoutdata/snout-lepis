@@ -129,6 +129,12 @@ async fn what_a_table_loses_its_chunks_lose_too() {
 	distribute(&b).await;
 	let (app, admin, lepis) = started(&b).await;
 	let home = &on[0];
+	// An app makes its schema on every server itself: this version brings none along.
+	for c in &on[1..] {
+		c.batch_execute("create schema col authorization lepis_app")
+			.await
+			.unwrap();
+	}
 	home.batch_execute(
 		"create schema col authorization lepis_app; set role lepis_app;
 		create table col.t (id bigint primary key, m text not null, n int not null, o int, d text default 'old',
@@ -212,6 +218,24 @@ async fn what_a_table_loses_its_chunks_lose_too() {
 		.await
 		.unwrap();
 	assert_eq!(one(&on[at], OWN).await, "1");
+	// Added again, Postgres would merge it with the one the chunk kept, and "7" would be back: refused, and
+	// nothing of it stays, before the round put the marks right and after it.
+	let again = async |when: &str, sql: &str| {
+		let e = client.batch_execute(sql).await.expect_err(when);
+		let e = e.as_db_error().unwrap();
+		assert_eq!(e.code().code(), "0A000", "{when}: {e}");
+		assert!(
+			e.message().starts_with("col.t had a column gone before")
+				&& e.message()
+					.contains(&format!("alter table {old} drop column gone")),
+			"{when}: {e}"
+		);
+		for c in &on {
+			let shell = "select count(*) from pg_attribute where attrelid = to_regclass('col.t') and attname = 'gone'";
+			assert_eq!(one(c, shell).await, "0", "{when}");
+		}
+	};
+	again("before the round", "alter table col.t add column gone int").await;
 	let mut h = Pg::connect(&app, &Target::home(&app)).await.unwrap();
 	stream::reconcile(&app, &mut h).await;
 	assert_eq!(one(&on[at], OWN).await, "0", "the marks are put right");
@@ -229,7 +253,22 @@ async fn what_a_table_loses_its_chunks_lose_too() {
 		one(&on[at], &format!("select max(gone) from {old}")).await,
 		"7"
 	);
+	again("after it", "alter table col.t add column gone int").await;
+	again(
+		"if not exists",
+		"alter table col.t add column fine int, add column if not exists gone int",
+	)
+	.await;
+	client
+		.batch_execute("alter table col.t add column fine int")
+		.await
+		.expect("a new name");
 	on[at].batch_execute(&command).await.unwrap();
+	client
+		.batch_execute("alter table col.t add column gone int")
+		.await
+		.expect("after the told statement");
+	assert_eq!(one(&client, "select count(gone) from col.t").await, "0");
 	stream::reconcile(&app, &mut h).await;
 	let (_, status) = admin.call("GET", "/v1/status", None).await;
 	assert_eq!(status["chunk_left"], json!([]));

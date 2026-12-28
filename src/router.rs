@@ -1495,6 +1495,7 @@ impl Router {
 							ddl: true,
 							simple: false,
 							tag_at: 0,
+							before: None,
 						});
 						continue;
 					}
@@ -1586,6 +1587,7 @@ impl Router {
 						ddl: false,
 						simple: false,
 						tag_at: 0,
+						before: None,
 					});
 				}
 				Route::SplitInsert(groups) => {
@@ -1618,6 +1620,7 @@ impl Router {
 						ddl: false,
 						simple: false,
 						tag_at: 0,
+						before: None,
 					});
 				}
 			}
@@ -1666,22 +1669,31 @@ impl Router {
 				_ => None,
 			}
 		});
-		let (text, tag_at) = match drop {
-			Some(cascade) => (
-				format!("{};\n{sql}", chunk::drop_chunks_sql(chunked, cascade)),
-				1,
-			),
-			None => {
-				let mut t = sql.trim_end().trim_end_matches(';').to_string();
-				for c in chunked {
+		let server = |n: &NodeId| (self.catalog.nodes.get(n)).map_or("", |n| n.name.as_str());
+		let must_exist = !ddl::allows_missing(sql);
+		let before = nodes
+			.iter()
+			.map(|n| chunk::before_change_sql(chunked, server(n), must_exist))
+			.collect();
+		let tag_at = usize::from(drop.is_some());
+		let per_node = nodes
+			.iter()
+			.map(|n| match drop {
+				Some(cascade) => format!("{};\n{sql}", chunk::drop_chunks_sql(chunked, cascade)),
+				None => {
+					let mut t = sql.trim_end().trim_end_matches(';').to_string();
 					t.push_str(";\n");
-					t.push_str(&chunk::sync_sql(c));
+					t.push_str(&chunk::after_change_sql(chunked, server(n)));
+					for c in chunked {
+						t.push_str(";\n");
+						t.push_str(&chunk::sync_sql(c));
+					}
+					t
 				}
-				(t, 0)
-			}
-		};
+			})
+			.collect();
 		Fanout {
-			per_node: Some(vec![text; nodes.len()]),
+			per_node: Some(per_node),
 			nodes,
 			sql: sql.to_string(),
 			same_count: false,
@@ -1691,6 +1703,7 @@ impl Router {
 			ddl: true,
 			simple: true,
 			tag_at,
+			before: Some(before),
 		}
 	}
 
@@ -1800,6 +1813,7 @@ impl Router {
 				ddl: false,
 				simple: false,
 				tag_at: 0,
+				before: None,
 			});
 		}
 		if ch.map.is_empty() {
@@ -5017,7 +5031,13 @@ impl Router {
 			.per_node
 			.clone()
 			.unwrap_or_else(|| vec![f.sql.clone(); f.nodes.len()]);
-		let answers = if f.simple {
+		let looked = match &f.before {
+			Some(before) => self.run_simple(&f.nodes, before, 0).await?.err(),
+			None => None,
+		};
+		let answers = if let Some(e) = looked {
+			Err(e)
+		} else if f.simple {
 			self.run_simple(&f.nodes, &sqls, f.tag_at).await?
 		} else {
 			self.run_each(&f.nodes, &sqls, &d.params, bind.as_ref(), &result_formats)
@@ -7836,6 +7856,9 @@ struct Fanout {
 	/// simple query, the client told the `tag_at`th's command tag.
 	simple: bool,
 	tag_at: usize,
+	/// Each node's look before a schema change, in the same transaction (`chunk::before_change_sql`): a
+	/// query of its own, so an error's position in the client's statement stays right.
+	before: Option<Vec<String>>,
 }
 
 /// Ends when a client waits for one of the backends a session has set aside.

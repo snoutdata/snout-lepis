@@ -57,6 +57,9 @@ is() { # <what> <a plain table's> <the split table's>
 	if [ "$3" = "$2" ]; then echo "   ok   $1: $3"; else bad=1; echo "   RED  $1: $3   (a plain table: $2)"; fi
 }
 change() { app "$@" | grep -v '^NOTICE:  merging definition' || true; }
+says() { # <what> <the words that have to be in the answer> <the answer>
+	if [[ $3 == *"$2"* ]]; then echo "   ok   $1: ${3:0:200}"; else bad=1; echo "   RED  $1: ${3:-it went through}   (wanted: $2)"; fi
+}
 saves() { local ok=0 i; for i in $(seq "$2" $(($2 + 9))); do app -c "insert into public.$1 (id, $3) values ($i, $4)" >/dev/null && ok=$((ok + 1)); done; echo $ok; }
 split() { # <table>, half of it on the second server
 	for n in $1 plain_$1; do
@@ -90,19 +93,39 @@ if [ -n "$before" ]; then
 	split kept; split lost
 	change -c "alter table public.lost drop column gone"
 	router "$image"
-	left=""
-	for _ in $(seq 1 120); do left=$(adm /v1/status | python3 -c 'import json, sys; print("\n".join("%s|%s" % (x["node"], x["command"]) for x in json.load(sys.stdin).get("chunk_left") or []))'); [ -n "$left" ] && break; sleep 0.5; done
 	pieces=$(for n in h l; do on $n -c "select count(*) from pg_inherits i join pg_attribute a on a.attrelid = i.inhrelid and a.attname = 'gone' and not a.attisdropped where i.inhparent = 'public.lost'::regclass"; done | paste -sd+ - | bc)
+	left=""
+	# One server is told after the other: until all of it is there, at most a minute.
+	for _ in $(seq 1 120); do
+		left=$(adm /v1/status | python3 -c 'import json, sys; print("\n".join("%s|%s" % (x["node"], x["command"]) for x in json.load(sys.stdin).get("chunk_left") or []))')
+		[ "$(grep -c . <<<"$left" || true)" = "$pieces" ] && break; sleep 0.5
+	done
 	is "what the old version left behind is told, by piece" "$pieces" "$(grep -c . <<<"$left" || true)"
+	# Added again under its name, the old values would be back: refused, whole, and with the way out in it.
+	says "that column added again" "had a column gone before" "$(app -c "alter table public.lost add column gone text" || true)"
+	says "the same with IF NOT EXISTS, beside a new one" "had a column gone before" "$(app -c "alter table public.lost add column other int, add column if not exists gone text" || true)"
+	says "another column under that name" "already exists" "$(app -c "alter table public.lost rename column note to gone" || true)"
+	is "columns of the table on both servers after the three" "$(on h -c "select 2 * (count(*) - 1) from pg_attribute where attrelid = 'public.plain_lost'::regclass and attnum > 0 and not attisdropped")" \
+		"$(for n in h l; do on $n -c "select count(*) from pg_attribute where attrelid = 'public.lost'::regclass and attnum > 0 and not attisdropped"; done | paste -sd+ - | bc)"
 	# Each command as it is told, on the server it is told for.
 	while IFS='|' read -r -u 3 node command; do [ -z "$command" ] || on "$([ "$node" = 1 ] && echo h || echo l)" -c "$command"; done 3<<<"$left"
 	is "after the told commands, pieces that still have it" 0 "$(for n in h l; do on $n -c "select count(*) from pg_inherits i join pg_attribute a on a.attrelid = i.inhrelid and a.attname = 'gone' and not a.attisdropped where i.inhparent = 'public.lost'::regclass"; done | paste -sd+ - | bc)"
+	for n in lost plain_lost; do [ $n = lost ] || change -c "alter table public.$n drop column gone"; change -c "alter table public.$n add column gone text"; done
+	is "after the told commands that column can be added, and is empty" "$(app -c "select count(gone) from public.plain_lost")" "$(app -c "select count(gone) from public.lost")"
 	checks kept
 	checks lost
 fi
 echo "== split under this version"
 split fresh
 checks fresh
+echo "== a table with no row on the second server"
+change -c "create table public.near (id bigint primary key, note text)" -c "insert into public.near select g, 'x' from generate_series(1, 200) g"
+must '{"op":"keyspace.create","name":"k_near","key_type":"bigint","ranges":1,"nodes":[1]}'
+must '{"op":"table.distribute","table":"public.near","column":"id","keyspace":"k_near"}'
+says "a change of it" "The server l has no rows of public.near yet" "$(app -c "alter table public.near drop column note" || true)"
+is "a change that asks IF EXISTS goes through, as before" "" "$(app -c "alter table if exists public.near add column a int" | grep -v '^NOTICE:' || true)"
+must "{\"op\":\"rebalance\",\"keyspace\":\"k_near\",\"nodes\":[1,$L]}"
+is "with rows there the change goes through" "" "$(app -c "alter table public.near drop column note" || true)"
 "$engine" logs $run-r > "$work/router.log" 2>&1
 [ $bad = 0 ] && echo "it-drop-column on ${PG:-19}: like a plain table" || echo "it-drop-column on ${PG:-19}: RED (the router's log: $work/router.log)"
 exit $bad

@@ -43,6 +43,16 @@ pub fn parse(sql: &str) -> pg_query::Result<pg_query::ParseResult> {
 	})
 }
 
+/// For tests: whether the body of a `DO` block of ours (`do $x$ … $x$`) is PL/pgSQL.
+#[cfg(test)]
+pub fn do_block(sql: &str) -> pg_query::Result<()> {
+	let body = sql.strip_prefix("do ").expect("a DO block");
+	pg_query::parse_plpgsql(&format!(
+		"create function f() returns void language plpgsql as {body}"
+	))
+	.map(|_| ())
+}
+
 /// Whether reading the text takes so long that it waits its turn (`turns.rs`).
 pub fn takes_long(sql: &str) -> bool {
 	sql.len() > LONG || sql.len() > SHORT && read_again(sql, SLOW) > SLOW

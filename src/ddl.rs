@@ -72,6 +72,19 @@ pub fn index_ref(r: &RelationName) -> String {
 	format!("{}.{}", quote_ident(&r.schema), quote_ident(&r.table))
 }
 
+/// Whether a schema change passes over a table that isn't there (`IF EXISTS`), as Postgres reads it.
+pub fn allows_missing(sql: &str) -> bool {
+	let node = (crate::parse::parse(sql).ok())
+		.and_then(|p| p.protobuf.stmts.first()?.stmt.as_deref()?.node.clone());
+	match node {
+		Some(NodeEnum::AlterTableStmt(s)) => s.missing_ok,
+		Some(NodeEnum::RenameStmt(s)) => s.missing_ok,
+		Some(NodeEnum::DropStmt(s)) => s.missing_ok,
+		Some(NodeEnum::AlterObjectSchemaStmt(s)) => s.missing_ok,
+		_ => false,
+	}
+}
+
 /// The nodes a target means: the home node, or every node a write may reach
 /// (`twopc::writable_nodes`). A joining node, a physical standby among them, is never one: a
 /// standby gets the change by replaying its source, and a node add creates what it needs.
@@ -1068,6 +1081,27 @@ mod tests {
 
 	fn refused(d: &DdlPlan) -> bool {
 		matches!(d, DdlPlan::Refuse(_))
+	}
+
+	#[test]
+	fn if_exists_is_seen_in_every_form() {
+		for sql in [
+			"alter table if exists app.orders add column c int",
+			"alter table if exists app.orders rename column a to b",
+			"drop table if exists app.orders",
+			"drop trigger if exists t on app.orders",
+			"alter table if exists app.orders set schema other",
+		] {
+			assert!(allows_missing(sql), "{sql}");
+		}
+		for sql in [
+			"alter table app.orders add column if not exists c int",
+			"alter table app.orders drop column if exists c",
+			"create index if not exists i on app.orders (a)",
+			"drop table app.orders",
+		] {
+			assert!(!allows_missing(sql), "{sql}");
+		}
 	}
 
 	#[test]
