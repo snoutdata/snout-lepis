@@ -2,6 +2,20 @@
 
 Changes that matter to people who run Lepis themselves, by date.
 
+## 2026-12-28
+
+**Security update. Please build Lepis again soon, also if you have one server.**
+
+- **Very long statements are limited,** so one client can't slow down the others. A statement with many thousand operator
+  signs or comments in a row, with no space between them, is now refused with 54001. Put spaces between them.
+- **Roles and settings made with `SET` behave as on Postgres,** also when they are sent together with other statements.
+- **Lepis's own sessions have a fixed `search_path`.** They use `pg_catalog` alone, whatever path the database has. Your
+  checks, generated columns, indexes and triggers keep the path they had.
+- **If you run Lepis yourself and a superuser made an event trigger in your database:** while Lepis works on your
+  tables, its function finds names in `public` only when they are written with their schema. Otherwise the job stops
+  with "does not exist". To fix it, give the function a path of its own:
+  `alter function your_function() set search_path = public`.
+
 ## 2026-12-27
 
 **Security fixes. If you built Lepis before this date, please build it again, also if you have one server.**
