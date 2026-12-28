@@ -835,9 +835,13 @@ pub async fn reconcile(app: &std::sync::Arc<crate::server::App>, h: &mut Pg) -> 
 				// Each in a transaction of its own: NODE_TABLES_LOCK is held only while the
 				// tables are made, and one table's publications never wait on another's.
 				pg.simple(&node_tables_sql()).await?;
+				let mut left = Vec::new();
 				for t in &tables {
 					pg.simple(&crate::chunk::mirror_all_sql(t)).await?;
+					pg.simple(&crate::chunk::inherited_all_sql(t)).await?;
+					left.extend(pg.simple(&crate::chunk::left_behind_sql(t)).await?);
 				}
+				note_left_behind(h, n, &left).await?;
 				Ok::<bool, OpError>(true)
 			}
 			.await;
@@ -852,6 +856,60 @@ pub async fn reconcile(app: &std::sync::Arc<crate::server::App>, h: &mut Pg) -> 
 		}
 	}
 	done
+}
+
+/// Notes on the home (`lepis.chunk_left`, which the status lists) what an old schema change left in a
+/// node's chunk tables (`chunk::left_behind_sql`), and logs what is new; what is gone is taken off.
+async fn note_left_behind(
+	h: &mut Pg,
+	n: &crate::catalog::Node,
+	left: &[Vec<Option<String>>],
+) -> Result<(), OpError> {
+	let cell = |r: &[Option<String>], i: usize| {
+		quote_literal(r.get(i).and_then(Option::as_deref).unwrap_or_default())
+	};
+	let values: Vec<String> = left
+		.iter()
+		.map(|r| {
+			let c: Vec<String> = (0..4).map(|i| cell(r, i)).collect();
+			format!("({})", c.join(", "))
+		})
+		.collect();
+	let there = h
+		.value("select to_regclass('lepis.chunk_left') is not null", &[])
+		.await?;
+	if values.is_empty() {
+		if there.as_deref() == Some("t") {
+			h.simple(&format!(
+				"delete from lepis.chunk_left where node_id = {}",
+				n.id.0
+			))
+			.await?;
+		}
+		return Ok(());
+	}
+	let new = h
+		.simple(&format!(
+			"create table if not exists lepis.chunk_left (node_id int not null, chunk text not null, what text not null, command text not null, of_table text not null, \
+				since timestamptz not null default now(), primary key (node_id, chunk, what)); \
+			delete from lepis.chunk_left where node_id = {id} and (chunk, what, command, of_table) not in (values {v}); \
+			insert into lepis.chunk_left (node_id, chunk, what, command, of_table) select {id}, * from (values {v}) x (chunk, what, command, of_table) \
+				on conflict do nothing returning chunk, what, command",
+			id = n.id.0,
+			v = values.join(", ")
+		))
+		.await?;
+	for r in new {
+		let cell = |i: usize| r.get(i).cloned().flatten().unwrap_or_default();
+		tracing::warn!(
+			node = %n.name,
+			chunk = cell(0),
+			"a chunk table still has what its table no longer has, from a schema change before this version: {}. To take it away, run on that server: {}",
+			cell(1),
+			cell(2)
+		);
+	}
+	Ok(())
 }
 
 #[cfg(test)]

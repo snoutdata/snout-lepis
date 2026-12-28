@@ -765,9 +765,32 @@ pub async fn status(h: &mut Pg) -> Result<Value, OpError> {
 			.cloned()
 			.unwrap_or_else(|| json!({}));
 	}
+	// What an old schema change left in chunk tables (`ops::stream::reconcile`).
+	let noted = h
+		.value(
+			"select (to_regclass('lepis.chunk_left') is not null)::text",
+			&[],
+		)
+		.await?;
+	let chunk_left: Vec<Value> = if noted.as_deref() == Some("true") {
+		h.query(
+			"select node_id::text, chunk, what, since::text, command, of_table from lepis.chunk_left order by node_id, chunk, what",
+			&[],
+		)
+		.await?
+		.iter()
+		.map(|r| {
+			let cell = |i: usize| r.get(i).cloned().flatten().unwrap_or_default();
+			json!({"node": cell(0).parse::<i64>().unwrap_or(0), "chunk": cell(1), "what": cell(2), "since": cell(3), "command": cell(4), "table": cell(5)})
+		})
+		.collect()
+	} else {
+		Vec::new()
+	};
 	Ok(json!({
 		"catalog": true,
 		"features": crate::ops::spec::FEATURES,
+		"chunk_left": chunk_left,
 		"epoch": c.epoch,
 		"settings": Settings::from_json(&settings, &Value::Null).to_json(),
 		"advice_settings": AdviceSettings::from_json(&settings).to_json(),

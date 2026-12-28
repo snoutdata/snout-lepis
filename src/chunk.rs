@@ -466,12 +466,77 @@ pub fn mirror_trigger_sql() -> String {
 	)
 }
 
-/// The chunk joins the shell: from here node-local SQL on the shell sees its rows.
+/// The chunk joins the shell: from here node-local SQL on the shell sees its rows, and what the shell
+/// gives it is the shell's to take away (`inherited_sql`).
 pub fn attach_sql(shell: &RelationName, number: u32) -> String {
+	let c = qualified(&chunk_relation(shell, number));
 	format!(
-		"alter table {} inherit {}",
-		qualified(&chunk_relation(shell, number)),
-		qualified(shell)
+		"alter table {c} inherit {}; {}",
+		qualified(shell),
+		inherited_sql(&c)
+	)
+}
+
+/// A table that left its parent (`create_sql`'s NO INHERIT) has its columns, NOT NULLs and CHECKs as its
+/// own from then on, also once it is attached again: a DROP COLUMN, DROP NOT NULL or DROP CONSTRAINT on
+/// the shell would leave them in the chunk, and an insert there would fail. No statement takes that mark
+/// off, so it is done in the catalog, as `pg_dump --binary-upgrade` does, by Lepis's own superuser. Only
+/// what the parent has too is touched, never the chunk's fence (`lepis_owns`).
+fn inherited_sql(chunk: &str) -> String {
+	let c = crate::catalog::quote_literal(chunk);
+	format!(
+		"do $lepis_inherited$ begin \
+		if (select rolsuper from pg_catalog.pg_roles where rolname = current_user) then \
+			update pg_catalog.pg_attribute set attislocal = false \
+				where attrelid = {c}::regclass and attislocal and attinhcount > 0; \
+			update pg_catalog.pg_constraint set conislocal = false \
+				where conrelid = {c}::regclass and conislocal and coninhcount > 0; \
+		end if; end $lepis_inherited$"
+	)
+}
+
+/// `inherited_sql` for the chunks of `shell` made before it was done at the attach, each under a lock
+/// that keeps a schema change out for that moment; one that is busy waits for the next round.
+pub fn inherited_all_sql(shell: &RelationName) -> String {
+	let s = crate::catalog::quote_literal(&qualified(shell));
+	format!(
+		"do $lepis_inherited_all$ declare c record; begin \
+		if not (select rolsuper from pg_catalog.pg_roles where rolname = current_user) then return; end if; \
+		perform set_config('lock_timeout', '1s', true); \
+		for c in select k.oid, k.oid::regclass::text as name from pg_inherits i join pg_class k on k.oid = i.inhrelid \
+			where i.inhparent = to_regclass({s}) and k.relkind = 'r' and k.relname ~ '_c[0-9]{{3,}}$' \
+			and (exists (select from pg_attribute a where a.attrelid = k.oid and a.attislocal and a.attinhcount > 0) \
+				or exists (select from pg_constraint o where o.conrelid = k.oid and o.conislocal and o.coninhcount > 0)) \
+			order by k.relname \
+		loop begin \
+			execute format('lock table only %s in share update exclusive mode', c.name); \
+			update pg_catalog.pg_attribute set attislocal = false where attrelid = c.oid and attislocal and attinhcount > 0; \
+			update pg_catalog.pg_constraint set conislocal = false where conrelid = c.oid and conislocal and coninhcount > 0; \
+		exception when lock_not_available then null; end; end loop; end $lepis_inherited_all$"
+	)
+}
+
+/// What a schema change from before left in the chunks of `shell` that the shell no longer has: (chunk,
+/// what, the statement that takes it away there, the table). Only told: taking a column away deletes its values,
+/// which is the owner's to decide.
+pub fn left_behind_sql(shell: &RelationName) -> String {
+	let s = crate::catalog::quote_literal(&qualified(shell));
+	let t = crate::catalog::quote_literal(&shell.to_string());
+	format!(
+		"with c as (select k.oid, k.oid::regclass::text as name from pg_inherits i join pg_class k on k.oid = i.inhrelid \
+			where i.inhparent = to_regclass({s}) and k.relkind = 'r' and k.relname ~ '_c[0-9]{{3,}}$'), \
+		a as (select c.oid, c.name, a.attname, a.attnotnull, p.attname is not null as there, coalesce(p.attnotnull, false) as there_not_null \
+			from c join pg_attribute a on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped \
+			left join pg_attribute p on p.attrelid = to_regclass({s}) and p.attname = a.attname and p.attnum > 0 and not p.attisdropped) \
+		select name, 'column ' || quote_ident(attname) || case when attnotnull then ' (not null)' else '' end, \
+			'alter table ' || name || ' drop column ' || quote_ident(attname), {t} from a where not there \
+		union all select name, 'not null of ' || quote_ident(attname), \
+			'alter table ' || name || ' alter column ' || quote_ident(attname) || ' drop not null', {t} from a where there and attnotnull and not there_not_null \
+		union all select c.name, 'check ' || quote_ident(o.conname), \
+			'alter table ' || c.name || ' drop constraint ' || quote_ident(o.conname), {t} from c join pg_constraint o on o.conrelid = c.oid \
+			and o.contype = 'c' and o.conname <> 'lepis_owns' \
+			where not exists (select from pg_constraint p where p.conrelid = to_regclass({s}) and p.contype = 'c' and p.conname = o.conname) \
+		order by 1, 2"
 	)
 }
 

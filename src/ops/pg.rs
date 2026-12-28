@@ -347,7 +347,8 @@ fn holder_pid(message: &str) -> Option<i32> {
 }
 
 /// The table a statement writes rows of, by its text, when that is not Lepis's own bookkeeping
-/// (schemas `lepis` and `lepis_move`, `lepis_…` temporary tables): INSERT INTO, DELETE FROM,
+/// (schemas `lepis` and `lepis_move`, `lepis_…` temporary tables) nor Postgres's (`pg_catalog.…`, which no
+/// publication can hold): INSERT INTO, DELETE FROM,
 /// UPDATE … SET, TRUNCATE, MERGE INTO, COPY … FROM. A statement a DO block builds with format()
 /// is not seen; its literal text is. What the debug check of `own_writes` reads.
 #[cfg_attr(not(debug_assertions), allow(dead_code))]
@@ -387,6 +388,7 @@ fn writes_rows(sql: &str) -> Option<String> {
 				|| t.starts_with("lepis_move.")
 				|| t.starts_with("lepis_")
 				|| t.starts_with("pg_temp")
+				|| t.starts_with("pg_catalog.")
 				|| t.starts_with('%')
 				|| t.starts_with('$')
 				|| t.starts_with('{');
@@ -691,6 +693,8 @@ mod tests {
 			// A comment's words, and a chunk's publication mirror (finding 2's attach).
 			"-- the chunk's copy of that index (once\n-- made). select 1 from pg_class",
 			&crate::chunk::mirror_sql(&crate::ops::relation_name("app.t").unwrap(), 3),
+			// The marks of an attached chunk's columns, in Postgres's catalog.
+			&crate::chunk::attach_sql(&crate::ops::relation_name("app.t").unwrap(), 3),
 			"copy (select * from t) to stdout",
 			"select * from t for update",
 			"alter table t replica identity full",
