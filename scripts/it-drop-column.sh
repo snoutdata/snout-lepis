@@ -16,6 +16,12 @@ ended=no
 # Stopped on its way, by a time limit or a failed step, is no answer and never exit 0.
 finish() {
 	local e=$?
+	if [ $ended = no ]; then
+		# What it was at: the last jobs with their times, and the router's log.
+		"$engine" logs $run-r > "$work/router.log" 2>&1
+		"$engine" exec $run-h psql -X -q -At -U postgres -d app -c "select 'job ' || id || ' ' || op || ' ' || state || ' ' || round(extract(epoch from coalesce(finished_at, now()) - created_at)::numeric, 1) || ' s' || coalesce(' ' || left(error, 160), '') from lepis.job order by id desc limit 6" 2>&1
+		echo "the router's log: $work/router.log"
+	fi
 	"$engine" rm -fv $run-h $run-l $run-r >/dev/null 2>&1; "$engine" network rm $net >/dev/null 2>&1
 	[ $ended = yes ] || { echo "NO ANSWER: stopped before its end, after $SECONDS s"; [ $e != 0 ] || e=3; }
 	exit $e
