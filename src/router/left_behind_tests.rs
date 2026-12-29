@@ -45,9 +45,11 @@ fn changes(r: &Router, change: impl Fn(&mut Catalog)) {
 	r.app.set_catalog(Some(c));
 }
 
-/// `node.remove` keeps the server in the catalog, as a removed one.
+/// The change `node.remove` makes (ops/plan.rs): the server stays in the catalog, as a removed one.
 fn is_removed(c: &mut Catalog) {
-	c.nodes.get_mut(&NodeId(2)).unwrap().state = crate::catalog::NodeState::Removed;
+	let (node, state) = (NodeId(2), crate::catalog::NodeState::Removed);
+	let change = crate::ops::Change::NodeState { node, state };
+	change.apply(c).unwrap();
 }
 
 #[tokio::test]
