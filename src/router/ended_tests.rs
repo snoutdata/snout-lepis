@@ -156,6 +156,29 @@ async fn a_cancel_soon_after_the_catalog_came_can_be_its_switchs_and_later_nobod
 	assert_eq!(r.ended_by(&m, r.home(), since).await, EndedBy::Other);
 }
 
+/// A router that stood still has the cancel before the catalog. Planned by the old one a write would miss a server.
+#[tokio::test]
+async fn a_statement_a_switch_cancelled_waits_for_that_switchs_catalog_or_does_not_run_again() {
+	let r = &on_two_servers(4, 910_010);
+	let soon = |ms| tokio::time::Instant::now() + Duration::from_millis(ms);
+	// Newer than the one it was planned by (1), and not the newest.
+	let by = ended::by_switch(&r.app, 5, soon(50)).await;
+	assert_eq!(by, EndedBy::Unknown);
+	let cancelled = error("57014", CANCELLED[0]);
+	assert_eq!(told(r, &cancelled, by), is("40001", false));
+	assert_eq!(ended::by_switch(&r.app, 4, soon(0)).await, EndedBy::Switch);
+	// It comes while the statement waits.
+	let app = r.app.clone();
+	let wait = tokio::spawn(async move { ended::by_switch(&app, 5, soon(5_000)).await });
+	tokio::time::sleep(Duration::from_millis(50)).await;
+	assert!(!wait.is_finished());
+	r.app.set_catalog(Some(Catalog {
+		epoch: 5,
+		..Default::default()
+	}));
+	assert_eq!(wait.await.unwrap(), EndedBy::Switch);
+}
+
 #[tokio::test]
 async fn what_its_client_cancelled_is_the_clients_whatever_moved_meanwhile() {
 	let m = error("57014", CANCELLED[0]);
