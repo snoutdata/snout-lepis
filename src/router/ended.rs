@@ -32,11 +32,15 @@ const ASK_FOR: Duration = Duration::from_secs(2);
 /// here and a server under load, and for a job with an `ack_timeout_ms` of its own, which the router doesn't know.
 const AFTER_ACKS: Duration = Duration::from_secs(28);
 
-/// Whether a switch cancelled session $1 in the last $2 ms. A row explains one cancel: it is taken out. A process id is
-/// given out again, so the session's beginning has to fit too.
+/// Whether a switch cancelled what session $1 ran last, or anything of it in the last $2 microseconds. A row explains
+/// one cancel: it is taken out. A process id is given out again, so the session's beginning has to fit too.
+///
+/// A row is written while the statement waits, so one from before the statement is another's. The first comparison is
+/// between two times of that server's; the second is for where this router has sent its ROLLBACK there meanwhile.
 const ASK_SQL: &str = "with mine as (delete from lepis_move.cancelled c using pg_catalog.pg_stat_get_activity($1::int) a \
-	where c.pid = $1::int and a.backend_start = c.begun returning c.at) \
-	select (exists (select from mine where at >= pg_catalog.clock_timestamp() - $2::int8 * interval '1 millisecond'))::text";
+	where c.pid = $1::int and a.backend_start = c.begun returning c.at, a.query_start) \
+	select (exists (select from mine where at >= query_start \
+	or at >= pg_catalog.clock_timestamp() - $2::int8 * interval '1 microsecond'))::text";
 
 /// The newest catalog's number, on the main server. Asked after the cancel, so it is the switch's or a later one: a
 /// switch writes the catalog before it cancels.
@@ -132,12 +136,10 @@ async fn asked(
 	pid: i32,
 	since: Instant,
 ) -> Result<Option<i64>, OpError> {
-	let ms = since.elapsed().as_millis().to_string();
-	let mine = [pid.to_string(), ms];
 	// On the main server both in one question.
 	let both = format!("{ASK_SQL}, ({EPOCH_SQL})");
 	let sql = if node == home { &both } else { ASK_SQL };
-	let mut row = match ask(&app, &c, node, sql, &[&mine[0], &mine[1]]).await {
+	let mut row = match ask(&app, &c, node, sql, Some((pid, since))).await {
 		Ok(row) => row.into_iter(),
 		// No switch of this version has been on that server.
 		Err(e) if e.is("42P01") || e.is("3F000") => return Ok(None),
@@ -149,7 +151,7 @@ async fn asked(
 	let epoch = match row.next() {
 		Some(epoch) => epoch,
 		None => {
-			let row = ask(&app, &c, home, EPOCH_SQL, &[]).await?;
+			let row = ask(&app, &c, home, EPOCH_SQL, None).await?;
 			row.into_iter().next().flatten()
 		}
 	};
@@ -157,13 +159,15 @@ async fn asked(
 		.ok_or_else(|| OpError::new("the main server has no catalog"))
 }
 
-/// The first row of an answer, over the one session that asks on `node`.
+/// The first row of an answer, over the one session that asks on `node`. `of`: the session asked about, and since when
+/// its statement is on its way. How long that is, is measured last: a wait for the turn or for the sign-in would make
+/// the statement look younger than it is, and what the switch wrote down older.
 async fn ask(
 	app: &Arc<App>,
 	c: &Catalog,
 	node: NodeId,
 	sql: &str,
-	params: &[&str],
+	of: Option<(i32, Instant)>,
 ) -> Result<Vec<Option<String>>, OpError> {
 	let seat = {
 		let mut all = app.askers.lock().unwrap_or_else(|e| e.into_inner());
@@ -179,7 +183,13 @@ async fn ask(
 			pg
 		}
 	};
-	let r = pg.query(sql, params).await;
+	let r = match of {
+		Some((pid, since)) => {
+			let age = since.elapsed().as_micros().to_string();
+			pg.query(sql, &[&pid.to_string(), &age]).await
+		}
+		None => pg.query(sql, &[]).await,
+	};
 	// The map's, this one's, and those who wait.
 	if r.is_ok() && Arc::strong_count(&seat) > 2 {
 		*kept = Some(pg);
