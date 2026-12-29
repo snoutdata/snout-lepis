@@ -28,6 +28,7 @@ pub mod check;
 pub mod chunkmove;
 pub mod engine;
 pub mod failover;
+pub mod floor;
 pub mod pg;
 pub mod physical;
 pub mod plan;

@@ -301,6 +301,7 @@ pub async fn run(cx: &mut StepCtx, h: &mut Pg, step: &Step) -> Result<(), OpErro
 		}
 		Step::Fences { keyspace } => fences(cx, h, keyspace).await,
 		Step::TableDrop { node, table } => {
+			super::floor::table(cx, h, table, *node, "dropping a table").await?;
 			let c = load_catalog(h).await?;
 			let mut pg = connect_node(&cx.app, &c, *node).await?;
 			pg.simple(&format!("drop table if exists {}", qualified(table)))

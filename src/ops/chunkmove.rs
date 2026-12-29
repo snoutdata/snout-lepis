@@ -107,6 +107,21 @@ impl Work {
 		}
 	}
 
+	/// Every chunk table the move fills and a rollback drops, with its server: those that go to a
+	/// target, there, and those the source builds, on the source.
+	fn made(&self, source: NodeId) -> Vec<(RelationName, u32, NodeId)> {
+		let there = (self.moves.iter()).flat_map(|(&n, nums)| nums.iter().map(move |&c| (c, n)));
+		let here = if self.local() {
+			self.building()
+		} else {
+			Vec::new()
+		};
+		let all: Vec<(u32, NodeId)> = there.chain(here.into_iter().map(|c| (c, source))).collect();
+		(self.tables.iter())
+			.flat_map(|rel| all.iter().map(|&(c, n)| (rel.clone(), c, n)))
+			.collect()
+	}
+
 	fn moved(&self) -> Vec<u32> {
 		let mut v: Vec<u32> = self.moves.values().flatten().copied().collect();
 		v.sort_unstable();
@@ -520,6 +535,7 @@ async fn prepare(cx: &mut StepCtx, h: &mut Pg, t: &TransferSpec) -> Result<(), O
 	if !w.local() && w.moves.is_empty() {
 		return cx.save(h, json!({"phase": "noop"})).await;
 	}
+	super::floor::chunks(cx, h, &w.made(t.source), "a move's start").await?;
 	let mut src = connect_node(&cx.app, &before, t.source).await?;
 	src.own_writes().await?;
 	let sv = version(&mut src).await?;
@@ -620,6 +636,7 @@ async fn prepare(cx: &mut StepCtx, h: &mut Pg, t: &TransferSpec) -> Result<(), O
 		pg.simple(MARK_SQL).await?;
 		let tv = version(&mut pg).await?;
 		if !ready {
+			super::floor::chunks(cx, h, &w.made(t.source), "emptying a target's chunks").await?;
 			pg.simple(&format!("set lock_timeout = '{PREPARE_LOCK}'"))
 				.await?;
 			for (i, rel) in w.tables.iter().enumerate() {
@@ -675,6 +692,7 @@ async fn prepare(cx: &mut StepCtx, h: &mut Pg, t: &TransferSpec) -> Result<(), O
 	}
 
 	if w.local() {
+		super::floor::chunks(cx, h, &w.made(t.source), "filling the source's chunks").await?;
 		fill(cx, h, &mut src, &w, &ks, sv).await?;
 		while replay(cx, &mut src, &w, &before).await? > REPLAY_SETTLED {
 			if cx.cancelling(h).await? {
@@ -1068,6 +1086,7 @@ async fn replay_in(
 
 async fn sync(cx: &mut StepCtx, h: &mut Pg, t: &TransferSpec) -> Result<(), OpError> {
 	let w = work(cx)?;
+	super::floor::chunks(cx, h, &w.made(t.source), "following a copy").await?;
 	let c = load_catalog(h).await?;
 	let mut src = connect_node(&cx.app, &c, t.source).await?;
 	let mut targets = Vec::new();
@@ -1322,6 +1341,7 @@ async fn try_cutover(
 ) -> Result<Attempt, OpError> {
 	let s = cx.settings;
 	let w = work(cx)?;
+	super::floor::chunks(cx, h, &w.made(t.source), "a switch").await?;
 	let c = load_catalog(h).await?;
 	let mut lock = connect_node(&cx.app, &c, t.source).await?;
 	let mut side = connect_node(&cx.app, &c, t.source).await?;
@@ -1892,6 +1912,7 @@ async fn cleanup(cx: &mut StepCtx, h: &mut Pg, t: &TransferSpec) -> Result<(), O
 async fn rollback(cx: &mut StepCtx, h: &mut Pg, t: &TransferSpec) -> Result<(), OpError> {
 	teardown(cx, h, t, "rolling_back").await?;
 	let w = work(cx)?;
+	super::floor::chunks(cx, h, &w.made(t.source), "a rollback's drop").await?;
 	let c = load_catalog(h).await?;
 	for (&n, nums) in &w.moves {
 		let mut pg = connect_node(&cx.app, &c, n).await?;
@@ -1974,6 +1995,88 @@ mod tests {
 		ks.chunks = chunk::chunks_for(chunks, &ks).unwrap();
 		c.keyspaces.insert("k".into(), ks);
 		c
+	}
+
+	/// What a move, a split and a table put in chunks make: none of it lives where it is made
+	/// before the switch, and all of it does once the catalog has the change (`floor.rs`).
+	#[test]
+	fn what_a_move_makes_lives_there_only_once_it_has_switched() {
+		use super::super::Change;
+		let mut c = catalog(2, 4);
+		c.relations.insert(
+			rel("t"),
+			RelationKind::Sharded {
+				keyspace: "k".into(),
+				key_column: "id".into(),
+			},
+		);
+		let mut chunked = c.clone();
+		chunked.chunked.insert(rel("t"));
+		let ks = &c.keyspaces["k"];
+		let (lo, hi) = (ks.ranges[0].lo, ks.ranges[0].hi);
+		let old = ks.chunks[0];
+		let (a, b) = chunk::split(old, 8).unwrap();
+		let mut halves: Vec<Chunk> = ks.chunks[1..].to_vec();
+		halves.extend([Chunk { number: 7, ..a }, b]);
+		halves.sort_by_key(|x| x.lo);
+		let cases = [
+			(
+				"a move",
+				&chunked,
+				Change::RangeOwner {
+					keyspace: "k".into(),
+					lo,
+					hi,
+					to: NodeId(2),
+				},
+			),
+			(
+				"a split",
+				&chunked,
+				Change::Chunks {
+					keyspace: "k".into(),
+					chunks: halves,
+				},
+			),
+			(
+				"a table put in chunks",
+				&c,
+				Change::Chunked {
+					name: rel("t"),
+					chunked: true,
+				},
+			),
+		];
+		for (what, before, change) in cases {
+			let t = TransferSpec {
+				source: NodeId(1),
+				targets: vec![NodeId(2)],
+				tables: vec![rel("t")],
+				change,
+			};
+			let mut after = before.clone();
+			t.change.apply(&mut after).unwrap();
+			let made = plan_work(before, &after, &t).unwrap().made(t.source);
+			assert!(made.len() >= 2, "{what}: {made:?}");
+			let live = |c: &Catalog| {
+				(made.iter())
+					.filter(|(r, number, n)| super::super::floor::chunk_lives(c, r, *number, *n))
+					.count()
+			};
+			assert_eq!(live(before), 0, "{what}, before the switch: {made:?}");
+			let kept = made.iter().filter(|(_, number, n)| {
+				after.keyspaces["k"].owner_of_hash(
+					after.keyspaces["k"]
+						.chunks
+						.iter()
+						.find(|x| x.number == *number)
+						.unwrap()
+						.lo,
+				) == *n
+			});
+			assert_eq!(live(&after), kept.count(), "{what}, after it: {made:?}");
+			assert!(live(&after) >= 2, "{what}, after it: {made:?}");
+		}
 	}
 
 	#[test]

@@ -775,6 +775,7 @@ async fn fallback(cx: &mut StepCtx, h: &mut Pg, t: &TransferSpec) -> Result<(), 
 	let mut stale = Vec::new();
 	for rel in &t.tables {
 		if !c.chunked.contains(rel) && super::schema::exists(&mut dst, rel).await? {
+			super::floor::table(cx, h, rel, target, "emptying a promoted standby").await?;
 			stale.push((rel.clone(), "true".to_string()));
 		}
 	}

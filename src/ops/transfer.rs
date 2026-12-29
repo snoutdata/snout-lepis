@@ -226,6 +226,9 @@ async fn prepare(cx: &mut StepCtx, h: &mut Pg, t: &TransferSpec) -> Result<(), O
 			if !ready && !made {
 				if p.managed {
 					// Rows of the slice on a node that does not own them are old copies.
+					let slice = (rel, p.slice_target.as_str());
+					super::floor::rows(cx, &before, pg, slice, n, "emptying a target's slice")
+						.await?;
 					stale.push((rel.clone(), p.slice_target.clone()));
 				} else if super::steps::distributing(&before, rel)
 					&& super::steps::cloned(h, n, &mut src, pg).await?
@@ -1032,6 +1035,17 @@ async fn rollback(cx: &mut StepCtx, h: &mut Pg, t: &TransferSpec) -> Result<(), 
 async fn undo(cx: &mut StepCtx, h: &mut Pg, t: &TransferSpec) -> Result<(), OpError> {
 	teardown(cx, h, t, "rolling_back").await?;
 	let c = load_catalog(h).await?;
+	// All of it is looked at before any of it is touched, the fences too.
+	for &n in &t.targets {
+		let mut pg = connect_node(&cx.app, &c, n).await?;
+		for rel in &t.tables {
+			if schema::exists(&mut pg, rel).await? {
+				let p = plan_from(cx, n, rel);
+				let slice = (rel, p.slice_target.as_str());
+				super::floor::rows(cx, &c, &mut pg, slice, n, "a rollback's delete").await?;
+			}
+		}
+	}
 	for &n in &t.targets {
 		let mut pg = connect_node(&cx.app, &c, n).await?;
 		let mut items = Vec::new();
