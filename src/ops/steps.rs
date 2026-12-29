@@ -519,7 +519,7 @@ pub async fn refuse_own_rows(
 	Err(OpError::refused(
 		Kind::TableHasRows,
 		format!(
-			"{name} already has rows of its own in {rel}, and this cluster has a table of that name. Nothing was changed. Rename that table on {name}, then add the server again.",
+			"{name} already has rows of its own in {rel}, and this cluster has a table of that name. Nothing was changed. Move that table to another schema on {name}, then add the server again.",
 			name = spec.name
 		),
 	))
