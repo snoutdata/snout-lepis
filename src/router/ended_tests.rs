@@ -162,11 +162,27 @@ async fn what_has_not_run_is_planned_again_by_the_newer_catalog_and_not_for_ever
 	r.app.set_catalog(Some(with_home(2)));
 	assert!(r.planned_by_old());
 	let batch = vec![Message::new(b'Q', b"insert into t values (1)\0".to_vec())];
+	let since = Instant::now();
+	r.out.extend_from_slice(b"the answer before");
+	let heard = r.out.len();
 	for n in 1..=REPLAN_TRIES {
-		assert!(r.turn_back(&batch));
-		assert_eq!((r.turned_back, r.queued.len()), (n, 1));
+		// A notice of a try that is undone.
+		put_message(&mut r.out, &Message::new(b'N', b"SNOTICE\0\0".to_vec()));
+		assert!(r.turn_back(&batch, since, heard));
+		assert_eq!((r.turned.times, r.queued.len()), (n, 1));
 		assert_eq!(r.queued.pop_front().unwrap()[0].body, batch[0].body);
+		assert_eq!(r.out, b"the answer before");
 	}
-	assert!(!r.turn_back(&batch));
+	assert!(!r.turn_back(&batch, since, heard));
 	assert!(r.queued.is_empty(), "its client hears that it should retry");
+}
+
+#[tokio::test]
+async fn what_its_client_cancelled_between_two_tries_does_not_run_again() {
+	let mut r = session(1, 910_008);
+	let since = Instant::now();
+	assert!(r.turn_back(&[], since, 0));
+	crate::cancel::note(910_008);
+	let e = r.begin_sql().await.unwrap().unwrap_err();
+	assert_eq!(ended::code_of(&e).as_deref(), Some("57014"));
 }

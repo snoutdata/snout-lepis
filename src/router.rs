@@ -54,6 +54,7 @@ use crate::server::App;
 use crate::twopc;
 use crate::wire::{self, Body, ErrorFields, Message, WireError};
 
+mod again;
 mod block;
 mod ended;
 mod join_exec;
@@ -247,8 +248,8 @@ pub struct Router {
 	search_path_dirty: bool,
 	/// The first of `queued` waits until nothing is under way (`Plan::Later`).
 	put_back: bool,
-	/// How often the first of `queued` was planned again before any of it ran (`turn_back`).
-	turned_back: u8,
+	/// The first of `queued` was put back before any of it stood (`again.rs`).
+	turned: again::Turned,
 	inflight: VecDeque<InFlight>,
 	/// Complete batches waiting for their turn.
 	queued: VecDeque<Vec<Message>>,
@@ -395,7 +396,7 @@ impl Router {
 			tls: Default::default(),
 			search_path_dirty: true,
 			put_back: false,
-			turned_back: 0,
+			turned: Default::default(),
 			inflight: VecDeque::new(),
 			queued: VecDeque::new(),
 			batch: Vec::new(),
@@ -1145,7 +1146,7 @@ impl Router {
 		if again.is_none() {
 			self.replan_tries = 0;
 		}
-		let turned = self.turned_back;
+		let turned = self.turned.times;
 		match (self.execute(plan, batch).await, kept, target) {
 			(Ok(()), Some((primary, batch)), _) => {
 				if let Some(f) = self.inflight.back_mut() {
@@ -1180,10 +1181,10 @@ impl Router {
 			}
 			(Err(e), _, _) => return Err(e),
 		}
-		if self.turned_back > turned {
+		if self.turned.times > turned {
 			return Ok(true);
 		}
-		self.turned_back = 0;
+		self.turned = Default::default();
 		if self.inflight.is_empty() {
 			self.answered_here().await?;
 		}
@@ -1938,7 +1939,9 @@ impl Router {
 	async fn plan_settled(&mut self, batch: &[Message]) -> Result<Plan, WireError> {
 		let mut p = self.plan_once(batch).await?;
 		if let Plan::NeedIndexOwners(names) = &p {
-			self.learn_index_owners(names.clone()).await?;
+			if let Some(e) = self.learn_index_owners(names.clone()).await? {
+				return Ok(Plan::Refuse(as_refusal(&e)));
+			}
 			p = self.plan_once(batch).await?;
 			if let Plan::NeedIndexOwners(names) = &p {
 				// Indexes the home node does not have: the statement fails there as it should.
@@ -4266,6 +4269,24 @@ enum Outcome {
 	Failed { at_parse: bool, error: Message },
 }
 
+/// A server's error to a question of Lepis's own, as the answer to the statement it was asked for.
+fn as_refusal(e: &Message) -> route::Refusal {
+	let fields = wire::parse_error_fields(&e.body);
+	let get = |k: u8| (fields.iter().find(|(x, _)| *x == k)).map_or("", |(_, v)| v.as_str());
+	route::Refusal {
+		code: match get(b'C') {
+			"57014" => "57014",
+			"55P03" => "55P03",
+			"25P02" => "25P02",
+			"40P01" => "40P01",
+			"42501" => "42501",
+			_ => "XX000",
+		},
+		message: get(b'M').to_string(),
+		hint: get(b'H').to_string(),
+	}
+}
+
 fn refusal_message(code: &'static str, message: &str, hint: &str) -> Message {
 	let mut e = ErrorFields::error(code, message);
 	if !hint.is_empty() {
@@ -4929,23 +4950,6 @@ impl Part<'_> {
 // the nodes commit through two-phase commit, so the write happens on every node or on none.
 
 impl Router {
-	/// Whether the router has a newer catalog than the statement was planned by. A move's switch
-	/// lets nobody go on before every router has the new one, so who waited at its locks sees it.
-	fn planned_by_old(&self) -> bool {
-		(self.app.catalog()).is_some_and(|c| c.epoch > self.catalog.epoch && c.home().is_some())
-	}
-
-	/// Puts a statement back of which nothing has run, to be planned by the newer catalog. False
-	/// when it was put back too often: its client hears that it should try again.
-	fn turn_back(&mut self, batch: &[Message]) -> bool {
-		let again = self.turned_back < REPLAN_TRIES && self.inflight.is_empty();
-		if again {
-			self.turned_back += 1;
-			self.queued.push_front(batch.to_vec());
-		}
-		again
-	}
-
 	async fn fanout(&mut self, f: Fanout, batch: Vec<Message>) -> Result<(), WireError> {
 		let home = self.home();
 		let simple = batch.first().map(|m| m.tag) == Some(b'Q');
@@ -4994,37 +4998,61 @@ impl Router {
 			at_parse: false,
 			error: refusal_message(r.code, &r.message, &r.hint),
 		};
-		let sent = std::time::Instant::now();
+		let (sent, heard) = (std::time::Instant::now(), self.out.len());
 		if !f.ddl
 			&& let Some(r) = self.sequence_refusal(&f.sql).await?
 		{
 			self.answer(&batch, simple, None, refuse(r));
 			return Ok(());
 		}
-		if f.same_count
-			&& let Some(r) = self.copies_refusal(&f).await?
-		{
-			self.answer(&batch, simple, None, refuse(r));
-			return Ok(());
+		// Once it runs again, the questions have a transaction too, for what is left of its time.
+		let within = self.runs_again() && self.pinned.is_none();
+		if within {
+			let error = match self.begin_sql().await? {
+				Ok(begin) => {
+					let conn = self.conns.get_mut(&home).expect("connected");
+					let r = Part { node: home, conn }.execute_sql(&begin).await;
+					r.err().map(|e| match e {
+						BackendError::Refused(m) => m,
+						e => refusal_message("08006", &e.to_string(), ""),
+					})
+				}
+				Err(e) => Some(e),
+			};
+			if let Some(error) = error {
+				self.rollback_nodes(&[home]).await;
+				let o = Outcome::Failed {
+					at_parse: false,
+					error,
+				};
+				self.answer(&batch, simple, None, o);
+				return Ok(());
+			}
 		}
-		let d = match self.describe(home, &f.sql, &declared, &[]).await? {
+		// Both ask for the table's lock, and so they are where a write waits at a switch.
+		let asked = if f.same_count {
+			(self.copies_refusal(&f).await?).map_err(|e| (false, e))
+		} else {
+			Ok(())
+		};
+		let asked = match asked {
+			Ok(()) => (self.describe(home, &f.sql, &declared, &[]).await?).map_err(|e| (true, e)),
+			Err(e) => Err(e),
+		};
+		let undone = !within || self.rollback_nodes(&[home]).await;
+		let d = match asked {
 			Ok(d) => d,
-			Err(e) => {
-				// It asks for the table's lock, and so it is where a write waits at a switch.
+			Err((at_parse, e)) => {
 				let by = Box::pin(self.ended_by(&e, home, sent)).await;
-				if by == EndedBy::Switch && self.pinned.is_none() && self.turn_back(&batch) {
+				if undone
+					&& by == EndedBy::Switch
+					&& self.pinned.is_none()
+					&& self.turn_back(&batch, sent, heard)
+				{
 					return Ok(());
 				}
-				let (e, _) = self.moved_refusal(e, by);
-				self.answer(
-					&batch,
-					simple,
-					None,
-					Outcome::Failed {
-						at_parse: true,
-						error: e,
-					},
-				);
+				let (error, _) = self.moved_refusal(e, by);
+				self.answer(&batch, simple, None, Outcome::Failed { at_parse, error });
 				return Ok(());
 			}
 		};
@@ -5041,15 +5069,26 @@ impl Router {
 			hint: "Retry the transaction.".into(),
 		};
 		if self.planned_by_old() {
-			if !self.turn_back(&batch) {
+			if !self.turn_back(&batch, sent, heard) {
 				self.answer(&batch, simple, Some((&d, &fields)), refuse(moved()));
 			}
 			return Ok(());
 		}
 		if implicit {
+			let begin = match self.begin_sql().await? {
+				Ok(begin) => begin,
+				Err(error) => {
+					let o = Outcome::Failed {
+						at_parse: false,
+						error,
+					};
+					self.answer(&batch, simple, Some((&d, &fields)), o);
+					return Ok(());
+				}
+			};
 			for n in &f.nodes {
 				let conn = self.conns.get_mut(n).expect("connected");
-				let r = Part { node: *n, conn }.execute_sql("begin").await;
+				let r = Part { node: *n, conn }.execute_sql(&begin).await;
 				if let Err(e) = r {
 					self.rollback_nodes(&f.nodes).await;
 					let error = match e {
@@ -5074,8 +5113,7 @@ impl Router {
 		}
 		// Once more, as late as nothing has run: each BEGIN was a way there and back.
 		if implicit && self.planned_by_old() {
-			self.rollback_nodes(&f.nodes).await;
-			if !self.turn_back(&batch) {
+			if !(self.rollback_nodes(&f.nodes).await && self.turn_back(&batch, sent, heard)) {
 				self.answer(&batch, simple, Some((&d, &fields)), refuse(moved()));
 			}
 			return Ok(());
@@ -5110,9 +5148,7 @@ impl Router {
 		let answers = match answers {
 			Ok(a) => a,
 			Err(e) => {
-				if implicit {
-					self.rollback_nodes(&f.nodes).await;
-				}
+				let undone = implicit && self.rollback_nodes(&f.nodes).await;
 				// One of its parts waited at a move's switch, or met the fence of a server the rows
 				// have left: a retry, not an error of the statement's own.
 				let mut by = EndedBy::Other;
@@ -5121,6 +5157,10 @@ impl Router {
 					if by != EndedBy::Other {
 						break;
 					}
+				}
+				if undone && by == EndedBy::Switch && self.turn_back(&batch, sent, heard) {
+					tracing::debug!("it was running, and is rolled back on every server");
+					return Ok(());
 				}
 				let (e, _) = self.moved_refusal(e, by);
 				let o = fail(self, e);
@@ -5228,14 +5268,6 @@ impl Router {
 		Ok(())
 	}
 
-	async fn rollback_nodes(&mut self, nodes: &[NodeId]) {
-		for n in nodes {
-			if let Some(conn) = self.conns.get_mut(n) {
-				let _ = Part { node: *n, conn }.execute_sql("rollback").await;
-			}
-		}
-	}
-
 	/// L15 for a statement routed off the home node: `nextval` of a sequence that is not
 	/// striped by node would hand out values another node hands out too.
 	async fn sequence_refusal(&mut self, sql: &str) -> Result<Option<route::Refusal>, WireError> {
@@ -5271,16 +5303,18 @@ impl Router {
 	/// A reference table's copies are written separately, so the write must compute the same
 	/// values on every one: no function that is not immutable (now(), random(), nextval), no
 	/// CURRENT_TIMESTAMP and friends, and for an INSERT no column default that calls one.
-	async fn copies_refusal(&mut self, f: &Fanout) -> Result<Option<route::Refusal>, WireError> {
-		let differ = |what: String| route::Refusal {
-			code: route::NOT_ACROSS_NODES,
-			message: format!(
-				"{what} would be computed separately on each copy of the reference table, and the copies would differ"
-			),
-			hint: "Compute the value first and write it as a literal or a parameter.".into(),
+	async fn copies_refusal(&mut self, f: &Fanout) -> Result<Result<(), Message>, WireError> {
+		let differ = |what: String| {
+			refusal_message(
+				route::NOT_ACROSS_NODES,
+				&format!(
+					"{what} would be computed separately on each copy of the reference table, and the copies would differ"
+				),
+				"Compute the value first and write it as a literal or a parameter.",
+			)
 		};
 		if scatter::calls_the_clock(&f.sql) {
-			return Ok(Some(differ("the current time".into())));
+			return Ok(Err(differ("the current time".into())));
 		}
 		let functions = scatter::functions(&f.sql);
 		if !functions.is_empty() {
@@ -5294,10 +5328,14 @@ impl Router {
 					&[&names],
 				)
 				.await?;
+			let rows = match rows {
+				Ok(rows) => rows,
+				Err(e) => return Ok(Err(e)),
+			};
 			if let Some(v) = rows.first().and_then(|r| r.first().cloned().flatten())
 				&& !v.is_empty()
 			{
-				return Ok(Some(differ(format!("{v}()"))));
+				return Ok(Err(differ(format!("{v}()"))));
 			}
 		}
 		if f.insert {
@@ -5316,24 +5354,29 @@ impl Router {
 						&[&name],
 					)
 					.await?;
+				let rows = match rows {
+					Ok(rows) => rows,
+					Err(e) => return Ok(Err(e)),
+				};
 				if rows
 					.first()
 					.and_then(|r| r.first().cloned().flatten())
 					.is_some_and(|v| v != "0")
 				{
-					return Ok(Some(differ(format!("a column default of {t}"))));
+					return Ok(Err(differ(format!("a column default of {t}"))));
 				}
 			}
 		}
-		Ok(None)
+		Ok(Ok(()))
 	}
 
-	/// A query of Lepis's own on the client's home session, its rows as text (none on error).
+	/// A query of Lepis's own on the client's home session: its rows as text, or the server's error.
+	/// What waits there is the client's statement: its time limit, or its own cancel, ends it here.
 	async fn home_query(
 		&mut self,
 		sql: &str,
 		params: &[&str],
-	) -> Result<Vec<Vec<Option<String>>>, WireError> {
+	) -> Result<Result<Vec<Vec<Option<String>>>, Message>, WireError> {
 		let home = self.home();
 		let values: Vec<Option<Vec<u8>>> =
 			params.iter().map(|p| Some(p.as_bytes().to_vec())).collect();
@@ -5347,6 +5390,7 @@ impl Router {
 		let conn = self.conns.get_mut(&home).expect("connected");
 		conn.prepared.remove("");
 		let mut rows = Vec::new();
+		let mut error = None;
 		loop {
 			let m = conn.reader.next().await?;
 			match m.tag {
@@ -5356,7 +5400,8 @@ impl Router {
 						.map(|c| c.map(|b| String::from_utf8_lossy(&b).into_owned()))
 						.collect(),
 				),
-				b'Z' => return Ok(rows),
+				b'E' => error = Some(m),
+				b'Z' => return Ok(error.map_or(Ok(rows), Err)),
 				_ => {}
 			}
 		}
@@ -5610,11 +5655,11 @@ impl Router {
 		Ok(())
 	}
 
-	/// Asks the home node which tables these indexes are on.
+	/// Asks the home node which tables these indexes are on. Some: its error.
 	async fn learn_index_owners(
 		&mut self,
 		names: Vec<crate::catalog::RelationName>,
-	) -> Result<(), WireError> {
+	) -> Result<Option<Message>, WireError> {
 		self.wait_idle().await?;
 		let home = self.home();
 		self.ensure_conn(home).await?;
@@ -5622,7 +5667,10 @@ impl Router {
 		let refs: Vec<String> = names.iter().map(ddl::index_ref).collect();
 		let refs =
 			String::from_utf8_lossy(&text_array(refs.iter().map(|s| s.as_bytes()))).into_owned();
-		let rows = self.home_query(ddl::INDEX_OWNERS_SQL, &[&refs]).await?;
+		let rows = match self.home_query(ddl::INDEX_OWNERS_SQL, &[&refs]).await? {
+			Ok(rows) => rows,
+			Err(e) => return Ok(Some(e)),
+		};
 		for r in rows {
 			let get = |i: usize| r.get(i).cloned().flatten().unwrap_or_default();
 			self.index_owners.insert(
@@ -5636,7 +5684,7 @@ impl Router {
 				},
 			);
 		}
-		Ok(())
+		Ok(None)
 	}
 }
 
@@ -6999,6 +7047,17 @@ impl Router {
 				&[&name],
 			)
 			.await?;
+		let cols = match cols {
+			Ok(cols) => cols,
+			Err(error) => {
+				let o = Outcome::Failed {
+					at_parse: false,
+					error,
+				};
+				self.answer(&batch, simple, None, o);
+				return Ok(());
+			}
+		};
 		let all: Vec<(String, String)> = cols
 			.into_iter()
 			.map(|r| {

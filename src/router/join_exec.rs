@@ -504,6 +504,11 @@ impl Router {
 				&[&oids.join(","), &mods.join(",")],
 			)
 			.await?;
+		// Without its types a copy would compare as text.
+		let types = match types {
+			Ok(types) => types,
+			Err(e) => return Ok(Some(super::as_refusal(&e))),
+		};
 		let cols: Vec<String> = f
 			.fields
 			.iter()
