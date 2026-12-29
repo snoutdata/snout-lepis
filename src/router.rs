@@ -1887,6 +1887,8 @@ impl Router {
 		};
 		let new = self.catalog.clone();
 		let stays = |id: &NodeId| match (old.nodes.get(id), new.nodes.get(id)) {
+			// `node.remove` keeps the server's row.
+			(_, Some(b)) if b.state == crate::catalog::NodeState::Removed => false,
 			(Some(a), Some(b)) => a.host == b.host && a.port == b.port && a.dbname == b.dbname,
 			(Some(_), None) => false,
 			(None, _) => true,

@@ -45,6 +45,11 @@ fn changes(r: &Router, change: impl Fn(&mut Catalog)) {
 	r.app.set_catalog(Some(c));
 }
 
+/// `node.remove` keeps the server in the catalog, as a removed one.
+fn is_removed(c: &mut Catalog) {
+	c.nodes.get_mut(&NodeId(2)).unwrap().state = crate::catalog::NodeState::Removed;
+}
+
 #[tokio::test]
 async fn a_server_that_is_gone_or_at_another_address_keeps_no_connection_open() {
 	let (mut r, gate) = with_two_open(910_020);
@@ -53,7 +58,7 @@ async fn a_server_that_is_gone_or_at_another_address_keeps_no_connection_open() 
 	assert_eq!(gate.free(), 0, "the same servers: both stay");
 	assert!(r.conns.contains_key(&NodeId(1)), "the main server's too");
 	changes(&r, |c| {
-		c.nodes.remove(&NodeId(2));
+		is_removed(c);
 		c.nodes.get_mut(&NodeId(3)).unwrap().port = 2;
 	});
 	r.refresh_catalog();
@@ -67,9 +72,7 @@ async fn a_catalog_taken_inside_a_transaction_closes_them_after_its_end() {
 		let (mut r, gate) = with_two_open(910_021);
 		(r.tx_status, r.pinned) = (b'T', Some(NodeId(1)));
 		// Two changes in one transaction: the connections are from before both.
-		changes(&r, |c| {
-			c.nodes.remove(&NodeId(2));
-		});
+		changes(&r, is_removed);
 		r.refresh_catalog();
 		changes(&r, |c| c.nodes.get_mut(&NodeId(3)).unwrap().port = 2);
 		r.refresh_catalog();
