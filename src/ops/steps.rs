@@ -470,7 +470,59 @@ async fn node_check(cx: &mut StepCtx, h: &mut Pg, spec: &NodeSpec) -> Result<(),
 	};
 	let mut pg = Pg::connect(&cx.app, &t).await?;
 	let report = check_node(&mut pg).await?;
+	// Again, by the catalog of now: a table can have joined the cluster since the job was planned.
+	let c = load_catalog(h).await?;
+	refuse_own_rows(h, &c, spec, &mut pg).await?;
 	cx.save(h, report).await
+}
+
+/// Whether this cluster has had a server at this address, also one that never got as far as active.
+pub fn had_before(c: &Catalog, spec: &NodeSpec) -> bool {
+	(c.nodes.values())
+		.any(|n| !n.home && n.host == spec.host && n.port == spec.port && n.dbname == spec.dbname)
+}
+
+/// Refuses to add a server with rows of its own in a table that has the name of one the cluster
+/// shares or splits: from then on the catalog takes them for a copy, and a move empties it. Rows of
+/// ours are no reason: those a server of this cluster has kept (its address is known here, and it
+/// has the mark that a move sets before it copies a row), and those of a clone of the home.
+pub async fn refuse_own_rows(
+	h: &mut Pg,
+	c: &Catalog,
+	spec: &NodeSpec,
+	pg: &mut Pg,
+) -> Result<(), OpError> {
+	let mut tables: Vec<&RelationName> = (c.relations.iter())
+		.filter(|(_, k)| matches!(k, RelationKind::Sharded { .. } | RelationKind::Reference))
+		.map(|(rel, _)| rel)
+		.collect();
+	tables.sort();
+	// Rows this login may not see are an error, never an empty table.
+	pg.simple("set row_security = off").await?;
+	let mut own = None;
+	for rel in tables {
+		if schema::exists(pg, rel).await? && schema::has_rows(pg, rel).await? {
+			own = Some(rel);
+			break;
+		}
+	}
+	let Some(rel) = own else {
+		return Ok(());
+	};
+	let marked = "select to_regclass('lepis_move.mark') is not null";
+	if had_before(c, spec) && pg.value(marked, &[]).await?.as_deref() == Some("t") {
+		return Ok(());
+	}
+	if same_database(h, pg).await {
+		return Ok(());
+	}
+	Err(OpError::refused(
+		Kind::TableHasRows,
+		format!(
+			"{name} already has rows of its own in {rel}, and this cluster has a table of that name. Nothing was changed. Rename that table on {name}, then add the server again.",
+			name = spec.name
+		),
+	))
 }
 
 /// What a node add checks, as a report; refuses with the fix when a requirement is not met.
@@ -1115,11 +1167,18 @@ pub async fn cloned(h: &mut Pg, n: NodeId, src: &mut Pg, dst: &mut Pg) -> Result
 	if labelled {
 		return Ok(true);
 	}
-	// pg_control_system() needs a superuser or pg_monitor; without it, the label alone decides.
-	let sql = "select system_identifier::text from pg_control_system()";
-	match (src.value(sql, &[]).await, dst.value(sql, &[]).await) {
-		(Ok(Some(a)), Ok(Some(b))) => Ok(a == b),
-		_ => Ok(false),
+	Ok(same_database(src, dst).await)
+}
+
+/// Whether one of the two is a clone of the other: the same installation, and in it the same
+/// database. Another database on one server has the installation's identifier too, and rows of its
+/// own. pg_control_system() needs a superuser or pg_monitor; without it, the label alone decides.
+async fn same_database(a: &mut Pg, b: &mut Pg) -> bool {
+	let sql = "select system_identifier::text || ' ' || (select oid::text from pg_catalog.pg_database \
+		where datname = current_database()) from pg_control_system()";
+	match (a.value(sql, &[]).await, b.value(sql, &[]).await) {
+		(Ok(Some(a)), Ok(Some(b))) => a == b,
+		_ => false,
 	}
 }
 

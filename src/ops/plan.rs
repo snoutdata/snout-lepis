@@ -1051,6 +1051,9 @@ async fn node_add(
 	};
 	let mut pg = Pg::connect(app, &t).await?;
 	check_node(&mut pg).await?;
+	let home = c.home().map(|n| n.id).expect("home");
+	let mut h = super::steps::connect_node(app, c, home).await?;
+	super::steps::refuse_own_rows(&mut h, c, spec, &mut pg).await?;
 	let id = NodeId(id);
 	let mut steps = vec![
 		Step::NodeCheck(spec.clone()),
@@ -2081,6 +2084,25 @@ mod tests {
 		assert_eq!(splits.len(), 1);
 		assert_eq!(out.len(), 2);
 		assert_ne!(out[0].node, out[1].node);
+	}
+
+	#[test]
+	fn a_server_is_known_again_by_its_whole_address_and_the_home_never_is() {
+		use crate::ops::steps::had_before;
+		let mut c = cat(2, 1);
+		c.nodes.get_mut(&NodeId(2)).unwrap().state = NodeState::Removed;
+		let at = |id: i32, dbname: &str| {
+			let n = &c.nodes[&NodeId(id)];
+			let port = n.port;
+			NodeSpec::from_json(
+				&json!({"name": "again", "host": n.host, "port": port, "dbname": dbname}),
+			)
+			.unwrap()
+		};
+		let db = c.nodes[&NodeId(2)].dbname.clone();
+		assert!(had_before(&c, &at(2, &db)));
+		assert!(!had_before(&c, &at(2, "another")));
+		assert!(!had_before(&c, &at(1, &c.nodes[&NodeId(1)].dbname)));
 	}
 
 	#[test]
