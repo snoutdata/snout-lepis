@@ -569,9 +569,66 @@ pub async fn cancel(h: &mut Pg, id: i64) -> Result<String, OpError> {
 		.ok_or_else(|| OpError::refused(Kind::NoSuchJob, format!("there is no job {id}")))
 }
 
-/// `resume`'s statement: `$1` the job.
-pub const RESUME_SQL: &str = "with j as (update lepis.job set state = 'running', error = null, finished_at = null, \
-			updated_at = now() where id = $1 and state = 'failed' returning id) \
+/// The keyspaces and tables a step (`$s`) names, as a JSON array of strings.
+macro_rules! step_names {
+	($s:literal) => {
+		concat!(
+			"(jsonb_path_query_array(",
+			$s,
+			".args, 'strict $.**.keyspace ? (@.type() == \"string\")') || jsonb_path_query_array(",
+			$s,
+			".args, 'strict $.**.table ? (@.type() == \"string\")') || jsonb_path_query_array(",
+			$s,
+			".args, 'strict $.**.tables[*] ? (@.type() == \"string\")') || jsonb_path_query_array(",
+			$s,
+			".args, 'strict $.**.name ? (@.type() == \"string\")'))"
+		)
+	};
+}
+
+/// The kinds of steps that change no table's rows, place or definition. Every other kind counts,
+/// one that is not known here too.
+macro_rules! still_kinds {
+	() => {
+		"('node.check', 'node.insert', 'roles.sync', 'node.attach', 'node.failover', 'node.readdress', 'verify', 'restore_point')"
+	};
+}
+
+/// The jobs made after job `o` that may have changed what its steps were planned on. A plan is
+/// made on the catalog of its time, and a move keeps what it worked out for its reruns, so a job
+/// goes on only while nothing made after it touches the same tables or keyspaces, whatever became
+/// of that one. A step that names none counts for every table. A job cancelled before any of its
+/// steps began did nothing.
+macro_rules! later_jobs {
+	() => {
+		concat!(
+			"lepis.job l, lepis.job_step ls, lepis.job_step os \
+			where l.id > o.id and ls.job_id = l.id and os.job_id = o.id and ls.kind not in ",
+			still_kinds!(),
+			" and os.kind not in ",
+			still_kinds!(),
+			" and (l.state <> 'cancelled' or exists (select from lepis.job_step b where b.job_id = l.id \
+				and (b.started_at is not null or b.detail <> '{}'))) \
+			and (",
+			step_names!("ls"),
+			" = '[]' or ",
+			step_names!("os"),
+			" = '[]' or exists (select from jsonb_array_elements(",
+			step_names!("ls"),
+			") a join jsonb_array_elements(",
+			step_names!("os"),
+			") b on a = b))"
+		)
+	};
+}
+
+/// `resume`'s statement: `$1` the job. Nothing is set running when a later job may have changed
+/// what this one was planned on (`later_jobs`).
+pub const RESUME_SQL: &str = concat!(
+	"with j as (update lepis.job o set state = 'running', error = null, finished_at = null, \
+			updated_at = now() where o.id = $1 and o.state = 'failed' and not exists (select from ",
+	later_jobs!(),
+	") returning id) \
 			update lepis.job_step s set state = 'pending', finished_at = null, \
 			started_at = case when s.kind in ('transfer', 'dechunk', 'dissolve', 'cleanup') then null \
 				else s.started_at end, \
@@ -579,12 +636,37 @@ pub const RESUME_SQL: &str = "with j as (update lepis.job set state = 'running',
 				from jsonb_object_keys(s.detail) k where k like 'retire\\_lsn\\_%' and not exists \
 				(select 1 from lepis.node n where n.state = 'removed' and k = 'retire_lsn_' || n.id)), \
 				'{}'::text[]) from j \
-			where s.job_id = j.id and s.state = 'failed' returning s.n";
+			where s.job_id = j.id and s.state = 'failed' returning s.n"
+);
 
-/// Runs a failed job again from the step that failed. A failed step that moves rows or drops
-/// chunks (`stream::HELD_KINDS`) is admitted again under `lepis.hold` (its `started_at` is
-/// cleared): while failed it moved nothing, and `lepis.moving()` said so. A removal's retire
-/// position (`retire_lsn_<id>`) of a node not yet removed is forgotten, so the rerun writes a new one.
+/// The later job a failed one (`$1`) can't go on for, and whether both name a table or keyspace:
+/// the newest that does, or else the newest of the others.
+pub const LATER_JOB_SQL: &str = concat!(
+	"select l.id::text, (",
+	step_names!("ls"),
+	" <> '[]' and ",
+	step_names!("os"),
+	" <> '[]')::text from lepis.job o, ",
+	later_jobs!(),
+	" and o.id = $1 and o.state = 'failed' order by 2 desc, l.id desc limit 1"
+);
+
+/// Why job `id` does not go on: job `later`, which names one of its tables or keyspaces, or
+/// (`named` false) one of the two names none.
+fn outdated(id: i64, later: &str, named: bool) -> String {
+	let what = if named {
+		"works on the same tables"
+	} else {
+		"may have changed the same tables"
+	};
+	format!("Job {id} can't go on: job {later}, started after it, {what}. Start a new job instead.")
+}
+
+/// Runs a failed job again from the step that failed, while its plan still holds (`later_jobs`).
+/// A failed step that moves rows or drops chunks (`stream::HELD_KINDS`) is admitted again under
+/// `lepis.hold` (its `started_at` is cleared): while failed it moved nothing, and `lepis.moving()`
+/// said so. A removal's retire position (`retire_lsn_<id>`) of a node not yet removed is forgotten,
+/// so the rerun writes a new one.
 pub async fn resume(h: &mut Pg, id: i64) -> Result<String, OpError> {
 	if h.value(
 		"select state from lepis.job where id = $1",
@@ -598,16 +680,34 @@ pub async fn resume(h: &mut Pg, id: i64) -> Result<String, OpError> {
 			format!("there is no job {id}"),
 		));
 	}
-	let rows = h.query(RESUME_SQL, &[&id.to_string()]).await?;
-	if rows.is_empty() {
-		return Err(OpError::refused(
-			Kind::JobNotFailed,
-			format!(
+	// A job being written now is waited for, and none is written until this one is set running.
+	let done = async {
+		h.simple(
+			"begin; set local lock_timeout = '5s'; lock table lepis.job in share row exclusive mode",
+		)
+		.await?;
+		let rows = h.query(RESUME_SQL, &[&id.to_string()]).await?;
+		if !rows.is_empty() {
+			h.simple("commit").await?;
+			return Ok(());
+		}
+		let later = h.query(LATER_JOB_SQL, &[&id.to_string()]).await?;
+		let why = match later
+			.first()
+			.map(|r| (r.first().cloned().flatten(), r.get(1).cloned().flatten()))
+		{
+			Some((Some(l), named)) => outdated(id, &l, named.as_deref() == Some("true")),
+			_ => format!(
 				"job {id} is not a failed job; only a failed job is resumed (a running one resumes by itself)"
 			),
-		));
+		};
+		Err(OpError::refused(Kind::JobNotFailed, why))
 	}
-	Ok("running".into())
+	.await;
+	if done.is_err() {
+		let _ = h.simple("rollback").await;
+	}
+	done.map(|()| "running".into())
 }
 
 /// A job and its steps, as the admin API shows them.
@@ -679,6 +779,49 @@ mod tests {
 		assert!(
 			s.contains("p.id in (4, 9) and p.id <> j.id and p.state = 'running'"),
 			"a parked job begun keeps the others off its keyspaces and tables: {s}"
+		);
+	}
+
+	/// The kinds that never stand in a resume's way are kinds there are, and none of them moves
+	/// rows or drops chunks.
+	#[test]
+	fn a_later_job_counts_unless_its_steps_change_no_table() {
+		let still: Vec<&str> = still_kinds!()
+			.trim_matches(['(', ')'])
+			.split(", ")
+			.map(|k| k.trim_matches('\''))
+			.collect();
+		assert_eq!(still.len(), 8, "{still:?}");
+		for k in &still {
+			assert!(!super::super::stream::HELD_KINDS.contains(k), "{k}");
+		}
+		for k in [
+			"transfer",
+			"catalog",
+			"fences",
+			"table.create",
+			"table.drop",
+			"dechunk",
+			"dissolve",
+			"cleanup",
+		] {
+			assert!(!still.contains(&k), "{k}");
+		}
+		for s in [RESUME_SQL, LATER_JOB_SQL] {
+			assert_eq!(s.matches(still_kinds!()).count(), 2, "{s}");
+			assert!(s.contains("l.id > o.id"), "{s}");
+		}
+	}
+
+	#[test]
+	fn a_job_that_can_not_go_on_names_the_later_one() {
+		assert_eq!(
+			outdated(4, "5", true),
+			"Job 4 can't go on: job 5, started after it, works on the same tables. Start a new job instead."
+		);
+		assert_eq!(
+			outdated(4, "5", false),
+			"Job 4 can't go on: job 5, started after it, may have changed the same tables. Start a new job instead."
 		);
 	}
 }

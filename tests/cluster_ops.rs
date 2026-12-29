@@ -1356,7 +1356,223 @@ async fn ops_under_load(chunked: bool) {
 	assert_eq!(keys, want, "what resume kept of the removal's detail");
 	home.batch_execute("rollback").await.unwrap();
 
+	resumed_while_its_plan_holds(&home).await;
 	node_ids_and_names(&b, &admin, &home).await;
+}
+
+/// A failed job is resumed only while its plan still holds: not once a later job names one of its
+/// tables or keyspaces, or may have touched any table. In a transaction nothing else sees.
+async fn resumed_while_its_plan_holds(home: &Client) {
+	const MOVE: &str =
+		r#"{"tables": ["opsx.ledger"], "change": {"range_owner": {"keyspace": "kx", "to": 2}}}"#;
+	// The old job's step; the later one's state, step and whether that began; does the old one go on?
+	let cases = [
+		(
+			"a pending move",
+			"transfer",
+			MOVE,
+			"pending",
+			"transfer",
+			MOVE,
+			false,
+			false,
+		),
+		(
+			"a running move",
+			"transfer",
+			MOVE,
+			"running",
+			"transfer",
+			MOVE,
+			true,
+			false,
+		),
+		(
+			"a finished move",
+			"transfer",
+			MOVE,
+			"done",
+			"transfer",
+			MOVE,
+			true,
+			false,
+		),
+		(
+			"a failed move",
+			"transfer",
+			MOVE,
+			"failed",
+			"transfer",
+			MOVE,
+			true,
+			false,
+		),
+		(
+			"a move cancelled on its way",
+			"transfer",
+			MOVE,
+			"cancelled",
+			"transfer",
+			MOVE,
+			true,
+			false,
+		),
+		(
+			"a move cancelled before it began",
+			"transfer",
+			MOVE,
+			"cancelled",
+			"transfer",
+			MOVE,
+			false,
+			true,
+		),
+		(
+			"the same table alone",
+			"transfer",
+			MOVE,
+			"done",
+			"dechunk",
+			r#"{"table": "opsx.ledger"}"#,
+			true,
+			false,
+		),
+		(
+			"the same keyspace alone",
+			"transfer",
+			MOVE,
+			"done",
+			"catalog",
+			r#"{"change": {"many": [{"split": {"keyspace": "kx"}}]}}"#,
+			true,
+			false,
+		),
+		(
+			"the keyspace dropped",
+			"transfer",
+			MOVE,
+			"done",
+			"catalog",
+			r#"{"change": {"drop_keyspace": {"name": "kx"}}}"#,
+			true,
+			false,
+		),
+		(
+			"another table and keyspace",
+			"transfer",
+			MOVE,
+			"done",
+			"transfer",
+			r#"{"tables": ["opsx.other"], "change": {"range_owner": {"keyspace": "ky"}}}"#,
+			true,
+			true,
+		),
+		(
+			"a cleanup",
+			"transfer",
+			MOVE,
+			"done",
+			"cleanup",
+			r#"{"node": null}"#,
+			true,
+			false,
+		),
+		(
+			"a kind not known here",
+			"transfer",
+			MOVE,
+			"done",
+			"something.new",
+			"{}",
+			true,
+			false,
+		),
+		(
+			"a check of the same keyspace",
+			"transfer",
+			MOVE,
+			"done",
+			"verify",
+			r#"{"keyspace": "kx"}"#,
+			true,
+			true,
+		),
+		(
+			"a node's new address",
+			"transfer",
+			MOVE,
+			"done",
+			"node.readdress",
+			r#"{"node": 2, "spec": {"name": "n2"}}"#,
+			true,
+			true,
+		),
+		(
+			"a failover, after a move",
+			"node.failover",
+			r#"{"node": 2}"#,
+			"done",
+			"transfer",
+			MOVE,
+			true,
+			true,
+		),
+		(
+			"a cleanup, after a move",
+			"cleanup",
+			r#"{"node": null}"#,
+			"done",
+			"transfer",
+			MOVE,
+			true,
+			false,
+		),
+	];
+	let mut wrong = Vec::new();
+	for (what, old, old_args, state, kind, args, began, goes_on) in cases {
+		home.batch_execute("begin").await.unwrap();
+		let job = |state: &'static str| async move {
+			home.query_one(
+				"insert into lepis.job (op, args, state) values ('range.move', '{}', $1) returning id",
+				&[&state],
+			)
+			.await
+			.unwrap()
+			.get::<_, i64>(0)
+		};
+		let (first, later) = (job("failed").await, job(state).await);
+		home.batch_execute(&format!(
+			"insert into lepis.job_step (job_id, n, kind, args, state, started_at) values \
+				({first}, 0, '{old}', '{old_args}', 'failed', now()), \
+				({later}, 0, '{kind}', '{args}', 'pending', {})",
+			if began { "now()" } else { "null" }
+		))
+		.await
+		.unwrap();
+		// Asked first: the statement for the answer's words sees the job while it is failed.
+		let why = home
+			.query(lepis::ops::engine::LATER_JOB_SQL, &[&first])
+			.await
+			.unwrap();
+		let went = !home
+			.query(lepis::ops::engine::RESUME_SQL, &[&first])
+			.await
+			.unwrap()
+			.is_empty();
+		if went != goes_on {
+			wrong.push(format!("{what}: went on {went}"));
+		}
+		let named = why
+			.first()
+			.map(|r| (r.get::<_, String>(0), r.get::<_, String>(1)));
+		let both = !args.contains("null") && args != "{}" && !old_args.contains("null");
+		let want = (!goes_on).then(|| (later.to_string(), both.to_string()));
+		if named != want {
+			wrong.push(format!("{what}: the later job is {named:?}, not {want:?}"));
+		}
+		home.batch_execute("rollback").await.unwrap();
+	}
+	assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// Node ids and names (`lepis.node_history`, `plan::new_node`). A second database on node 2's
