@@ -1080,23 +1080,57 @@ async fn node_add(
 		.map(|(r, _)| r.clone())
 		.collect();
 	reference.sort();
-	let serves = Change::NodeState {
+	steps.push(serves(c, id, reference));
+	Ok(steps)
+}
+
+/// The last step of adding a server: one switch for all tables that every server has, and it
+/// serves from it on. A write between the end of the copy and that moment would reach every server
+/// but this one.
+fn serves(c: &Catalog, id: NodeId, reference: Vec<RelationName>) -> Step {
+	let change = Change::NodeState {
 		node: id,
 		state: NodeState::Active,
 	};
-	// One switch for all of them, and the server serves from it on: a write between the end of the
-	// copy and that moment would reach every server but this one.
-	steps.push(if reference.is_empty() {
-		Step::Catalog(serves)
-	} else {
-		Step::Transfer(TransferSpec {
-			source: c.home().map(|n| n.id).expect("home"),
-			targets: vec![id],
-			tables: reference,
-			change: serves,
-		})
-	});
-	Ok(steps)
+	if reference.is_empty() {
+		return Step::Catalog(change);
+	}
+	Step::Transfer(TransferSpec {
+		source: c.home().map(|n| n.id).expect("home"),
+		targets: vec![id],
+		tables: reference,
+		change,
+	})
+}
+
+/// `layout` as `step` leaves it, for what is planned or calculated after it. A server that the
+/// plan itself adds is in no catalog yet.
+fn step_into(layout: &mut Catalog, step: &Step) -> Result<(), OpError> {
+	match step {
+		Step::NodeInsert { id, spec } => {
+			layout.nodes.insert(*id, joining(*id, spec));
+		}
+		Step::Transfer(t) => t.change.apply(layout)?,
+		Step::Catalog(change) => change.apply(layout)?,
+		_ => {}
+	}
+	Ok(())
+}
+
+/// A server that a plan adds, as it is before it serves.
+fn joining(id: NodeId, spec: &NodeSpec) -> crate::catalog::Node {
+	crate::catalog::Node {
+		id,
+		name: spec.name.clone(),
+		host: spec.host.clone(),
+		port: spec.port,
+		dbname: spec.dbname.clone(),
+		sslmode: spec.sslmode,
+		home: false,
+		state: NodeState::Joining,
+		server_version_num: None,
+		pod: None,
+	}
 }
 
 /// Every range and pin of `node`, moved to the least loaded of `targets`.
@@ -1265,21 +1299,9 @@ async fn scale(
 				}
 			};
 			steps.extend(node_add(app, c, spec, next).await?);
-			after.nodes.insert(
-				NodeId(next),
-				crate::catalog::Node {
-					id: NodeId(next),
-					name: spec.name.clone(),
-					host: spec.host.clone(),
-					port: spec.port,
-					dbname: spec.dbname.clone(),
-					sslmode: spec.sslmode,
-					home: false,
-					state: NodeState::Active,
-					server_version_num: None,
-					pod: None,
-				},
-			);
+			let mut node = joining(NodeId(next), spec);
+			node.state = NodeState::Active;
+			after.nodes.insert(node.id, node);
 		}
 		let members = active(&after);
 		let mut names: Vec<&String> = c.keyspaces.keys().collect();
@@ -1363,7 +1385,7 @@ pub async fn summarize(
 		match st {
 			Step::Transfer(t) => {
 				let mut after = layout.clone();
-				t.change.apply(&mut after)?;
+				step_into(&mut after, st)?;
 				let mut rows = 0f64;
 				let mut bytes = 0f64;
 				let mut chunks_moving = 0usize;
@@ -1487,10 +1509,8 @@ pub async fn summarize(
 				}));
 				layout = after;
 			}
-			Step::Catalog(ch) => {
-				let _ = ch.apply(&mut layout);
-			}
-			_ => {}
+			// Only numbers hang on it here: what can't be done, the step itself says.
+			_ => drop(step_into(&mut layout, st)),
 		}
 	}
 	if let Op::TenantPin { .. } = op
@@ -1645,21 +1665,7 @@ async fn room_check(
 	let mut layout = c.clone();
 	for st in steps {
 		if let Step::NodeInsert { id, spec } = st {
-			layout.nodes.insert(
-				*id,
-				crate::catalog::Node {
-					id: *id,
-					name: spec.name.clone(),
-					host: spec.host.clone(),
-					port: spec.port,
-					dbname: spec.dbname.clone(),
-					sslmode: spec.sslmode,
-					home: false,
-					state: NodeState::Joining,
-					server_version_num: None,
-					pod: None,
-				},
-			);
+			layout.nodes.insert(*id, joining(*id, spec));
 		}
 	}
 	let c = &layout;
@@ -2075,6 +2081,33 @@ mod tests {
 		assert_eq!(splits.len(), 1);
 		assert_eq!(out.len(), 2);
 		assert_ne!(out[0].node, out[1].node);
+	}
+
+	#[test]
+	fn a_plan_that_adds_a_server_can_be_calculated() {
+		let c = cat(2, 2);
+		let spec = NodeSpec::from_json(
+			&json!({"name": "new", "host": "h3", "port": 5432, "dbname": "postgres"}),
+		)
+		.unwrap();
+		let id = NodeId(3);
+		let table = RelationName {
+			schema: "public".into(),
+			table: "list".into(),
+		};
+		for reference in [vec![], vec![table]] {
+			let mut layout = c.clone();
+			for step in [
+				Step::NodeInsert {
+					id,
+					spec: spec.clone(),
+				},
+				serves(&c, id, reference),
+			] {
+				step_into(&mut layout, &step).unwrap();
+			}
+			assert_eq!(layout.nodes[&id].state, NodeState::Active);
+		}
 	}
 
 	#[test]
