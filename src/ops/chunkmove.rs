@@ -1313,7 +1313,7 @@ fn note_waiters_sql(pid: i32, job: i64) -> String {
 
 /// Cancels whatever waits behind session `pid`'s locks: exactly those written down first. Where that failed (a job an
 /// older Lepis prepared has no such table) all of them, and their clients hear the cancel as the server says it.
-async fn cancel_waiters(side: &mut Pg, pid: i32, job: i64) -> Result<usize, OpError> {
+pub(super) async fn cancel_waiters(side: &mut Pg, pid: i32, job: i64) -> Result<usize, OpError> {
 	let listed = match side.simple(&note_waiters_sql(pid, job)).await {
 		Ok(_) => {
 			"and exists (select from lepis_move.cancelled c where c.pid = a.pid and c.begun = a.backend_start and c.job = $2::int8)"
@@ -1683,7 +1683,7 @@ async fn seal_after_crash(cx: &mut StepCtx, h: &mut Pg, t: &TransferSpec) -> Res
 	}
 	cx.save(
 		h,
-		json!({"phase": "sealed", "verify": "skipped: the cutover was finished after a restart, with no snapshot from inside the pause"}),
+		json!({"phase": "sealed", "verify": super::transfer::NOT_COMPARED}),
 	)
 	.await
 }

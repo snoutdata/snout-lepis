@@ -4,7 +4,7 @@
 //! another server than today if this very job brings them there.
 
 use super::spec::TransferSpec;
-use super::{Kind, OpError};
+use super::{Change, Kind, OpError};
 use crate::catalog::{Catalog, Keyspace, NodeId, NodeState, RelationKind, RelationName};
 
 /// Refuses a change (`before` with it applied is `after`) that would have rows looked for where
@@ -64,8 +64,14 @@ fn astray(
 		let Some(ways) = goes(before, after, rel) else {
 			return Some((rel.clone(), None));
 		};
+		let everywhere = before.relations.get(rel) == Some(&RelationKind::Reference);
 		let brings = |(from, to): &Way| {
-			t.is_some_and(|t| t.source == *from && t.targets.contains(to) && t.tables.contains(rel))
+			t.is_some_and(|t| {
+				// A standby that its move promotes has all that its source has.
+				let promoted = everywhere && !matches!(t.change, Change::NodeState { .. });
+				t.targets.contains(to)
+					&& (promoted || (t.source == *from && t.tables.contains(rel)))
+			})
 		};
 		(ways.into_iter())
 			.find(|way| way.0 != way.1 && !brings(way))
@@ -80,7 +86,15 @@ fn goes(before: &Catalog, after: &Catalog, rel: &RelationName) -> Option<Vec<Way
 	let from_home = |to: Vec<NodeId>| Some(to.into_iter().map(|n| (home, n)).collect());
 	match (before.relations.get(rel), after.relations.get(rel)) {
 		// Every server has all of it: right for the home alone too, never for pieces.
-		(Some(Reference), None | Some(Global | Reference)) => Some(Vec::new()),
+		(Some(Reference), None | Some(Global)) => Some(Vec::new()),
+		(Some(Reference), Some(Reference)) => {
+			let old = serving(before);
+			from_home(
+				(serving(after).into_iter())
+					.filter(|n| !old.contains(n))
+					.collect(),
+			)
+		}
 		(Some(Reference), Some(Sharded { .. })) => None,
 		// All of it is on the home.
 		(None | Some(Global), None | Some(Global)) => Some(Vec::new()),

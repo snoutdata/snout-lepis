@@ -1080,18 +1080,22 @@ async fn node_add(
 		.map(|(r, _)| r.clone())
 		.collect();
 	reference.sort();
-	if !reference.is_empty() {
-		steps.push(Step::Transfer(TransferSpec {
+	let serves = Change::NodeState {
+		node: id,
+		state: NodeState::Active,
+	};
+	// One switch for all of them, and the server serves from it on: a write between the end of the
+	// copy and that moment would reach every server but this one.
+	steps.push(if reference.is_empty() {
+		Step::Catalog(serves)
+	} else {
+		Step::Transfer(TransferSpec {
 			source: c.home().map(|n| n.id).expect("home"),
 			targets: vec![id],
 			tables: reference,
-			change: Change::None,
-		}));
-	}
-	steps.push(Step::Catalog(Change::NodeState {
-		node: id,
-		state: NodeState::Active,
-	}));
+			change: serves,
+		})
+	});
 	Ok(steps)
 }
 

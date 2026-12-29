@@ -55,6 +55,10 @@ pub(super) const MARK_SQL: &str = "create schema if not exists lepis_move; \
 /// than this has already stopped routing by itself (live.rs `DEFAULT_CATALOG_MAX_AGE`).
 const ROUTER_FRESH_SECS: u64 = crate::live::ROUTER_FRESH.as_secs();
 
+/// What a step says of its comparison when a router died in the middle of the switch: there is no
+/// snapshot from inside the pause, and nobody else would tell the owner to look.
+pub(super) const NOT_COMPARED: &str = "skipped: the router was restarted in the middle of the switch, so the copies were not compared. Run the job verify to compare them.";
+
 /// What a table needs for one target, computed once at prepare and kept in the detail.
 #[derive(Clone, Debug, Default)]
 struct Plan {
@@ -671,6 +675,9 @@ async fn try_cutover(
 		.min(s.max_write_pause.saturating_sub(t0.elapsed()));
 	let (acked, unacked) = wait_acks(h, epoch, ack_limit).await?;
 	let acks = t0.elapsed();
+	// Whatever waited on the pause was planned by the old catalog: it is cancelled, not run. A
+	// DELETE, or a write to a table every server has, would meet no fence here.
+	let cancelled_waiters = super::chunkmove::cancel_waiters(&mut side, lock_pid, cx.job).await?;
 	// The cut is durable; a failure from here on is finished by `seal` on the next run.
 	lock.simple("commit").await?;
 	let pause = t0.elapsed();
@@ -698,7 +705,8 @@ async fn try_cutover(
 				"pause_ms": ms(pause), "drain_ms": ms(drained), "catch_up_ms": ms(caught_up - drained),
 				"seal_ms": ms(sealed - caught_up), "catalog_ms": ms(catalogued - sealed),
 				"ack_ms": ms(acks - catalogued), "commit_ms": ms(pause - acks),
-				"aborted_transactions": aborted, "routers_acked": acked, "routers_fenced_out": unacked,
+				"aborted_transactions": aborted, "cancelled_waiters": cancelled_waiters,
+				"routers_acked": acked, "routers_fenced_out": unacked,
 			},
 		}),
 	)
@@ -842,11 +850,8 @@ async fn seal(cx: &mut StepCtx, h: &mut Pg, t: &TransferSpec) -> Result<(), OpEr
 		lock.simple(&drop).await?;
 	}
 	lock.simple("commit").await?;
-	cx.save(
-		h,
-		json!({"phase": "sealed", "verify": "skipped: the cutover was finished after a restart, with no snapshot from inside the pause"}),
-	)
-	.await
+	cx.save(h, json!({"phase": "sealed", "verify": NOT_COMPARED}))
+		.await
 }
 
 async fn verify(

@@ -836,7 +836,7 @@ async fn seal_source(cx: &mut StepCtx, h: &mut Pg, t: &TransferSpec) -> Result<(
 	}
 	cx.save(
 		h,
-		json!({"phase": "sealed", "verify": "skipped: the cutover was finished after a restart, with no snapshot from inside the pause"}),
+		json!({"phase": "sealed", "verify": super::transfer::NOT_COMPARED}),
 	)
 	.await
 }

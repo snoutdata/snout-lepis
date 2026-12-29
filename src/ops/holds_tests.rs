@@ -137,7 +137,10 @@ fn a_move_of_two_halves_stops_when_one_of_them_has_left() {
 			lost(&with(&c, &owner(half(&c, i), 2)), &both),
 			Some("t".into())
 		);
-		// It is where this one would bring it: only the other half goes.
+		// It is where this one would bring it: only the other half goes. That is safe because the
+		// slice is what the source owns when the move is prepared. One prepared before the other
+		// half left still has the old slice and would send old rows over new ones: a failed one is
+		// not resumed then (`engine::resume`). Neither rule may go without the other.
 		assert_eq!(lost(&with(&c, &owner(half(&c, i), 3)), &both), None);
 	}
 }
@@ -275,6 +278,34 @@ fn a_copy_on_every_server_is_not_split_by_an_older_plan() {
 		lost(&c, &transfer(1, &[2], &["small"], split)),
 		Some("small".into())
 	);
+}
+
+#[test]
+fn a_server_serves_only_with_every_copy() {
+	let mut c = catalog();
+	c.nodes.get_mut(&NodeId(3)).unwrap().state = NodeState::Joining;
+	let serve = |n: i32, state: NodeState| Change::NodeState {
+		node: NodeId(n),
+		state,
+	};
+	let now = serve(3, NodeState::Active);
+	// No reference table, nothing to have.
+	assert_eq!(lost_by(&c, &now), None);
+	c.relations.insert(rel("a"), RelationKind::Reference);
+	assert_eq!(lost_by(&c, &now), Some("a".into()));
+	let with_a = transfer(1, &[3], &["a"], now.clone());
+	assert_eq!(lost(&c, &with_a), None);
+	c.relations.insert(rel("b"), RelationKind::Reference);
+	assert_eq!(lost(&c, &with_a), Some("b".into()));
+	assert_eq!(lost(&c, &transfer(1, &[3], &["a", "b"], now)), None);
+	// One that serves already, or stops serving, needs nothing brought.
+	assert_eq!(lost_by(&c, &serve(2, NodeState::Draining)), None);
+	assert_eq!(lost_by(&c, &serve(2, NodeState::Removed)), None);
+	// A standby is promoted by the move of a range onto it: it has all that its source has.
+	let on = transfer(1, &[3], &["t"], owner(half(&c, 0), 3));
+	let mut after = with(&c, &on.change);
+	after.nodes.get_mut(&NodeId(3)).unwrap().state = NodeState::Active;
+	assert_eq!(astray(&c, &after, Some(&on)), None);
 }
 
 #[test]

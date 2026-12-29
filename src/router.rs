@@ -4998,6 +4998,7 @@ impl Router {
 		};
 		let fields = d.fields.clone();
 
+		let sent = std::time::Instant::now();
 		// Every node in a transaction: the client's, or one of the write's own.
 		let implicit = self.pinned.is_none() && self.unbound_begin.is_none();
 		if implicit {
@@ -5059,6 +5060,16 @@ impl Router {
 				if implicit {
 					self.rollback_nodes(&f.nodes).await;
 				}
+				// One of its parts waited at a move's switch, or met the fence of a server the rows
+				// have left: a retry, not an error of the statement's own.
+				let mut by = EndedBy::Other;
+				for n in &f.nodes {
+					by = Box::pin(self.ended_by(&e, *n, sent)).await;
+					if by != EndedBy::Other {
+						break;
+					}
+				}
+				let (e, _) = self.moved_refusal(e, by);
 				let o = fail(self, e);
 				self.answer(&batch, simple, Some((&d, &fields)), o);
 				return Ok(());
