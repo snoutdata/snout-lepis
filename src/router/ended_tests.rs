@@ -84,7 +84,7 @@ async fn only_what_a_switch_cancelled_is_told_as_a_retry() {
 }
 
 /// A router's session on a catalog of two servers, neither of which answers.
-fn on_two_servers(now: i64, cancel_pid: i32) -> Router {
+pub(super) fn on_two_servers(now: i64, cancel_pid: i32) -> Router {
 	let mut r = session(now, cancel_pid);
 	let mut c = Catalog {
 		epoch: 1,

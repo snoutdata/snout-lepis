@@ -308,6 +308,9 @@ pub struct Router {
 	parked_until: Option<tokio::time::Instant>,
 	/// They are kept for the rest of a turn, though others wait.
 	in_turn: bool,
+	/// The catalog this session's connections were opened by, when it has taken a newer one since and has not looked
+	/// through them (`close_left_behind`).
+	opened_by: Option<Arc<Catalog>>,
 	/// The JWT claim the transaction (or session) is routed by.
 	claim: Option<Claim>,
 	/// What the plan just made notes of the claim and of roles, once its batch goes out (`note_planned`): a batch can
@@ -427,6 +430,7 @@ impl Router {
 			parked: Vec::new(),
 			parked_until: None,
 			in_turn: false,
+			opened_by: None,
 			claim: None,
 			claim_due: None,
 			roles_due: Vec::new(),
@@ -1855,31 +1859,40 @@ impl Router {
 		if !self.inflight.is_empty() {
 			return;
 		}
-		let Some(fresh) = self.app.catalog() else {
+		if let Some(fresh) = self.app.catalog()
+			&& fresh.epoch != self.catalog.epoch
+			&& fresh.home().is_some()
+		{
+			// A BEGIN no node has seen yet has read nothing: its transaction starts on the new one.
+			if self.pinned.is_some() || self.tx_status != b'I' {
+				self.moved_in_tx = true;
+			}
+			self.home_id = fresh.home().map(|n| n.id).unwrap_or(self.home_id);
+			let old = std::mem::replace(&mut self.catalog, fresh);
+			self.opened_by.get_or_insert(old);
+		}
+		self.close_left_behind();
+	}
+
+	/// Closes what this session has open to a server that the newer catalog has at another address (`node.failover`:
+	/// it is another server now) or not at all; the next statement dials the new address. What it has set aside too:
+	/// nobody else could take it, and it would keep its place at that address (`gate.rs`) from a server added there
+	/// later. Not inside a transaction, which fails as it would have: then after its end.
+	fn close_left_behind(&mut self) {
+		if self.tx_status != b'I' || self.pinned.is_some() {
+			return;
+		}
+		let Some(old) = self.opened_by.take() else {
 			return;
 		};
-		if fresh.epoch == self.catalog.epoch || fresh.home().is_none() {
-			return;
-		}
-		// A BEGIN no node has seen yet has read nothing: its transaction starts on the new one.
-		if self.pinned.is_some() || self.tx_status != b'I' {
-			self.moved_in_tx = true;
-		}
-		// A node whose address moved (`node.failover`) is another server now: a backend this
-		// session holds for it belongs to the old one. Outside a transaction it is let go and the
-		// next statement dials the new address; inside one, the transaction fails as it would have.
-		if self.tx_status == b'I' && self.pinned.is_none() {
-			let old = &self.catalog;
-			self.conns
-				.retain(|id, _| match (old.nodes.get(id), fresh.nodes.get(id)) {
-					(Some(a), Some(b)) => {
-						a.host == b.host && a.port == b.port && a.dbname == b.dbname
-					}
-					_ => true,
-				});
-		}
-		self.home_id = fresh.home().map(|n| n.id).unwrap_or(self.home_id);
-		self.catalog = fresh;
+		let new = self.catalog.clone();
+		let stays = |id: &NodeId| match (old.nodes.get(id), new.nodes.get(id)) {
+			(Some(a), Some(b)) => a.host == b.host && a.port == b.port && a.dbname == b.dbname,
+			(Some(_), None) => false,
+			(None, _) => true,
+		};
+		self.conns.retain(|id, _| stays(id));
+		self.parked.retain(|(id, _)| stays(id));
 	}
 
 	/// Plans a batch. Anything that reads or changes the transaction's state waits for the
@@ -6775,6 +6788,8 @@ impl Router {
 	/// another client waits for a backend of one of their nodes, they go as soon as this one does not
 	/// come right back, and at the end of its `TURN` at the latest.
 	async fn release(&mut self) -> Result<(), WireError> {
+		// Before anybody else can have them.
+		self.close_left_behind();
 		self.parked.extend(self.conns.drain());
 		let now = tokio::time::Instant::now();
 		let wanted = |c: &Conn| c.slot.as_ref().is_some_and(crate::gate::Slot::wanted);
@@ -8718,3 +8733,5 @@ mod tests {
 
 #[cfg(test)]
 mod ended_tests;
+#[cfg(test)]
+mod left_behind_tests;
