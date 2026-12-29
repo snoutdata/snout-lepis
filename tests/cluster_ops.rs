@@ -1575,6 +1575,22 @@ async fn resumed_while_its_plan_holds(home: &Client) {
 	assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// A superuser's session in another database of a data node.
+async fn connect_to(host_port: &str, dbname: &str) -> Client {
+	let (host, port) = host_port.rsplit_once(':').unwrap();
+	let (client, conn) = tokio_postgres::Config::new()
+		.host(host)
+		.port(port.parse().unwrap())
+		.user("postgres")
+		.password("x")
+		.dbname(dbname)
+		.connect(tokio_postgres::NoTls)
+		.await
+		.unwrap();
+	tokio::spawn(conn);
+	client
+}
+
 /// Node ids and names (`lepis.node_history`, `plan::new_node`). A second database on node 2's
 /// server is a node of its own: an add stopped after its row was written is the same node when run
 /// again with its name; once that node was active and is removed, its name is never given again;
@@ -1661,11 +1677,50 @@ async fn node_ids_and_names(b: &Bed, admin: &Admin, home: &Client) {
 		.unwrap()
 		.get(0);
 	assert_eq!(highest, stopped, "n7 was the highest");
+	// The same database again, under a new name. While n7's row is there, what n7 left in it is
+	// known as this cluster's own.
+	let (code, plan) = admin.call("POST", "/v1/plan", Some(&add("n8"))).await;
+	assert_eq!(code, 200, "{plan}");
+	assert_eq!(insert_id(&plan), Some(i64::from(stopped) + 1), "{plan:#}");
+	// With the row gone nothing says whose those rows are: refused, planned or started, and not a
+	// row is touched and no job begun.
 	home.batch_execute(&format!(
 		"delete from lepis.node where id = {stopped}; select lepis.bump()"
 	))
 	.await
 	.unwrap();
+	let extra = connect_to(&b.data[0], "lepis_extra").await;
+	let state = async || {
+		let left: i64 = (extra
+			.query_one("select count(*) from oracle.countries", &[])
+			.await)
+			.unwrap()
+			.get(0);
+		let jobs: i64 = (home.query_one("select count(*) from lepis.job", &[]).await)
+			.unwrap()
+			.get(0);
+		(left, jobs)
+	};
+	let before = state().await;
+	assert!(before.0 > 0, "n7 left no rows, so this shows nothing");
+	for path in ["/v1/plan", "/v1/jobs"] {
+		let (code, e) = admin.call("POST", path, Some(&add("n8"))).await;
+		assert_eq!(
+			(code, e["error"]["kind"].as_str()),
+			(409, Some("table_has_rows")),
+			"{path}: {e}"
+		);
+	}
+	assert_eq!(state().await, before, "(rows left there, jobs)");
+	assert_eq!(id_of("n8").await, None, "a refused server has a row");
+	// Emptied by hand, it is a server like any new one.
+	drop(extra);
+	n2.batch_execute("drop database lepis_extra with (force)")
+		.await
+		.unwrap();
+	n2.batch_execute("create database lepis_extra")
+		.await
+		.unwrap();
 	let (code, plan) = admin.call("POST", "/v1/plan", Some(&add("n8"))).await;
 	assert_eq!(code, 200, "{plan}");
 	assert_eq!(insert_id(&plan), Some(i64::from(stopped) + 1), "{plan:#}");
