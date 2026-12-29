@@ -427,6 +427,7 @@ async fn try_cutover(
 	lock.simple("set statement_timeout = 0; set lock_timeout = 0; begin")
 		.await?;
 
+	let wait = super::transfer::lock_wait(&mut side, s.max_write_pause.mul_f32(0.6)).await?;
 	let t0 = Instant::now();
 	let budget = s.max_write_pause.mul_f32(0.6);
 	let mut aborted = 0u64;
@@ -434,7 +435,7 @@ async fn try_cutover(
 	let granted = {
 		let fut = lock.simple(&lock_sql);
 		tokio::pin!(fut);
-		match tokio::time::timeout(budget, &mut fut).await {
+		match tokio::time::timeout(wait.limit, &mut fut).await {
 			Ok(r) => r.map(|_| true),
 			Err(_) => {
 				aborted =
@@ -449,9 +450,8 @@ async fn try_cutover(
 		Ok(true) => {}
 		Ok(false) => {
 			let _ = lock.simple("rollback").await;
-			return Ok(Attempt::Retry(format!(
-				"transactions in flight held the tables past {} ms ({aborted} older than drain_timeout aborted)",
-				budget.as_millis()
+			return Ok(Attempt::Retry(super::transfer::still_locked(
+				&t.tables, &wait, aborted,
 			)));
 		}
 		Err(e) => {

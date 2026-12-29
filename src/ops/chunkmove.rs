@@ -1388,6 +1388,7 @@ async fn try_cutover(
 	let canceller = lock.canceller();
 	lock.simple("set statement_timeout = 0; set lock_timeout = 0; begin")
 		.await?;
+	let wait = super::transfer::lock_wait(&mut side, s.max_write_pause.mul_f32(0.6)).await?;
 	let t0 = Instant::now();
 	let mut aborted = 0u64;
 	let lock_sql = super::transfer::lock_tables_sql(&locked, mode);
@@ -1395,7 +1396,7 @@ async fn try_cutover(
 	let granted = {
 		let fut = lock.simple(&lock_sql);
 		tokio::pin!(fut);
-		match tokio::time::timeout(budget, &mut fut).await {
+		match tokio::time::timeout(wait.limit, &mut fut).await {
 			Ok(r) => r.map(|_| true),
 			Err(_) => {
 				aborted = abort_blockers(&mut side, lock_pid, s.drain_timeout).await?;
@@ -1414,10 +1415,7 @@ async fn try_cutover(
 		Ok(false) => {
 			return give_up(
 				&mut lock,
-				format!(
-					"transactions in flight held the tables past {} ms ({aborted} older than drain_timeout aborted)",
-					budget.as_millis()
-				),
+				super::transfer::still_locked(&t.tables, &wait, aborted),
 			)
 			.await;
 		}

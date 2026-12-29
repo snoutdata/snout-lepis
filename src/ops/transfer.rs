@@ -539,6 +539,7 @@ async fn try_cutover(
 	lock.simple("set statement_timeout = 0; set lock_timeout = 0; begin")
 		.await?;
 
+	let wait = lock_wait(&mut side, s.max_write_pause.mul_f32(0.6)).await?;
 	let t0 = Instant::now();
 	let mut aborted = 0u64;
 	let lock_sql = lock_tables_sql(&tables, "access exclusive");
@@ -550,7 +551,7 @@ async fn try_cutover(
 	let granted = {
 		let fut = lock.simple(&lock_sql);
 		tokio::pin!(fut);
-		match tokio::time::timeout(budget, &mut fut).await {
+		match tokio::time::timeout(wait.limit, &mut fut).await {
 			Ok(r) => r.map(|_| true),
 			Err(_) => {
 				aborted = abort_blockers(&mut side, lock_pid, s.drain_timeout).await?;
@@ -564,10 +565,7 @@ async fn try_cutover(
 		Ok(true) => {}
 		Ok(false) => {
 			let _ = lock.simple("rollback").await;
-			return Ok(Attempt::Retry(format!(
-				"transactions in flight held the tables past {} ms ({aborted} older than drain_timeout aborted)",
-				budget.as_millis()
-			)));
+			return Ok(Attempt::Retry(still_locked(&t.tables, &wait, aborted)));
 		}
 		Err(e) => {
 			let _ = lock.simple("rollback").await;
@@ -733,6 +731,60 @@ async fn source_fences(
 		}
 	}
 	Ok(out)
+}
+
+/// How long one try of a switch waits for all its locks together.
+pub(super) struct LockWait {
+	pub limit: Duration,
+	/// The server's own time, when it is so short that a try is given longer than that.
+	looks: Option<Duration>,
+}
+
+/// `budget`, and never as long as this server takes to look for a deadlock. A transaction that
+/// holds one of the tables and wants another waits for the switch, and the switch for it; whoever
+/// looks first ends itself. So the switch has let go before the app's transaction looks, and tries
+/// again. An owner may have set that time so short that no try would ever get through: a try has
+/// `LOCK_AT_LEAST` all the same, and the job says why it waits.
+pub(super) async fn lock_wait(side: &mut Pg, budget: Duration) -> Result<LockWait, OpError> {
+	let looks = side
+		.value(
+			"select setting from pg_catalog.pg_settings where name = 'deadlock_timeout'",
+			&[],
+		)
+		.await?
+		.and_then(|v| v.parse().ok())
+		.map_or(Duration::from_secs(1), Duration::from_millis);
+	Ok(lock_limit(budget, looks))
+}
+
+const LOCK_AT_LEAST: Duration = Duration::from_millis(200);
+
+fn lock_limit(budget: Duration, looks: Duration) -> LockWait {
+	let before = looks * 7 / 10;
+	LockWait {
+		limit: budget.min(before.max(LOCK_AT_LEAST)),
+		looks: (before < LOCK_AT_LEAST).then_some(looks),
+	}
+}
+
+/// Why a try was given up at its locks, on `tables`. The second one is for the owner
+/// (snout-review, 2026-12-28).
+pub(super) fn still_locked(tables: &[RelationName], wait: &LockWait, aborted: u64) -> String {
+	let limit = wait.limit.as_millis();
+	match wait.looks {
+		None => format!(
+			"transactions in flight held the tables past {limit} ms ({aborted} older than drain_timeout aborted)"
+		),
+		Some(looks) => format!(
+			"Waiting for {}. This server looks for deadlocks after {} ms (deadlock_timeout), so each try lasts at most {limit} ms. The move keeps trying.",
+			tables
+				.iter()
+				.map(ToString::to_string)
+				.collect::<Vec<_>>()
+				.join(", "),
+			looks.as_millis()
+		),
+	}
 }
 
 /// Cancels (or, idle in a transaction, terminates) what holds locks the cutover is waiting for
@@ -1099,6 +1151,33 @@ pub async fn node_labels(h: &mut Pg) -> Result<BTreeMap<NodeId, Value>, OpError>
 #[cfg(test)]
 mod tests {
 	use super::{MARK_SQL, lock_tables_sql};
+
+	#[test]
+	fn a_switch_lets_go_before_the_server_looks_for_a_deadlock() {
+		use super::{lock_limit, still_locked};
+		use crate::catalog::RelationName;
+		use std::time::Duration;
+		let ms = Duration::from_millis;
+		let limit = |budget, looks| lock_limit(ms(budget), ms(looks)).limit.as_millis();
+		assert_eq!(limit(1200, 1000), 700);
+		assert_eq!(limit(1200, 10_000), 1200);
+		assert_eq!(limit(1200, 300), 210);
+		// So short that nothing would get through: a try has its time all the same, and says why.
+		assert_eq!(limit(1200, 50), 200);
+		let tables = ["a", "b"].map(|t| RelationName {
+			schema: "public".into(),
+			table: t.into(),
+		});
+		let says = |looks| still_locked(&tables, &lock_limit(ms(1200), ms(looks)), 1);
+		assert_eq!(
+			says(1000),
+			"transactions in flight held the tables past 700 ms (1 older than drain_timeout aborted)"
+		);
+		assert_eq!(
+			says(50),
+			"Waiting for public.a, public.b. This server looks for deadlocks after 50 ms (deadlock_timeout), so each try lasts at most 200 ms. The move keeps trying."
+		);
+	}
 
 	#[test]
 	fn every_table_a_move_makes_has_a_key_or_is_never_published() {
