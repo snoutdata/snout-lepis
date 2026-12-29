@@ -29,6 +29,7 @@ pub mod chunkmove;
 pub mod engine;
 pub mod failover;
 pub mod floor;
+pub mod holds;
 pub mod pg;
 pub mod physical;
 pub mod plan;
@@ -704,13 +705,17 @@ pub async fn load_catalog(h: &mut Pg) -> Result<Catalog, OpError> {
 
 /// Writes what differs between `before` and `after` (keyspaces, ranges, pins, relations, node
 /// states), runs `extra` in the same transaction, bumps the epoch, and returns the new epoch.
-/// Refuses if the catalog moved since `before` was read, so two writers never interleave.
+/// Refuses if the catalog moved since `before` was read, so two writers never interleave, and if
+/// rows would be looked for where `t`, the transfer this belongs to, does not bring them
+/// (`holds.rs`): asked of the very catalog the write below replaces.
 pub async fn write_catalog(
 	h: &mut Pg,
 	before: &Catalog,
 	after: &Catalog,
+	t: Option<&spec::TransferSpec>,
 	extra: &str,
 ) -> Result<i64, OpError> {
+	holds::check(before, after, t)?;
 	after.validate().map_err(|e| {
 		OpError::refused(
 			Kind::CatalogInvalid,
@@ -868,7 +873,7 @@ pub async fn change_catalog(h: &mut Pg, change: &Change, extra: &str) -> Result<
 	if same(&before, &after) && extra.is_empty() {
 		return Ok(before.epoch);
 	}
-	write_catalog(h, &before, &after, extra).await
+	write_catalog(h, &before, &after, None, extra).await
 }
 
 /// Whether two catalogs say the same thing (the epoch aside).

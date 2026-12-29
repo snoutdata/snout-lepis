@@ -249,8 +249,16 @@ pub async fn run(cx: &mut StepCtx, h: &mut Pg, step: &Step) -> Result<(), OpErro
 				super::stream::refuse_removing_targets(h, &c, &t.targets).await?;
 			}
 			// Chunked tables move as whole chunk tables.
-			let mut after = load_catalog(h).await?;
+			let before = load_catalog(h).await?;
+			let mut after = before.clone();
 			t.change.apply(&mut after)?;
+			// Asked at the start and at every rerun, until the catalog has the change. Not of one
+			// that is being cancelled: it undoes what it made, and looks for itself (`floor.rs`).
+			if matches!(cx.phase(), "new" | "standby" | "prepared" | "synced")
+				&& !cx.cancelling(h).await?
+			{
+				super::holds::check(&before, &after, Some(t))?;
+			}
 			if super::physical::select(cx, h, t).await? {
 				super::physical::run(cx, h, t).await
 			} else if super::chunkmove::applies(&after, t) {

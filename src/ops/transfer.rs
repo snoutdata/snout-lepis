@@ -515,6 +515,10 @@ async fn try_cutover(
 ) -> Result<Attempt, OpError> {
 	let s = cx.settings;
 	let c = load_catalog(h).await?;
+	let mut planned = c.clone();
+	t.change.apply(&mut planned)?;
+	// Before anything waits for this try. What the write itself refuses for it is found here at the next one.
+	super::holds::check(&c, &planned, Some(t))?;
 	// Every connection is open before the pause starts.
 	let mut lock = connect_node(&cx.app, &c, t.source).await?;
 	let mut side = connect_node(&cx.app, &c, t.source).await?;
@@ -648,7 +652,7 @@ async fn try_cutover(
 		h.simple(&format!("begin; {mark_cut} commit")).await?;
 		before.epoch
 	} else {
-		match write_catalog(h, &before, &after, &mark_cut).await {
+		match write_catalog(h, &before, &after, Some(t), &mark_cut).await {
 			Ok(e) => e,
 			Err(e) => {
 				let _ = lock.simple("rollback").await;

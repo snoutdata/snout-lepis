@@ -1343,6 +1343,10 @@ async fn try_cutover(
 	let w = work(cx)?;
 	super::floor::chunks(cx, h, &w.made(t.source), "a switch").await?;
 	let c = load_catalog(h).await?;
+	let mut planned = c.clone();
+	t.change.apply(&mut planned)?;
+	// Before anything waits for this try. What the write itself refuses for it is found here at the next one.
+	super::holds::check(&c, &planned, Some(t))?;
 	let mut lock = connect_node(&cx.app, &c, t.source).await?;
 	let mut side = connect_node(&cx.app, &c, t.source).await?;
 	// The seal's TRUNCATE ONLY and the replays are Lepis's own writes; the markers are not.
@@ -1534,7 +1538,7 @@ async fn try_cutover(
 		h.simple(&format!("begin; {mark_cut} commit")).await?;
 		before.epoch
 	} else {
-		match write_catalog(h, &before, &after, &mark_cut).await {
+		match write_catalog(h, &before, &after, Some(t), &mark_cut).await {
 			Ok(e) => e,
 			Err(e) => return give_up(&mut lock, format!("the catalog write failed: {e}")).await,
 		}

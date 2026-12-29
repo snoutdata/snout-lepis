@@ -391,6 +391,7 @@ async fn try_cutover(
 	let c = load_catalog(h).await?;
 	let mut after = c.clone();
 	t.change.apply(&mut after)?;
+	super::holds::check(&c, &after, Some(t))?;
 	// Every connection is open before the pause starts.
 	let mut lock = connect_node(&cx.app, &c, t.source).await?;
 	let mut side = connect_node(&cx.app, &c, t.source).await?;
@@ -569,7 +570,7 @@ async fn try_cutover(
 		target.0,
 		cx.save_sql(&json!({"phase": "cut"}))
 	);
-	let epoch = write_catalog(h, &before, &next, &extra).await?;
+	let epoch = write_catalog(h, &before, &next, Some(t), &extra).await?;
 	if let Some(d) = cx.detail.as_object_mut() {
 		d.insert("phase".into(), json!("cut"));
 	}
