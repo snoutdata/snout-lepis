@@ -1302,19 +1302,32 @@ fn seal_sql(job: i64, step: i32, w: &Work) -> String {
 /// Writes down whom the switch is about to cancel, so that the router whose statement it is can tell this cancel from
 /// its client's, the owner's or a timeout's (`router/ended.rs`). Committed on this server alone: no standby makes the
 /// pause longer. What was written down longer ago explains nothing any more.
-fn note_waiters_sql(pid: i32, job: i64) -> String {
+fn note_waiters_sql(pid: i32, job: i64, whom: &str) -> String {
 	format!(
 		"do $lepis$ begin perform pg_catalog.set_config('synchronous_commit', 'local', true); \
 		delete from lepis_move.cancelled where job = {job} or at < pg_catalog.now() - interval '1 hour'; \
 		insert into lepis_move.cancelled (pid, begun, job) select a.pid, a.backend_start, {job} \
-		from pg_catalog.pg_stat_activity a where {pid} = any (pg_catalog.pg_blocking_pids(a.pid)); end $lepis$"
+		from pg_catalog.pg_stat_activity a where {pid} = any (pg_catalog.pg_blocking_pids(a.pid)){whom}; end $lepis$"
 	)
 }
 
 /// Cancels whatever waits behind session `pid`'s locks: exactly those written down first. Where that failed (a job an
 /// older Lepis prepared has no such table) all of them, and their clients hear the cancel as the server says it.
-pub(super) async fn cancel_waiters(side: &mut Pg, pid: i32, job: i64) -> Result<usize, OpError> {
-	let listed = match side.simple(&note_waiters_sql(pid, job)).await {
+///
+/// `readers`: also who only wants to read. Not where the rows stay on the source until its clean-up: a reader who waited
+/// finds there what was there at the switch.
+pub(super) async fn cancel_waiters(
+	side: &mut Pg,
+	pid: i32,
+	job: i64,
+	readers: bool,
+) -> Result<usize, OpError> {
+	let whom = if readers {
+		""
+	} else {
+		" and exists (select from pg_catalog.pg_locks l where l.pid = a.pid and not l.granted and l.mode <> 'AccessShareLock')"
+	};
+	let listed = match side.simple(&note_waiters_sql(pid, job, whom)).await {
 		Ok(_) => {
 			"and exists (select from lepis_move.cancelled c where c.pid = a.pid and c.begun = a.backend_start and c.job = $2::int8)"
 		}
@@ -1325,7 +1338,7 @@ pub(super) async fn cancel_waiters(side: &mut Pg, pid: i32, job: i64) -> Result<
 	};
 	let sql = format!(
 		"select pg_catalog.pg_cancel_backend(a.pid) from pg_catalog.pg_stat_activity a \
-		where $1::int = any (pg_catalog.pg_blocking_pids(a.pid)) {listed}"
+		where $1::int = any (pg_catalog.pg_blocking_pids(a.pid)) {listed}{whom}"
 	);
 	Ok(side
 		.query(&sql, &[&pid.to_string(), &job.to_string()])
@@ -1551,7 +1564,7 @@ async fn try_cutover(
 	let (acked, unacked) = wait_acks(h, epoch, ack_limit).await?;
 	let acks = t0.elapsed();
 	// Whatever waited on the pause was planned against the old shape: it is cancelled, not run.
-	let cancelled_waiters = cancel_waiters(&mut side, lock_pid, cx.job).await?;
+	let cancelled_waiters = cancel_waiters(&mut side, lock_pid, cx.job, true).await?;
 	lock.simple("commit").await?;
 	let pause = t0.elapsed();
 	if !unacked.is_empty() {

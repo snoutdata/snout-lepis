@@ -247,6 +247,8 @@ pub struct Router {
 	search_path_dirty: bool,
 	/// The first of `queued` waits until nothing is under way (`Plan::Later`).
 	put_back: bool,
+	/// How often the first of `queued` was planned again before any of it ran (`turn_back`).
+	turned_back: u8,
 	inflight: VecDeque<InFlight>,
 	/// Complete batches waiting for their turn.
 	queued: VecDeque<Vec<Message>>,
@@ -393,6 +395,7 @@ impl Router {
 			tls: Default::default(),
 			search_path_dirty: true,
 			put_back: false,
+			turned_back: 0,
 			inflight: VecDeque::new(),
 			queued: VecDeque::new(),
 			batch: Vec::new(),
@@ -1142,6 +1145,7 @@ impl Router {
 		if again.is_none() {
 			self.replan_tries = 0;
 		}
+		let turned = self.turned_back;
 		match (self.execute(plan, batch).await, kept, target) {
 			(Ok(()), Some((primary, batch)), _) => {
 				if let Some(f) = self.inflight.back_mut() {
@@ -1176,6 +1180,10 @@ impl Router {
 			}
 			(Err(e), _, _) => return Err(e),
 		}
+		if self.turned_back > turned {
+			return Ok(true);
+		}
+		self.turned_back = 0;
 		if self.inflight.is_empty() {
 			self.answered_here().await?;
 		}
@@ -4921,6 +4929,23 @@ impl Part<'_> {
 // the nodes commit through two-phase commit, so the write happens on every node or on none.
 
 impl Router {
+	/// Whether the router has a newer catalog than the statement was planned by. A move's switch
+	/// lets nobody go on before every router has the new one, so who waited at its locks sees it.
+	fn planned_by_old(&self) -> bool {
+		(self.app.catalog()).is_some_and(|c| c.epoch > self.catalog.epoch && c.home().is_some())
+	}
+
+	/// Puts a statement back of which nothing has run, to be planned by the newer catalog. False
+	/// when it was put back too often: its client hears that it should try again.
+	fn turn_back(&mut self, batch: &[Message]) -> bool {
+		let again = self.turned_back < REPLAN_TRIES && self.inflight.is_empty();
+		if again {
+			self.turned_back += 1;
+			self.queued.push_front(batch.to_vec());
+		}
+		again
+	}
+
 	async fn fanout(&mut self, f: Fanout, batch: Vec<Message>) -> Result<(), WireError> {
 		let home = self.home();
 		let simple = batch.first().map(|m| m.tag) == Some(b'Q');
@@ -4969,6 +4994,7 @@ impl Router {
 			at_parse: false,
 			error: refusal_message(r.code, &r.message, &r.hint),
 		};
+		let sent = std::time::Instant::now();
 		if !f.ddl
 			&& let Some(r) = self.sequence_refusal(&f.sql).await?
 		{
@@ -4984,6 +5010,12 @@ impl Router {
 		let d = match self.describe(home, &f.sql, &declared, &[]).await? {
 			Ok(d) => d,
 			Err(e) => {
+				// It asks for the table's lock, and so it is where a write waits at a switch.
+				let by = Box::pin(self.ended_by(&e, home, sent)).await;
+				if by == EndedBy::Switch && self.pinned.is_none() && self.turn_back(&batch) {
+					return Ok(());
+				}
+				let (e, _) = self.moved_refusal(e, by);
 				self.answer(
 					&batch,
 					simple,
@@ -4998,9 +5030,22 @@ impl Router {
 		};
 		let fields = d.fields.clone();
 
-		let sent = std::time::Instant::now();
 		// Every node in a transaction: the client's, or one of the write's own.
 		let implicit = self.pinned.is_none() && self.unbound_begin.is_none();
+		// Another question may have waited there too, and gone on. A server that serves since then
+		// is not among `f.nodes`.
+		let moved = || route::Refusal {
+			code: "40001",
+			message: "the rows this statement needs moved to another node while it was on its way"
+				.into(),
+			hint: "Retry the transaction.".into(),
+		};
+		if self.planned_by_old() {
+			if !self.turn_back(&batch) {
+				self.answer(&batch, simple, Some((&d, &fields)), refuse(moved()));
+			}
+			return Ok(());
+		}
 		if implicit {
 			for n in &f.nodes {
 				let conn = self.conns.get_mut(n).expect("connected");
@@ -5025,6 +5070,14 @@ impl Router {
 			}
 		} else if let Some(r) = self.enter_tx(&f.nodes).await? {
 			self.answer(&batch, simple, Some((&d, &fields)), refuse(r));
+			return Ok(());
+		}
+		// Once more, as late as nothing has run: each BEGIN was a way there and back.
+		if implicit && self.planned_by_old() {
+			self.rollback_nodes(&f.nodes).await;
+			if !self.turn_back(&batch) {
+				self.answer(&batch, simple, Some((&d, &fields)), refuse(moved()));
+			}
 			return Ok(());
 		}
 

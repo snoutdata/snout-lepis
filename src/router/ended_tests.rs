@@ -139,3 +139,34 @@ async fn what_its_client_cancelled_is_the_clients_whatever_moved_meanwhile() {
 	let later = Instant::now() + Duration::from_millis(1);
 	assert_eq!(r.ended_by(&m, r.home(), later).await, EndedBy::Unknown);
 }
+
+/// A catalog with a home, as every router that serves has one.
+fn with_home(epoch: i64) -> Catalog {
+	let mut c = crate::ops::tests::cat(1, 1);
+	c.epoch = epoch;
+	c
+}
+
+#[tokio::test]
+async fn what_has_not_run_is_planned_again_by_the_newer_catalog_and_not_for_ever() {
+	let mut r = session(1, 41);
+	assert!(!r.planned_by_old());
+	r.app.set_catalog(Some(Catalog {
+		epoch: 2,
+		..Default::default()
+	}));
+	assert!(
+		!r.planned_by_old(),
+		"a catalog without a home plans nothing"
+	);
+	r.app.set_catalog(Some(with_home(2)));
+	assert!(r.planned_by_old());
+	let batch = vec![Message::new(b'Q', b"insert into t values (1)\0".to_vec())];
+	for n in 1..=REPLAN_TRIES {
+		assert!(r.turn_back(&batch));
+		assert_eq!((r.turned_back, r.queued.len()), (n, 1));
+		assert_eq!(r.queued.pop_front().unwrap()[0].body, batch[0].body);
+	}
+	assert!(!r.turn_back(&batch));
+	assert!(r.queued.is_empty(), "its client hears that it should retry");
+}
