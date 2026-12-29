@@ -55,6 +55,7 @@ use crate::twopc;
 use crate::wire::{self, Body, ErrorFields, Message, WireError};
 
 mod again;
+mod askers;
 mod block;
 mod ended;
 mod join_exec;
@@ -62,8 +63,8 @@ mod known;
 mod pipeline;
 mod session;
 
+pub use askers::Askers;
 use block::Block;
-pub use ended::Askers;
 use ended::EndedBy;
 use pipeline::Turned;
 
@@ -8733,6 +8734,8 @@ mod tests {
 	}
 }
 
+#[cfg(test)]
+mod askers_tests;
 #[cfg(test)]
 mod ended_tests;
 #[cfg(test)]
