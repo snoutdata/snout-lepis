@@ -2763,7 +2763,8 @@ impl Router {
 			.is_some_and(|c| c.epoch > self.catalog.epoch);
 		// A chunk gone from where this catalog has it moved, whether or not the newer catalog has
 		// reached this router: a write that met the rename first was told the table does not exist.
-		if !(newer || renamed) {
+		// And a switch cancels a write that the newer catalog planned as well (`ended_by`).
+		if !(newer || renamed || cancelled) {
 			return m;
 		}
 		ErrorFields::error(
@@ -6358,6 +6359,8 @@ pub struct Settings {
 	pub read_replicas: std::collections::BTreeMap<String, replica::Replica>,
 	/// The cluster's `join_*` caps (join.rs), as they were set.
 	pub join: serde_json::Value,
+	/// `ack_timeout_ms`: how long a switch waits for the routers (`ended.rs`).
+	pub ack_timeout: std::time::Duration,
 }
 
 impl Default for Settings {
@@ -6368,6 +6371,7 @@ impl Default for Settings {
 			route_claim_keyspace: None,
 			read_replicas: Default::default(),
 			join: serde_json::Value::Null,
+			ack_timeout: crate::ops::Settings::default().ack_timeout,
 		}
 	}
 }
@@ -6386,6 +6390,7 @@ impl Settings {
 			route_claim: s("route_claim"),
 			route_claim_keyspace: s("route_claim_keyspace"),
 			read_replicas: replica::from_settings(v.get("read_replicas")),
+			ack_timeout: crate::ops::Settings::from_json(&v, &serde_json::Value::Null).ack_timeout,
 			join: serde_json::Value::Object(
 				v.as_object()
 					.map(|o| {

@@ -4,7 +4,7 @@ use super::*;
 use crate::config::Config;
 use std::time::{Duration, Instant};
 
-/// A session that planned by the catalog of epoch 1, on a router that knows the one of `now`.
+/// A session that planned by the catalog of epoch 1, on a router that has known the one of `now` for long.
 fn session(now: i64, cancel_pid: i32) -> Router {
 	let config: HashMap<String, String> = [
 		("LEPIS_HOME", "127.0.0.1:1"),
@@ -21,6 +21,7 @@ fn session(now: i64, cancel_pid: i32) -> Router {
 		..Default::default()
 	};
 	app.set_catalog(Some(of(now)));
+	app.catalog_came_at(Instant::now() - Duration::from_secs(300));
 	let (_, client) = tokio::io::duplex(1 << 16);
 	let (node, _) = tokio::io::duplex(1 << 16);
 	let home = Backend {
@@ -126,6 +127,33 @@ async fn a_server_that_cannot_say_who_cancelled_is_not_taken_for_a_switch() {
 	let other = error("40001", "could not serialize access");
 	let r = &mut on_two_servers(2, 910_006);
 	assert_eq!(r.ended_by(&other, r.home(), since).await, EndedBy::Other);
+}
+
+/// A write to a table every server has is planned by the new catalog too, and waits for the switch that made it.
+#[tokio::test]
+async fn a_cancel_soon_after_the_catalog_came_can_be_its_switchs_and_later_nobody_is_asked() {
+	let m = error("57014", CANCELLED[0]);
+	let r = &mut on_two_servers(1, 910_009);
+	let since = Instant::now();
+	let ago = |secs| Instant::now() - Duration::from_secs(secs);
+	// 2 s that a switch waits for the routers, and 28 more.
+	for (secs, by) in [
+		(0, EndedBy::Unknown),
+		(29, EndedBy::Unknown),
+		(31, EndedBy::Other),
+	] {
+		r.app.catalog_came_at(ago(secs));
+		assert_eq!(r.ended_by(&m, r.home(), since).await, by, "{secs} s");
+	}
+	// The owner lets a switch wait for longer.
+	r.settings = Arc::new(Settings::from_json(r#"{"ack_timeout_ms": 60000}"#));
+	assert_eq!(r.ended_by(&m, r.home(), since).await, EndedBy::Unknown);
+	// Told as a retry, and not as its client's cancel.
+	let (told, _) = r.moved_refusal(error("57014", CANCELLED[0]), EndedBy::Switch);
+	assert_eq!(ended::code_of(&told).as_deref(), Some("40001"));
+	// What its client did cancel stays the client's.
+	crate::cancel::note(910_009);
+	assert_eq!(r.ended_by(&m, r.home(), since).await, EndedBy::Other);
 }
 
 #[tokio::test]

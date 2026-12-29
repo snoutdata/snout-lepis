@@ -673,8 +673,9 @@ async fn try_cutover(
 		.min(s.max_write_pause.saturating_sub(t0.elapsed()));
 	let (acked, unacked) = wait_acks(h, epoch, ack_limit).await?;
 	let acks = t0.elapsed();
-	// Every write that waited on the pause was planned by the old catalog: it is cancelled, not
-	// run. A DELETE, or a write to a table every server has, would meet no fence here.
+	// A write that waited on the pause was planned by the old catalog: it is cancelled, not run. A
+	// DELETE, or a write to a table every server has, would meet no fence here. Whoever planned by
+	// the new one and waits as well can't be told apart, and its router runs it again.
 	let cancelled_waiters =
 		super::chunkmove::cancel_waiters(&mut side, lock_pid, cx.job, false).await?;
 	// The cut is durable; a failure from here on is finished by `seal` on the next run.

@@ -35,6 +35,8 @@ pub struct App {
 	pub gates: crate::gate::Gates,
 	/// The current catalog snapshot; None when the cluster has no `lepis` schema (live.rs).
 	catalog: watch::Sender<Option<Arc<Catalog>>>,
+	/// When that one came.
+	catalog_at: std::sync::Mutex<Option<std::time::Instant>>,
 	/// When the home node last answered, and whether the catalog may still be routed by.
 	pub freshness: live::Freshness,
 	/// Whether a copy of the home takes writes now; logins wait while none does (`follow.rs`).
@@ -104,6 +106,7 @@ impl App {
 			cancels: cancel::Registry::default(),
 			askers: Default::default(),
 			catalog: watch::channel(None).0,
+			catalog_at: Default::default(),
 			freshness,
 			taking: crate::follow::Taking::default(),
 			fences: crate::fence::Fences::default(),
@@ -127,7 +130,18 @@ impl App {
 	}
 
 	pub fn set_catalog(&self, c: Option<Catalog>) {
+		self.catalog_came_at(std::time::Instant::now());
 		self.catalog.send_replace(c.map(Arc::new));
+	}
+
+	pub(crate) fn catalog_came_at(&self, at: std::time::Instant) {
+		*self.catalog_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
+	}
+
+	/// Whether the router has had this catalog for less than `time`.
+	pub fn catalog_came_within(&self, time: std::time::Duration) -> bool {
+		(self.catalog_at.lock().unwrap_or_else(|e| e.into_inner()))
+			.is_some_and(|at| at.elapsed() < time)
 	}
 
 	/// The catalog, and when another one is loaded.

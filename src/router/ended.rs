@@ -25,6 +25,11 @@ pub type Askers = std::sync::Mutex<HashMap<NodeId, Arc<tokio::sync::Mutex<Option
 /// How long a statement's end waits for the answer.
 const ASK_FOR: Duration = Duration::from_secs(2);
 
+/// How much longer than `ack_timeout` after a new catalog came a cancel can still be its switch's. The switch waits
+/// that long for the other routers, counted from its write of the catalog, and then cancels. The rest is for the way
+/// here and a server under load, and for a job with an `ack_timeout_ms` of its own, which the router doesn't know.
+const AFTER_ACKS: Duration = Duration::from_secs(28);
+
 /// Whether a switch cancelled session $1 in the last $2 ms. A row explains one cancel: it is taken out. A process id is
 /// given out again, so the session's beginning has to fit too.
 const ASK_SQL: &str = "with mine as (delete from lepis_move.cancelled c using pg_catalog.pg_stat_get_activity($1::int) a \
@@ -40,19 +45,25 @@ pub(super) fn code_of(m: &Message) -> Option<String> {
 
 impl Router {
 	/// Who ended the statement sent at `since` to `node`, when `m` is that server's 57014. The client's own cancel comes
-	/// first, whatever else happened to the statement. A switch cancels after it wrote the catalog: while this session's
-	/// is the newest there is, nobody is asked.
+	/// first, whatever else happened to the statement.
+	///
+	/// A switch cancels after it wrote the catalog, and not only what was planned by the old one: a write to a table
+	/// that every server has goes to the main server by the new one too, and waits there until the switch lets go. So
+	/// the server is asked when there is a newer catalog, and for a while after this one came. After that nobody is
+	/// asked: an overloaded database ends statements by the thousand, and they would all ask over one session.
 	pub(super) async fn ended_by(&mut self, m: &Message, node: NodeId, since: Instant) -> EndedBy {
 		if code_of(m).as_deref() != Some("57014") {
 			return EndedBy::Other;
 		}
 		let by_client = || crate::cancel::client_cancelled_since(self.cancel_pid, since);
-		let newer = (self.app.catalog()).is_some_and(|c| c.epoch > self.catalog.epoch);
+		let changed = (self.app.catalog()).is_some_and(|c| c.epoch > self.catalog.epoch)
+			|| (self.app).catalog_came_within(self.settings.ack_timeout + AFTER_ACKS);
 		let Some(pid) = self.conns.get(&node).map(|c| c.pid) else {
 			return EndedBy::Other;
 		};
 		if by_client()
-			|| !newer || !self.catalog.nodes.contains_key(&node)
+			|| !changed
+			|| !self.catalog.nodes.contains_key(&node)
 			|| self.catalog.nodes.len() < 2
 		{
 			return EndedBy::Other;
