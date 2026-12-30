@@ -2,6 +2,30 @@
 
 Changes that matter to people who run Lepis themselves, by date.
 
+## 2026-12-30
+
+**Security update. If your tables live on several servers, please update.**
+
+- A column, CHECK or NOT NULL that you drop from a split table goes from all of its parts. If
+  something of it is still stored, `/v1/status` lists it under `chunk_left`, with the statement that
+  removes it.
+- Adding a column back while its old values are still stored is refused, and the message says how to
+  delete them.
+- Adding a server that has rows of its own in a table your cluster also has is refused. The message
+  names the table and says what to do. Nothing is changed.
+- While part of a table moves or a server is added, a single statement that has to wait goes on by
+  itself afterwards. Now and then an app hears 40001 instead and should send it again.
+- A statement that is cancelled or runs into its time limit while part of a table moves or a server
+  is replaced stays ended.
+- A failed job can be resumed only while no later job has worked on the same tables. If one has,
+  Lepis tells you which one, and you start a new job instead.
+- Lepis writes and reads texts in its own statements the same way on every server, whatever that
+  server's settings are.
+- Tables in a database that isn't in UTF-8 keep their texts as they are when they are split or
+  moved. If a text can't be converted to UTF-8, the job can stop with an error, and nothing is
+  changed then. If you split such a table with an earlier version while an app wrote to it, please
+  compare the rows from that time with your own records.
+
 ## 2026-12-28
 
 **Security update. Please build Lepis again soon, also if you have one server.**
